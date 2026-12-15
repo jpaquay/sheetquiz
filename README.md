@@ -2,13 +2,15 @@
 
 Single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded frontend, zero-auth Google Sheets CSV ingestion, optional Google OAuth for private spreadsheets, deterministic WebSocket actor state machine, QR-code player onboarding, and optional Gemini Live AI voice narration.
 
+**Live Demo:** [quiz.netdev.be](https://quiz.netdev.be) · **Starter Sheet:** [Make a copy](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([preview](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing))
+
 ## Preview
 
-| Host Landing | Host Lobby & QR Onboarding |
+| Host Landing (Holiday Edition) | Host Lobby & QR (Dark) |
 |---|---|
 | ![Host Landing](docs/screenshots/landing.png) | ![Host Lobby](docs/screenshots/host-lobby.png) |
 
-| Host Projector (Active Question) | Mobile Player Buzzer |
+| Active Question (Light) | Mobile Buzzer (Holiday) |
 |---|---|
 | ![Host Question](docs/screenshots/host-question.png) | <img src="docs/screenshots/player-mobile.png" alt="Player Mobile Buzzer" width="240"> |
 
@@ -16,7 +18,7 @@ Single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded frontend, 
 
 1. **[Make a copy of the Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy)** ([view sample](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)) with pre-formatted `Meta` and `Questions` tabs.
 2. Edit your questions (`mcq`, `text`, or `number`) and set **Share → Anyone with the link (Viewer)** (or sign in with Google OAuth for private sheets).
-3. Paste the Sheet URL into SheetQuiz and click **Launch Quiz Lobby** — or click **Try Demo Quiz** to test immediately.
+3. Open **[quiz.netdev.be](https://quiz.netdev.be)** (or your self-hosted instance), paste the Sheet URL, and click **Launch Quiz Lobby** — or click **Try Demo Quiz** to test immediately.
 
 ## Architecture
 
@@ -27,7 +29,7 @@ Single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded frontend, 
   - Optional `HOST_PROXY_TARGET` reverse-proxy mode with double-verified ES256 Google Cloud IAP assertions and HMAC-SHA256 proxy attestation (`X-SheetQuiz-Proxy-Auth`).
 - **Embedded Frontend (`web/`)**:
   - Zero-build vanilla HTML/CSS/JS embedded via `//go:embed` (`web/embed.go`).
-  - Bilingual **EN / FR** UI switcher, **Dark / Light** theme toggle, and synthesized **Web Audio API** sound cues (no external audio assets).
+  - Bilingual **EN / FR** UI switcher, outline SVG **Dark / Light** theme switcher (system-aware), 1-click **Christmas Special** theme (dark & light variants, auto-enabled in December or via `?theme=christmas`, respects `prefers-reduced-motion`), and synthesized **Web Audio API** sound cues (no external audio assets).
   - Mobile-first player buzzer and projector-ready host view with QR join codes.
 
 ## Features

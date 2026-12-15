@@ -1,5 +1,10 @@
+:root {
+  color-scheme: light dark;
+}
+
 :root,
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0b1020;
   --surface: #131b31;
   --surface-2: #1c2745;
@@ -37,6 +42,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-2: #f1f5f9;
@@ -71,6 +77,67 @@
   --opt-2: #d97706;
   --opt-3: #16a34a;
   --radius: 16px;
+}
+
+/* CHRISTMAS SPECIAL THEME (Dark & Light) */
+[data-theme="dark"][data-season="christmas"] {
+  --bg: #071612;
+  --surface: #0e241d;
+  --surface-2: #16352b;
+  --border: rgba(255, 236, 179, 0.18);
+  --text: #f9faf6;
+  --muted: #a7c4b5;
+  --topbar-bg: rgba(7, 22, 18, 0.88);
+  --code-bg: #05110d;
+  --code-fg: #fde68a;
+  --link-fg: #fde68a;
+  --primary: #dc2626;
+  --primary-hover: #b91c1c;
+  --accent: #15803d;
+  --accent-hover: #166534;
+  --gold: #d97706;
+  --gold-hover: #b45309;
+  --gold-fg: #fbbf24;
+  --badge-host-bg: rgba(220, 38, 38, 0.24);
+  --badge-host-fg: #fecaca;
+  --badge-player-bg: rgba(21, 128, 61, 0.30);
+  --badge-player-fg: #bbf7d0;
+  --edition-bg: rgba(245, 158, 11, 0.22);
+  --edition-fg: #fde68a;
+  --glow-1: rgba(220, 38, 38, 0.22);
+  --glow-2: rgba(21, 128, 61, 0.26);
+  --glow-3: rgba(245, 158, 11, 0.16);
+  --snow-color: rgba(255, 250, 235, 0.50);
+}
+
+[data-theme="light"][data-season="christmas"] {
+  --bg: #fbf8f1;
+  --surface: #ffffff;
+  --surface-2: #f3ede0;
+  --border: rgba(20, 83, 45, 0.18);
+  --text: #14281d;
+  --muted: #4b6355;
+  --topbar-bg: rgba(251, 248, 241, 0.92);
+  --code-bg: #fef3c7;
+  --code-fg: #92400e;
+  --link-fg: #b91c1c;
+  --primary: #c81e1e;
+  --primary-hover: #991b1b;
+  --accent: #15803d;
+  --accent-hover: #166534;
+  --gold: #b45309;
+  --gold-hover: #92400e;
+  --gold-fg: #b45309;
+  --badge-host-bg: rgba(200, 30, 30, 0.12);
+  --badge-host-fg: #991b1b;
+  --badge-player-bg: rgba(21, 128, 61, 0.14);
+  --badge-player-fg: #14532d;
+  --edition-bg: rgba(180, 83, 9, 0.14);
+  --edition-fg: #92400e;
+  --glow-1: rgba(220, 38, 38, 0.09);
+  --glow-2: rgba(21, 128, 61, 0.10);
+  --glow-3: rgba(245, 158, 11, 0.10);
+  --snow-color: rgba(180, 83, 9, 0.26);
 }
 
 * {
@@ -125,6 +192,52 @@ body {
   z-index: 0;
 }
 
+/* Subtle Christmas snowfall (compositor-only, respects reduced motion) */
+.snowflakes {
+  display: none;
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0.55;
+  z-index: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-season="christmas"] .snowflakes {
+    display: block;
+  }
+
+  .snowflakes span {
+    position: absolute;
+    top: -10%;
+    color: var(--snow-color);
+    font-size: 1.05rem;
+    user-select: none;
+    animation: snowfall 14s linear infinite;
+  }
+
+  .snowflakes span:nth-child(1)  { left: 6%;  animation-duration: 13s; animation-delay: 0s; font-size: 0.9rem; }
+  .snowflakes span:nth-child(2)  { left: 15%; animation-duration: 17s; animation-delay: -3s; font-size: 1.2rem; }
+  .snowflakes span:nth-child(3)  { left: 24%; animation-duration: 15s; animation-delay: -6s; }
+  .snowflakes span:nth-child(4)  { left: 35%; animation-duration: 19s; animation-delay: -2s; font-size: 0.85rem; }
+  .snowflakes span:nth-child(5)  { left: 45%; animation-duration: 14s; animation-delay: -8s; font-size: 1.25rem; }
+  .snowflakes span:nth-child(6)  { left: 56%; animation-duration: 18s; animation-delay: -5s; }
+  .snowflakes span:nth-child(7)  { left: 65%; animation-duration: 12s; animation-delay: -9s; font-size: 0.9rem; }
+  .snowflakes span:nth-child(8)  { left: 74%; animation-duration: 16s; animation-delay: -1s; font-size: 1.2rem; }
+  .snowflakes span:nth-child(9)  { left: 82%; animation-duration: 20s; animation-delay: -7s; }
+  .snowflakes span:nth-child(10) { left: 90%; animation-duration: 15s; animation-delay: -4s; font-size: 0.95rem; }
+  .snowflakes span:nth-child(11) { left: 29%; animation-duration: 21s; animation-delay: -11s; }
+  .snowflakes span:nth-child(12) { left: 68%; animation-duration: 17s; animation-delay: -12s; }
+}
+
+@keyframes snowfall {
+  0%   { transform: translate3d(0, 0, 0) rotate(0deg); opacity: 0; }
+  10%  { opacity: 0.9; }
+  90%  { opacity: 0.8; }
+  100% { transform: translate3d(24px, 112vh, 0) rotate(180deg); opacity: 0; }
+}
+
 .topbar {
   position: relative;
   z-index: 2;
@@ -156,6 +269,7 @@ body {
   height: 36px;
   border-radius: 10px;
   background: linear-gradient(135deg, var(--primary), var(--gold));
+  color: #fff;
   font-size: 1.1rem;
 }
 
@@ -168,6 +282,10 @@ body {
   letter-spacing: 0.05em;
   background: var(--edition-bg);
   color: var(--edition-fg);
+}
+
+html[data-season="christmas"] .edition-pill {
+  border: 1px solid rgba(251, 191, 36, 0.35);
 }
 
 .topbar-actions {
@@ -222,13 +340,30 @@ body {
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 10px;
   display: grid;
   place-items: center;
   cursor: pointer;
   font-size: 1rem;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.icon-btn:hover {
+  background: var(--surface-2);
+}
+
+.icon-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+.icon-btn.season-active {
+  border-color: var(--gold);
+  color: var(--gold-fg);
+  background: var(--edition-bg);
 }
 
 .icon-btn.muted-state {
@@ -807,6 +942,31 @@ body {
 }
 
 @media (max-width: 520px) {
+  .topbar {
+    padding: 10px 14px;
+    gap: 8px;
+  }
+
+  .topbar-actions {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .topbar-meta {
+    margin-right: auto;
+    font-size: 0.84rem;
+  }
+
+  .icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .chip-btn {
+    padding: 5px 8px;
+  }
+
   .host-header-actions {
     width: 100%;
   }
