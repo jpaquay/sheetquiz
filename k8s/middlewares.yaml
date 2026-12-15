@@ -1,0 +1,20 @@
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: sheetquiz-redirect
+  namespace: sheetquiz
+spec:
+  redirectRegex:
+    permanent: true
+    regex: ^(.*)/quiz$
+    replacement: ${1}/quiz/
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: sheetquiz-strip
+  namespace: sheetquiz
+spec:
+  stripPrefix:
+    prefixes:
+      - /quiz

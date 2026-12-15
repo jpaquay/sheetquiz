@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sheetquiz
+  namespace: sheetquiz
+  labels:
+    app: sheetquiz
+    app.kubernetes.io/name: sheetquiz
+  annotations:
+    ingress.kubernetes.io/ssl-redirect: "true"
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.middlewares: sheetquiz-sheetquiz-redirect@kubernetescrd,sheetquiz-sheetquiz-strip@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: quiz.example.com
+      http:
+        paths:
+          - path: /quiz
+            pathType: Prefix
+            backend:
+              service:
+                name: sheetquiz
+                port:
+                  number: 80
+  tls:
+    - hosts:
+        - quiz.example.com
+      secretName: sheetquiz-tls

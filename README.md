@@ -1,0 +1,107 @@
+# SheetQuiz
+
+Single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded frontend, zero-auth Google Sheets CSV ingestion, optional Google OAuth for private spreadsheets, deterministic WebSocket actor state machine, QR-code player onboarding, and optional Gemini Live AI voice narration.
+
+## Architecture
+
+- **Backend (`cmd/server`, `internal/game`, `internal/sheets`, `internal/auth`, `internal/voice`, `internal/qr`)**:
+  - Single-goroutine actor per quiz room (`Room.Run`) driving phases (`LOBBY`, `QUESTION_ACTIVE`, `QUESTION_REVEAL`, `LEADERBOARD`, `PODIUM`) with non-blocking WebSocket fan-out and slow-client eviction.
+  - Answer keys (`CorrectIndex`, `AcceptedAnswers`) are excluded from JSON serialization and only sent to clients after a round transitions to `QUESTION_REVEAL`.
+  - Built-in SSRF protection (`SafeDialContext`) for optional question `image_url` and post-game `webhook_url` callbacks.
+  - Optional `HOST_PROXY_TARGET` reverse-proxy mode with double-verified ES256 Google Cloud IAP assertions and HMAC-SHA256 proxy attestation (`X-SheetQuiz-Proxy-Auth`).
+- **Embedded Frontend (`web/`)**:
+  - Zero-build vanilla HTML/CSS/JS embedded via `//go:embed` (`web/embed.go`).
+  - Bilingual **EN / FR** UI switcher, **Dark / Light** theme toggle, and synthesized **Web Audio API** sound cues (no external audio assets).
+  - Mobile-first player buzzer and projector-ready host view with QR join codes.
+
+## Features
+
+- **Google Sheets Integration**:
+  - Zero-auth ingestion via Google Visualization CSV (`/gviz/tq?tqx=out:csv`) for sheets shared as **Anyone with the link can view**.
+  - Optional **Google OAuth 2.0** (`spreadsheets.readonly`) so hosts can load private Google Sheets directly.
+- **Question Types**:
+  - **MCQ** (`mcq`): 2–4 options (supports True/False with 2 options).
+  - **Open Text** (`text`): accent- and case-insensitive matching with pipe-separated (`|`) accepted aliases.
+  - **Open Number** (`number`): decimal-flexible matching with configurable numeric `tolerance`.
+- **Right-Side Question Navigation Drawer** (`N` shortcut or right-edge tab):
+  - Jump freely to any question (`HOST_GOTO`), move prev/next (`ArrowLeft`/`ArrowRight`), switch between Lobby/Leaderboard/Podium (`HOST_PHASE`), or replay a single question (`HOST_REOPEN`) while preserving scores and streaks for all other questions.
+- **Gemini Live Voice Host** (`V` or `S` shortcut):
+  - Bridges host-only audio narration over `/ws/voice` (`24kHz` PCM streaming) to Gemini Live (`gemini-4-live` default) with selectable prebuilt voices (`Puck`, `Aoede`, `Sulafat`, `Kore`, `Fenrir`, `Charon`, `Zephyr`, `Leda`).
+  - Automatically falls back to browser `speechSynthesis` when `GEMINI_API_KEY` is not configured.
+- **Built-in Demo Mode**: Try the bilingual General Knowledge demo quiz with one click without configuring a spreadsheet.
+
+## Google Sheet Format
+
+Create a Google Sheet with two tabs (`Meta` and `Questions`):
+
+- **`Meta`** (Row 1 headers, Row 2 values):
+  - `title`: Quiz title displayed in the lobby and podium.
+  - `default_time_sec`: Default countdown per question (`5`–`300`, default `20`).
+  - `scoring_mode`: `speed` (time-weighted + streak bonus) or `standard` (fixed points + streak bonus).
+  - `webhook_url`: Optional `https://` URL notified with final standings when the quiz reaches `PODIUM`.
+- **`Questions`** (Row 1 headers, Rows 2..N questions):
+  - `type`: `mcq`, `text`, or `number` (defaults to `mcq` if options exist, otherwise `text`).
+  - `question`: Question prompt.
+  - `option_a`, `option_b`, `option_c`, `option_d`: Choices for `mcq` (leave `option_c`/`option_d` blank for 2-option True/False).
+  - `correct_option`: `A`..`D` for `mcq`.
+  - `correct_answer`: Answer text (supports `|`-separated aliases) or number for `text`/`number`.
+  - `tolerance`: Optional numeric tolerance (`±`) for `number` questions.
+  - `time_sec`: Optional per-question timer override (`5`–`300`).
+  - `image_url`: Optional `http://` or `https://` image URL displayed with the question.
+
+Sample CSV templates are available in [`docs/sample-meta.csv`](docs/sample-meta.csv) and [`docs/sample-questions.csv`](docs/sample-questions.csv).
+
+## Quick Start
+
+### Run Locally with Go
+
+```bash
+cp .env.example .env
+# Optional: enable Gemini Live voice narration locally
+export GEMINI_API_KEY="your-api-key"
+
+go test -v ./...
+go run ./cmd/server
+```
+
+Open `http://localhost:8080` to host a quiz or join as a player.
+
+### Run with Docker / Podman
+
+```bash
+docker build -t sheetquiz:local .
+docker run --rm -p 8080:8080 \
+  -e PUBLIC_BASE_URL=http://localhost:8080 \
+  -e GEMINI_API_KEY="your-api-key" \
+  sheetquiz:local
+```
+
+## Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `8080` | HTTP server listen port |
+| `ROOM_TTL` | `30m` | Idle room expiration TTL |
+| `PUBLIC_BASE_URL` | `""` | Canonical public URL used for QR codes and OAuth redirects |
+| `HOST_BASE_URL` | `""` | Optional separate host origin URL (e.g. IAP-protected host proxy) |
+| `ALLOWED_ORIGINS` | `""` | Comma-separated additional WebSocket allowed hostnames/URLs |
+| `SESSION_SECRET` | random | HMAC signing & OAuth cookie encryption key (recommended in production) |
+| `GEMINI_API_KEY` | `""` | Enables Gemini Live voice narration (falls back to browser TTS if unset) |
+| `GEMINI_LIVE_MODEL` | `gemini-4-live` | Gemini Live model ID |
+| `GEMINI_LIVE_VOICE` | `Puck` | Default prebuilt voice (`Puck`, `Aoede`, `Sulafat`, `Kore`, `Fenrir`, `Charon`, `Zephyr`, `Leda`) |
+| `GOOGLE_OAUTH_CLIENT_ID` | `""` | Optional Google OAuth 2.0 Web Client ID for private Sheets (`spreadsheets.readonly`) |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | `""` | Optional Google OAuth 2.0 Web Client Secret |
+| `GOOGLE_OAUTH_REDIRECT_URL` | `""` | Explicit OAuth callback URL override |
+| `IAP_REQUIRED` | `false` | Require ES256 Google Cloud IAP JWT on host endpoints (`/api/rooms`, `/api/oauth/google/*`) |
+| `IAP_AUDIENCE` | `""` | Expected IAP JWT audience (comma-separated) |
+| `IAP_ADMIN_EMAILS` | `""` | Comma-separated allowlist of authorized host emails (fails closed when `IAP_REQUIRED=true` and empty) |
+| `HOST_PROXY_TARGET` | `""` | Upstream URL when running as an IAP-protected reverse proxy (`sheetquiz-host`) |
+
+## Deployment
+
+- **Google Cloud Run**: See [`deploy/gcp/SETUP_CLOUD_RUN.md`](deploy/gcp/SETUP_CLOUD_RUN.md), [`deploy/gcp/cloudrun-sheetquiz.yaml`](deploy/gcp/cloudrun-sheetquiz.yaml), and [`deploy/gcp/deploy-cloudrun.sh`](deploy/gcp/deploy-cloudrun.sh).
+- **Kubernetes**: See manifests under [`k8s/`](k8s/).
+
+## License
+
+Licensed under the [Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](LICENSE) license by [@jpaquay](https://github.com/jpaquay).

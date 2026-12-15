@@ -1,0 +1,6 @@
+type,question,option_a,option_b,option_c,option_d,correct_option,correct_answer,tolerance,time_sec,image_url
+mcq,Which Go directive embeds static files into the compiled binary?,//go:bundle,//go:embed,//go:assets,//go:static,B,,,,15,
+mcq,True or False: Google Visualization CSV endpoints require an OAuth token for public sheets.,True,False,,,B,,,,12,
+mcq,Which HTTP status code indicates a WebSocket protocol upgrade?,101 Switching Protocols,200 OK,301 Moved Permanently,426 Upgrade Required,A,,,,20,
+text,Which HTTP header carries Google Cloud IAP assertions?,,,,,,X-Goog-IAP-JWT-Assertion,,25,
+number,What is the default idle room garbage collection TTL in minutes?,,,,,,30,0,20,

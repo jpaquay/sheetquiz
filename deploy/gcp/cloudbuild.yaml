@@ -1,0 +1,38 @@
+# Cloud Build configuration for SheetQuiz
+# Runs Go vet + unit tests before building and pushing the production scratch image.
+substitutions:
+  _REGION: "europe-west1"
+  _GAR_REPO: "sheetquiz"
+  _IMAGE_NAME: "sheetquiz"
+  _TAG: "latest"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - name: "docker.io/library/golang:1.24-alpine"
+    id: "test-sheetquiz"
+    env:
+      - "CGO_ENABLED=0"
+    entrypoint: "sh"
+    args:
+      - "-ceu"
+      - |
+        go vet ./...
+        go test -v ./...
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-and-push-sheetquiz"
+    args:
+      - "build"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_GAR_REPO}/${_IMAGE_NAME}:${_TAG}"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_GAR_REPO}/${_IMAGE_NAME}:latest"
+      - "-f"
+      - "Dockerfile"
+      - "."
+
+images:
+  - "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_GAR_REPO}/${_IMAGE_NAME}:${_TAG}"
+  - "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_GAR_REPO}/${_IMAGE_NAME}:latest"

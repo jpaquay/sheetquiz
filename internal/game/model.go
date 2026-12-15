@@ -1,0 +1,288 @@
+package game
+
+import (
+	"math"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/jpaquay/sheetquiz/internal/sheets"
+)
+
+type Phase string
+
+const (
+	PhaseLobby          Phase = "LOBBY"
+	PhaseQuestionActive Phase = "QUESTION_ACTIVE"
+	PhaseQuestionReveal Phase = "QUESTION_REVEAL"
+	PhaseLeaderboard    Phase = "LEADERBOARD"
+	PhasePodium         Phase = "PODIUM"
+)
+
+type QuestionStatus string
+
+const (
+	QuestionUnplayed QuestionStatus = "unplayed"
+	QuestionActive   QuestionStatus = "active"
+	QuestionRevealed QuestionStatus = "revealed"
+)
+
+// InboundMsg represents a WebSocket command received from a host or player connection.
+type InboundMsg struct {
+	PlayerID      string `json:"-"`
+	IsHost        bool   `json:"-"`
+	Type          string `json:"type"`
+	QuestionIndex int    `json:"question_index"`
+	Choice        int    `json:"choice"`
+	Text          string `json:"text"`
+	Phase         Phase  `json:"phase"`
+}
+
+// RoundAnswer stores a player's immutable submission and earned points for one question.
+type RoundAnswer struct {
+	Choice     int       `json:"-"`
+	Text       string    `json:"-"`
+	Correct    bool      `json:"-"`
+	Points     int       `json:"-"`
+	AnsweredAt time.Time `json:"-"`
+}
+
+// QuestionNavItem is a host-only navigation summary for the right-side question drawer.
+type QuestionNavItem struct {
+	Index         int            `json:"index"`
+	Type          string         `json:"type"`
+	Prompt        string         `json:"prompt"`
+	Status        QuestionStatus `json:"status"`
+	AnsweredCount int            `json:"answered_count"`
+	OptionCount   int            `json:"option_count,omitempty"`
+}
+
+// QuestionSnapshot provides an actor-synchronized view of a question for the voice service.
+type QuestionSnapshot struct {
+	Index         int
+	Total         int
+	Type          string
+	Prompt        string
+	Options       []string
+	Tolerance     float64
+	Status        QuestionStatus
+	Revealed      bool
+	CorrectIndex  int
+	CorrectAnswer string
+}
+
+// PlayerState holds the server-authoritative state for a joined player.
+type PlayerState struct {
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	Score         int                 `json:"score"`
+	Streak        int                 `json:"streak"`
+	Connected     bool                `json:"connected"`
+	LastDelta     int                 `json:"last_delta"`
+	AnsweredRound int                 `json:"-"`
+	LastChoice    int                 `json:"-"`
+	LastText      string              `json:"-"`
+	LastCorrect   bool                `json:"-"`
+	Answers       map[int]RoundAnswer `json:"-"`
+}
+
+// OpenAnswerEntry represents a player's submitted open-ended answer shown during reveal.
+type OpenAnswerEntry struct {
+	PlayerID   string `json:"player_id"`
+	PlayerName string `json:"player_name"`
+	Text       string `json:"text"`
+	Correct    bool   `json:"correct"`
+}
+
+// PublicQuestion is the sanitized question payload sent over WebSockets.
+// Answer keys are only populated during QUESTION_REVEAL and LEADERBOARD.
+type PublicQuestion struct {
+	Index         int      `json:"index"`
+	Type          string   `json:"type"`
+	Prompt        string   `json:"prompt"`
+	Options       []string `json:"options,omitempty"`
+	Tolerance     float64  `json:"tolerance,omitempty"`
+	TimeSec       int      `json:"time_sec"`
+	ImageURL      string   `json:"image_url,omitempty"`
+	CorrectIndex  *int     `json:"correct_index,omitempty"`
+	CorrectAnswer string   `json:"correct_answer,omitempty"`
+}
+
+// PlayerSelfView communicates personalized round feedback and reconnect state to a player.
+type PlayerSelfView struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Score       int    `json:"score"`
+	Streak      int    `json:"streak"`
+	LastDelta   int    `json:"last_delta"`
+	Rank        int    `json:"rank"`
+	HasAnswered bool   `json:"has_answered"`
+	LastChoice  int    `json:"last_choice"`
+	LastText    string `json:"last_text,omitempty"`
+}
+
+// StateSyncMsg synchronizes full room state on connect, reconnect, or phase transition.
+type StateSyncMsg struct {
+	Type            string            `json:"type"`
+	RoomCode        string            `json:"room_code"`
+	QuizTitle       string            `json:"quiz_title"`
+	ScoringMode     string            `json:"scoring_mode"`
+	Phase           Phase             `json:"phase"`
+	IsHost          bool              `json:"is_host"`
+	QuestionIndex   int               `json:"question_index"`
+	TotalQuestions  int               `json:"total_questions"`
+	CompletedCount  int               `json:"completed_count"`
+	QuestionStatus  QuestionStatus    `json:"question_status,omitempty"`
+	Questions       []QuestionNavItem `json:"questions,omitempty"`
+	ServerNowUnixMs int64             `json:"server_now_unix_ms"`
+	EndsAtUnixMs    int64             `json:"ends_at_unix_ms,omitempty"`
+	Players         []PlayerState     `json:"players"`
+	Leaderboard     []PlayerState     `json:"leaderboard,omitempty"`
+	Question        *PublicQuestion   `json:"question,omitempty"`
+	Counts          []int             `json:"counts,omitempty"`
+	OpenAnswers     []OpenAnswerEntry `json:"open_answers,omitempty"`
+	Answered        int               `json:"answered"`
+	TotalConnected  int               `json:"total_connected"`
+	Self            *PlayerSelfView   `json:"self,omitempty"`
+}
+
+// LobbyUpdateMsg notifies connected clients of roster/connection changes.
+type LobbyUpdateMsg struct {
+	Type    string        `json:"type"`
+	Players []PlayerState `json:"players"`
+}
+
+// AnswerCountMsg broadcasts live submission progress during QUESTION_ACTIVE.
+type AnswerCountMsg struct {
+	Type     string `json:"type"`
+	Answered int    `json:"answered"`
+	Total    int    `json:"total"`
+}
+
+// RevealMsg carries the round outcome, answer distribution, and updated leaderboard.
+type RevealMsg struct {
+	Type          string            `json:"type"`
+	CorrectIndex  int               `json:"correct_index"`
+	CorrectAnswer string            `json:"correct_answer,omitempty"`
+	Counts        []int             `json:"counts,omitempty"`
+	OpenAnswers   []OpenAnswerEntry `json:"open_answers,omitempty"`
+	Leaderboard   []PlayerState     `json:"leaderboard"`
+}
+
+// AnswerAckMsg confirms receipt of a player's answer for the active question.
+type AnswerAckMsg struct {
+	Type          string `json:"type"`
+	Accepted      bool   `json:"accepted"`
+	QuestionIndex int    `json:"question_index"`
+	Choice        int    `json:"choice"`
+	Text          string `json:"text,omitempty"`
+}
+
+// RoomInfo provides a read-only summary for HTTP metadata inspection.
+type RoomInfo struct {
+	RoomCode      string `json:"room_code"`
+	QuizTitle     string `json:"quiz_title"`
+	ScoringMode   string `json:"scoring_mode"`
+	QuestionCount int    `json:"question_count"`
+	Phase         Phase  `json:"phase"`
+	PlayerCount   int    `json:"player_count"`
+}
+
+// CalculateScore computes the server-authoritative points awarded for a correct answer.
+func CalculateScore(scoringMode string, elapsed, duration time.Duration, newStreak int) int {
+	pts := 1000
+	if scoringMode == "speed" && duration > 0 {
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		ratio := 1.0 - (elapsed.Seconds() / (2.0 * duration.Seconds()))
+		clamped := math.Max(0.5, math.Min(1.0, ratio))
+		pts = int(math.Round(1000.0 * clamped))
+	}
+	streakBonus := 0
+	if newStreak > 1 {
+		streakBonus = (newStreak - 1) * 100
+		if streakBonus > 500 {
+			streakBonus = 500
+		}
+	}
+	return pts + streakBonus
+}
+
+// IsOpenAnswerCorrect evaluates an open-ended text or numeric answer against QuestionSpec.
+func IsOpenAnswerCorrect(q sheets.QuestionSpec, raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(q.AcceptedAnswers) == 0 {
+		return false
+	}
+
+	if q.Type == sheets.QuestionTypeNumber {
+		guess, err := sheets.ParseFlexibleFloat(trimmed)
+		if err != nil {
+			return false
+		}
+		for _, ans := range q.AcceptedAnswers {
+			target, err := sheets.ParseFlexibleFloat(ans)
+			if err != nil {
+				continue
+			}
+			if math.Abs(guess-target) <= q.Tolerance+1e-9 {
+				return true
+			}
+		}
+		return false
+	}
+
+	normGuess := normalizeAnswerText(trimmed)
+	if normGuess == "" {
+		return false
+	}
+	for _, ans := range q.AcceptedAnswers {
+		if strings.TrimSpace(ans) == "*" {
+			return true
+		}
+		if normalizeAnswerText(ans) == normGuess {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeAnswerText(s string) string {
+	var b strings.Builder
+	prevSpace := true
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		r = foldAccent(r)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			prevSpace = false
+		} else if !prevSpace {
+			b.WriteByte(' ')
+			prevSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func foldAccent(r rune) rune {
+	switch r {
+	case 'à', 'á', 'â', 'ä', 'ã', 'å':
+		return 'a'
+	case 'ç':
+		return 'c'
+	case 'è', 'é', 'ê', 'ë':
+		return 'e'
+	case 'ì', 'í', 'î', 'ï':
+		return 'i'
+	case 'ñ':
+		return 'n'
+	case 'ò', 'ó', 'ô', 'ö', 'õ':
+		return 'o'
+	case 'ù', 'ú', 'û', 'ü':
+		return 'u'
+	case 'ý', 'ÿ':
+		return 'y'
+	default:
+		return r
+	}
+}

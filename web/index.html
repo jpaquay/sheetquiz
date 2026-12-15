@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>SheetQuiz — Live Quiz Engine</title>
+  <script>
+    (() => {
+      try {
+        const savedTheme = localStorage.getItem('sheetquiz_theme');
+        const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+        const theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : (prefersLight ? 'light' : 'dark');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a href="./" class="brand" id="brand-home">
+      <span class="brand-mark" aria-hidden="true">⚡</span>
+      <span class="brand-name">SheetQuiz</span>
+      <span class="edition-pill" data-i18n="edition_badge">Live Quiz</span>
+    </a>
+
+    <div class="topbar-actions">
+      <div class="topbar-meta" id="topbar-meta"></div>
+      <div class="iap-pill hidden" id="iap-admin-badge"></div>
+
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button type="button" class="chip-btn" id="lang-fr" data-lang="fr">FR</button>
+        <button type="button" class="chip-btn" id="lang-en" data-lang="en">EN</button>
+      </div>
+
+      <button type="button" class="icon-btn" id="sound-toggle" title="Toggle sound"></button>
+      <button type="button" class="icon-btn" id="theme-toggle" title="Toggle dark/light theme"></button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- LANDING VIEW -->
+    <section id="view-landing" class="view">
+      <div class="hero">
+        <h1 data-i18n="hero_title">Live Quiz Powered by Google Sheets</h1>
+        <p class="subtitle" data-i18n="hero_subtitle">Share a Google Sheet, scan the QR code, and play together in real time!</p>
+      </div>
+
+      <div class="landing-grid" id="landing-grid">
+        <article class="card card-host" id="landing-host-card">
+          <div class="card-badge" data-i18n="host_badge">Host Projector</div>
+          <h2 id="host-card-title" data-i18n="host_title">Launch a Quiz Room</h2>
+          <p class="muted" id="host-desc" data-i18n="host_desc" data-i18n-html>Share your Google Sheet as <strong>Anyone with the link can view</strong> and paste its URL or ID below.</p>
+          <div id="host-auth-box" class="host-auth-box hidden"></div>
+          <div id="host-signin-compact" class="host-signin-compact hidden"></div>
+          <form id="host-create-form" class="stack">
+            <label class="field">
+              <span data-i18n="sheet_url_label">Google Sheet URL or ID</span>
+              <input id="sheet-url-input" type="text" data-i18n-placeholder="sheet_url_placeholder" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off">
+            </label>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary" id="launch-btn" data-i18n="launch_btn">Launch Quiz Lobby</button>
+              <button type="button" class="btn btn-gold" id="demo-btn" data-i18n="demo_btn">Try Demo Quiz</button>
+            </div>
+          </form>
+          <p class="form-error" id="host-error" role="alert"></p>
+
+          <details class="guide" id="host-guide">
+            <summary data-i18n="guide_summary">Google Sheet Format Guide (Meta &amp; Questions tabs)</summary>
+            <div class="guide-body">
+              <p data-i18n="guide_tab1" data-i18n-html><strong>Tab 1: <code>Meta</code></strong> (Row 1 headers, Row 2 values)</p>
+              <code>title, default_time_sec, scoring_mode, webhook_url</code>
+              <p data-i18n="guide_tab2" data-i18n-html><strong>Tab 2: <code>Questions</code></strong> (Row 1 headers, Rows 2..N questions)</p>
+              <code>type, question, option_a, option_b, option_c, option_d, correct_option, correct_answer, tolerance, time_sec, image_url</code>
+              <p class="muted small" data-i18n="guide_note" data-i18n-html>Leave <code>option_c</code> and <code>option_d</code> blank for True/False questions.</p>
+            </div>
+          </details>
+        </article>
+
+        <article class="card card-player" id="landing-player-card">
+          <div class="card-badge accent" data-i18n="player_badge">Player Buzzer</div>
+          <h2 data-i18n="player_title">Join the Game</h2>
+          <p class="muted" id="player-room-preview" data-i18n="player_desc">Enter the 6-character room code shown on the big screen.</p>
+          <form id="player-join-form" class="stack">
+            <label class="field">
+              <span data-i18n="room_code_label">Room Code</span>
+              <input id="join-code-input" type="text" maxlength="6" placeholder="K7P9M2" autocomplete="off" autocapitalize="characters" required>
+            </label>
+            <label class="field">
+              <span data-i18n="nickname_label">Nickname</span>
+              <input id="join-name-input" type="text" maxlength="24" data-i18n-placeholder="nickname_placeholder" placeholder="Your name" autocomplete="off" required>
+            </label>
+            <button type="submit" class="btn btn-accent" id="join-btn" data-i18n="join_btn">Join Game</button>
+          </form>
+          <p class="form-error" id="player-error" role="alert"></p>
+        </article>
+      </div>
+
+      <div id="guest-join-toggle-wrap" class="guest-join-toggle hidden">
+        <span class="muted small" data-i18n="guest_join_toggle">Joining a room as a player instead?</span>
+        <button type="button" class="btn btn-secondary btn-compact" id="toggle-guest-join-btn" data-i18n="guest_join_btn">Enter room code</button>
+      </div>
+    </section>
+
+    <!-- HOST PROJECTOR VIEW -->
+    <section id="view-host" class="view hidden" aria-live="polite"></section>
+
+    <!-- PLAYER MOBILE CONTROLLER VIEW -->
+    <section id="view-player" class="view hidden" aria-live="polite"></section>
+  </main>
+
+  <footer class="site-footer" role="contentinfo">
+    <p>
+      SheetQuiz — Open-Source Live Quiz Engine &middot;
+      <a href="https://github.com/jpaquay/sheetquiz" target="_blank" rel="noopener noreferrer" class="footer-link">GitHub</a> &middot;
+      <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer" class="footer-link">CC BY-SA 4.0</a>
+    </p>
+  </footer>
+
+  <!-- RIGHT-SIDE HOST QUESTION NAVIGATION DRAWER (persistent across phase renders) -->
+  <div id="host-nav-root" class="host-nav-root hidden"></div>
+
+  <script src="./i18n.js"></script>
+  <script src="./sound.js"></script>
+  <script>
+    window.SheetQuiz = (() => {
+      const baseDir = new URL('.', window.location.href);
+
+      function apiUrl(path) {
+        return new URL(String(path).replace(/^\/+/, ''), baseDir).toString();
+      }
+
+      function wsUrl(room, token) {
+        const u = new URL('ws', baseDir);
+        u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        u.searchParams.set('room', room);
+        if (token) u.searchParams.set('token', token);
+        return u.toString();
+      }
+
+      function esc(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function safeImageUrl(raw) {
+        if (!raw) return '';
+        try {
+          const u = new URL(String(raw).trim(), window.location.href);
+          return u.protocol === 'https:' ? u.toString() : '';
+        } catch (_) {
+          return '';
+        }
+      }
+
+      function shapeSVG(idx) {
+        switch (idx) {
+          case 0:
+            return '<svg viewBox="0 0 32 32" aria-hidden="true"><polygon points="16,4 29,27 3,27" fill="currentColor"/></svg>';
+          case 1:
+            return '<svg viewBox="0 0 32 32" aria-hidden="true"><polygon points="16,3 29,16 16,29 3,16" fill="currentColor"/></svg>';
+          case 2:
+            return '<svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="12" fill="currentColor"/></svg>';
+          default:
+            return '<svg viewBox="0 0 32 32" aria-hidden="true"><rect x="5" y="5" width="22" height="22" rx="3" fill="currentColor"/></svg>';
+        }
+      }
+
+      function optionLetter(idx) {
+        return ['A', 'B', 'C', 'D'][idx] || '?';
+      }
+
+      function saveSession(data) {
+        try {
+          sessionStorage.setItem('sheetquiz_session', JSON.stringify(data));
+        } catch (_) {}
+      }
+
+      function loadSession() {
+        try {
+          const raw = sessionStorage.getItem('sheetquiz_session');
+          return raw ? JSON.parse(raw) : null;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function clearSession() {
+        try {
+          sessionStorage.removeItem('sheetquiz_session');
+        } catch (_) {}
+      }
+
+      // Wire topbar i18n, theme, and sound controls.
+      const i18n = window.SheetQuizI18n;
+      const audio = window.SheetQuizAudio;
+      const frBtn = document.getElementById('lang-fr');
+      const enBtn = document.getElementById('lang-en');
+      const themeBtn = document.getElementById('theme-toggle');
+      const soundBtn = document.getElementById('sound-toggle');
+
+      function syncControls() {
+        const lang = i18n.getLang();
+        frBtn.classList.toggle('active', lang === 'fr');
+        enBtn.classList.toggle('active', lang === 'en');
+
+        const isDark = document.documentElement.getAttribute('data-theme') !== 'light';
+        themeBtn.textContent = isDark ? '☀️' : '🌙';
+        themeBtn.setAttribute('aria-label', i18n.t(isDark ? 'theme_to_light' : 'theme_to_dark'));
+        themeBtn.setAttribute('title', i18n.t(isDark ? 'theme_to_light' : 'theme_to_dark'));
+
+        const sOn = audio.isEnabled();
+        soundBtn.textContent = sOn ? '🔔' : '🔕';
+        soundBtn.classList.toggle('muted-state', !sOn);
+        soundBtn.setAttribute('aria-label', i18n.t(sOn ? 'sound_on' : 'sound_off'));
+        soundBtn.setAttribute('title', i18n.t(sOn ? 'sound_on' : 'sound_off'));
+      }
+
+      frBtn.addEventListener('click', () => {
+        i18n.setLang('fr');
+        syncControls();
+      });
+      enBtn.addEventListener('click', () => {
+        i18n.setLang('en');
+        syncControls();
+      });
+      themeBtn.addEventListener('click', () => {
+        const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+        const next = cur === 'light' ? 'dark' : 'light';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem('sheetquiz_theme', next); } catch (_) {}
+        syncControls();
+      });
+      soundBtn.addEventListener('click', () => {
+        audio.setEnabled(!audio.isEnabled());
+        syncControls();
+      });
+
+      i18n.applyStaticTranslations();
+      syncControls();
+
+      return {
+        apiUrl,
+        wsUrl,
+        esc,
+        safeImageUrl,
+        shapeSVG,
+        optionLetter,
+        saveSession,
+        loadSession,
+        clearSession,
+      };
+    })();
+  </script>
+  <script defer src="./voice.js"></script>
+  <script defer src="./host.js"></script>
+  <script defer src="./player.js"></script>
+</body>
+</html>
