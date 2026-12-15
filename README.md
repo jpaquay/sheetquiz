@@ -2,6 +2,22 @@
 
 Single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded frontend, zero-auth Google Sheets CSV ingestion, optional Google OAuth for private spreadsheets, deterministic WebSocket actor state machine, QR-code player onboarding, and optional Gemini Live AI voice narration.
 
+## Preview
+
+| Host Landing | Host Lobby & QR Onboarding |
+|---|---|
+| ![Host Landing](docs/screenshots/landing.png) | ![Host Lobby](docs/screenshots/host-lobby.png) |
+
+| Host Projector (Active Question) | Mobile Player Buzzer |
+|---|---|
+| ![Host Question](docs/screenshots/host-question.png) | <img src="docs/screenshots/player-mobile.png" alt="Player Mobile Buzzer" width="240"> |
+
+## First Quiz in 30 Seconds
+
+1. **[Make a copy of the Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy)** ([view sample](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)) with pre-formatted `Meta` and `Questions` tabs.
+2. Edit your questions (`mcq`, `text`, or `number`) and set **Share → Anyone with the link (Viewer)** (or sign in with Google OAuth for private sheets).
+3. Paste the Sheet URL into SheetQuiz and click **Launch Quiz Lobby** — or click **Try Demo Quiz** to test immediately.
+
 ## Architecture
 
 - **Backend (`cmd/server`, `internal/game`, `internal/sheets`, `internal/auth`, `internal/voice`, `internal/qr`)**:
@@ -49,7 +65,7 @@ Create a Google Sheet with two tabs (`Meta` and `Questions`):
   - `time_sec`: Optional per-question timer override (`5`–`300`).
   - `image_url`: Optional `http://` or `https://` image URL displayed with the question.
 
-Sample CSV templates are available in [`docs/sample-meta.csv`](docs/sample-meta.csv) and [`docs/sample-questions.csv`](docs/sample-questions.csv).
+Start from the [Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([view](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)), or import [`docs/sample-meta.csv`](docs/sample-meta.csv) and [`docs/sample-questions.csv`](docs/sample-questions.csv).
 
 ## Quick Start
 

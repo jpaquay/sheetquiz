@@ -56,10 +56,13 @@
           <div id="host-auth-box" class="host-auth-box hidden"></div>
           <div id="host-signin-compact" class="host-signin-compact hidden"></div>
           <form id="host-create-form" class="stack">
-            <label class="field">
-              <span data-i18n="sheet_url_label">Google Sheet URL or ID</span>
+            <div class="field">
+              <div class="field-head">
+                <label for="sheet-url-input" data-i18n="sheet_url_label">Google Sheet URL or ID</label>
+                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="starter_sheet_link">Copy starter sheet ↗</a>
+              </div>
               <input id="sheet-url-input" type="text" data-i18n-placeholder="sheet_url_placeholder" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off">
-            </label>
+            </div>
             <div class="btn-row">
               <button type="submit" class="btn btn-primary" id="launch-btn" data-i18n="launch_btn">Launch Quiz Lobby</button>
               <button type="button" class="btn btn-gold" id="demo-btn" data-i18n="demo_btn">Try Demo Quiz</button>
@@ -70,6 +73,12 @@
           <details class="guide" id="host-guide">
             <summary data-i18n="guide_summary">Google Sheet Format Guide (Meta &amp; Questions tabs)</summary>
             <div class="guide-body">
+              <p class="guide-template">
+                <span data-i18n="guide_template_prefix">Fastest start:</span>
+                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_copy">Make a copy of the starter Google Sheet</a>
+                &middot;
+                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_view">Preview</a>
+              </p>
               <p data-i18n="guide_tab1" data-i18n-html><strong>Tab 1: <code>Meta</code></strong> (Row 1 headers, Row 2 values)</p>
               <code>title, default_time_sec, scoring_mode, webhook_url</code>
               <p data-i18n="guide_tab2" data-i18n-html><strong>Tab 2: <code>Questions</code></strong> (Row 1 headers, Rows 2..N questions)</p>

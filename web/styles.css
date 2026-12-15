@@ -500,6 +500,25 @@ body {
   font-weight: 600;
 }
 
+.field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-link {
+  color: var(--link-fg);
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.inline-link:hover {
+  text-decoration: underline;
+}
+
 .field input {
   width: 100%;
   padding: 12px 14px;
@@ -613,6 +632,10 @@ body {
 .guide-body {
   margin-top: 10px;
   font-size: 0.85rem;
+}
+
+.guide-template {
+  margin: 0 0 10px;
 }
 
 .guide-body code {
