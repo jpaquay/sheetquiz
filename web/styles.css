@@ -400,12 +400,6 @@ html[data-season="christmas"] .edition-pill {
   margin: 0;
 }
 
-.site-footer .footer-privacy-note {
-  margin: 0 0 6px;
-  font-size: 0.78rem;
-  opacity: 0.9;
-}
-
 .site-footer .footer-link {
   color: var(--link-fg);
   font-weight: 700;
