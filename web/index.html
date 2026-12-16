@@ -153,12 +153,36 @@
   </main>
 
   <footer class="site-footer" role="contentinfo">
+    <p class="footer-privacy-note" data-i18n="privacy_tagline">No login · No database · Your quiz lives in your Google Sheet and is cached in memory only during the session.</p>
     <p>
       SheetQuiz — Open-Source Live Quiz Engine &middot;
       <a href="https://github.com/jpaquay/sheetquiz" target="_blank" rel="noopener noreferrer" class="footer-link">GitHub</a> &middot;
-      <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer" class="footer-link">CC BY-SA 4.0</a><span class="footer-consent-wrap hidden" id="footer-consent-wrap"> &middot; <button type="button" data-nd-consent class="footer-consent-btn" data-i18n="cookie_btn" aria-expanded="false">🍪 Cookies</button></span>
+      <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer" class="footer-link">CC BY-SA 4.0</a> &middot;
+      <button type="button" id="privacy-open-btn" class="footer-consent-btn" data-i18n="privacy_btn">🔒 Privacy</button><span class="footer-consent-wrap hidden" id="footer-consent-wrap"> &middot; <button type="button" data-nd-consent class="footer-consent-btn" data-i18n="cookie_btn" aria-expanded="false">🍪 Cookies</button></span>
     </p>
   </footer>
+
+  <dialog id="privacy-dialog" class="privacy-dialog" closedby="any" aria-labelledby="privacy-dialog-title">
+    <div class="privacy-dialog-head">
+      <h1 id="privacy-dialog-title" class="privacy-dialog-title" data-i18n="privacy_title">Privacy &amp; Data — Zero Retention</h1>
+      <form method="dialog">
+        <button type="submit" class="icon-btn privacy-close-icon" id="privacy-close-x" aria-label="Close privacy note">✕</button>
+      </form>
+    </div>
+    <p class="privacy-dialog-lead" data-i18n="privacy_lead">SheetQuiz is stateless by design. Nothing is stored in a database.</p>
+    <ul class="privacy-list">
+      <li data-i18n="privacy_p1" data-i18n-html><strong>No login, no accounts</strong> — Join and play with just a temporary nickname. No sign-up or profile is created.</li>
+      <li data-i18n="privacy_p2" data-i18n-html><strong>Everything lives in your Google Sheet</strong> — Your questions stay in your spreadsheet. SheetQuiz only reads it when you launch a room and never modifies or archives it.</li>
+      <li data-i18n="privacy_p3" data-i18n-html><strong>Session-only memory cache</strong> — Questions, nicknames, and scores are cached in volatile server memory only while the game is live, then permanently wiped when the room ends or idles out.</li>
+      <li data-i18n="privacy_p4" data-i18n-html><strong>Minimal cookies</strong> — Essential session cookies keep your room connection alive (theme &amp; language stay in your browser). Optional analytics (GA4, zero ads) never collect nicknames, room codes, sheet URLs, or answers.</li>
+    </ul>
+    <div class="privacy-dialog-actions">
+      <button type="button" class="btn btn-secondary btn-compact hidden" id="privacy-cookies-btn" data-i18n="privacy_cookies_btn">🍪 Cookie settings</button>
+      <form method="dialog">
+        <button type="submit" class="btn btn-primary btn-compact" autofocus data-i18n="privacy_close">Got it</button>
+      </form>
+    </div>
+  </dialog>
 
   <!-- RIGHT-SIDE HOST QUESTION NAVIGATION DRAWER (persistent across phase renders) -->
   <div id="host-nav-root" class="host-nav-root hidden"></div>
@@ -249,6 +273,11 @@
       const editionPill = document.getElementById('edition-pill');
       const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
       const lightQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+      const privacyOpenBtn = document.getElementById('privacy-open-btn');
+      const privacyDialog = document.getElementById('privacy-dialog');
+      const privacyCloseX = document.getElementById('privacy-close-x');
+      const privacyCookiesBtn = document.getElementById('privacy-cookies-btn');
+      const footerConsentWrap = document.getElementById('footer-consent-wrap');
 
       const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
       const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -318,6 +347,10 @@
         soundBtn.classList.toggle('muted-state', !sOn);
         soundBtn.setAttribute('aria-label', i18n.t(sOn ? 'sound_on' : 'sound_off'));
         soundBtn.setAttribute('title', i18n.t(sOn ? 'sound_on' : 'sound_off'));
+
+        if (privacyCloseX) {
+          privacyCloseX.setAttribute('aria-label', i18n.t('privacy_close_aria'));
+        }
       }
 
       frBtn.addEventListener('click', () => {
@@ -359,6 +392,38 @@
         audio.setEnabled(!audio.isEnabled());
         syncControls();
       });
+
+      if (privacyOpenBtn && privacyDialog && typeof privacyDialog.showModal === 'function') {
+        privacyOpenBtn.addEventListener('click', () => {
+          if (privacyCookiesBtn) {
+            const cookiesVisible = Boolean(footerConsentWrap && !footerConsentWrap.classList.contains('hidden'));
+            privacyCookiesBtn.classList.toggle('hidden', !cookiesVisible);
+          }
+          if (privacyCloseX) {
+            privacyCloseX.setAttribute('aria-label', i18n.t('privacy_close_aria'));
+          }
+          privacyDialog.showModal();
+        });
+        if (privacyCookiesBtn) {
+          privacyCookiesBtn.addEventListener('click', () => {
+            privacyDialog.close();
+            window.SheetQuizAnalytics?.openConsent();
+          });
+        }
+        if (!('closedBy' in HTMLDialogElement.prototype)) {
+          let pressedOutside = false;
+          const isOutside = (e) => {
+            const r = privacyDialog.getBoundingClientRect();
+            return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          };
+          privacyDialog.addEventListener('pointerdown', (e) => {
+            pressedOutside = isOutside(e);
+          });
+          privacyDialog.addEventListener('pointerup', (e) => {
+            if (pressedOutside && isOutside(e)) privacyDialog.close();
+          });
+        }
+      }
 
       if (lightQuery && lightQuery.addEventListener) {
         lightQuery.addEventListener('change', () => {

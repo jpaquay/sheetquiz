@@ -644,6 +644,11 @@ func TestAnalyticsInjectionAndCSP(t *testing.T) {
 		if strings.Contains(body, `name="sq-ga-id"`) || strings.Contains(body, `./analytics.js`) {
 			t.Fatalf("GET %s unexpectedly injected GA tags when disabled", p)
 		}
+		for _, wantPrivacy := range []string{`id="privacy-dialog"`, `id="privacy-open-btn"`} {
+			if !strings.Contains(body, wantPrivacy) {
+				t.Fatalf("GET %s (disabled) missing %q", p, wantPrivacy)
+			}
+		}
 		csp := resp.Header.Get("Content-Security-Policy")
 		if strings.Contains(csp, "googletagmanager.com") || strings.Contains(csp, "google-analytics.com") {
 			t.Fatalf("GET %s CSP unexpectedly includes Google Analytics when disabled: %q", p, csp)
@@ -671,6 +676,8 @@ func TestAnalyticsInjectionAndCSP(t *testing.T) {
 			`<meta name="sq-ga-domain" content="example.com">`,
 			`<script defer src="./analytics.js"></script>`,
 			`data-nd-consent`,
+			`id="privacy-dialog"`,
+			`id="privacy-open-btn"`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("GET %s missing %q", p, want)
