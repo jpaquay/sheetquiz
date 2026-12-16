@@ -46,9 +46,20 @@ type config struct {
 	googleClientID    string
 	googleClientSec   string
 	googleRedirectURL string
+	picker            pickerConfig
 	gaMeasurementID   string
 	gaCookieDomain    string
 	voice             voice.Config
+}
+
+type pickerConfig struct {
+	ClientID string
+	APIKey   string
+	AppID    string
+}
+
+func (p pickerConfig) Enabled() bool {
+	return p.ClientID != "" && p.APIKey != "" && p.AppID != ""
 }
 
 var (
@@ -108,6 +119,11 @@ func loadConfig() config {
 		}
 	}
 	iapReq, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("IAP_REQUIRED")))
+	googleClientID := strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_CLIENT_ID"))
+	pickerClientID := strings.TrimSpace(os.Getenv("GOOGLE_PICKER_CLIENT_ID"))
+	if pickerClientID == "" {
+		pickerClientID = googleClientID
+	}
 	return config{
 		port:              port,
 		publicBaseURL:     strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),
@@ -119,9 +135,14 @@ func loadConfig() config {
 		iapRequired:       iapReq,
 		iapAudience:       strings.TrimSpace(os.Getenv("IAP_AUDIENCE")),
 		iapAdminEmails:    auth.ParseAdminEmails(os.Getenv("IAP_ADMIN_EMAILS")),
-		googleClientID:    strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_CLIENT_ID")),
+		googleClientID:    googleClientID,
 		googleClientSec:   strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_CLIENT_SECRET")),
 		googleRedirectURL: strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_REDIRECT_URL")),
+		picker: pickerConfig{
+			ClientID: pickerClientID,
+			APIKey:   strings.TrimSpace(os.Getenv("GOOGLE_PICKER_API_KEY")),
+			AppID:    strings.TrimSpace(os.Getenv("GOOGLE_PICKER_APP_ID")),
+		},
 		gaMeasurementID:   parseGAMeasurementID(os.Getenv("GA_MEASUREMENT_ID")),
 		gaCookieDomain:    parseGACookieDomain(os.Getenv("GA_COOKIE_DOMAIN")),
 		voice:             voice.ConfigFromEnv(),
@@ -164,7 +185,7 @@ func main() {
 			log.Fatalf("invalid HOST_PROXY_TARGET %q", cfg.hostProxyTarget)
 		}
 		mux.Handle("/", newHostProxyHandler(targetURL, iapVerifier, signer.KeyMaterial()))
-		handler = securityHeadersMiddleware(buildContentSecurityPolicy(cfg.gaMeasurementID != ""), mux)
+		handler = securityHeadersMiddleware(buildContentSecurityPolicy(cfg.gaMeasurementID != "", cfg.picker.Enabled()), mux)
 	} else {
 		googleOAuth, err := auth.NewGoogleOAuth(auth.GoogleOAuthConfig{
 			ClientID:      cfg.googleClientID,
@@ -184,7 +205,7 @@ func main() {
 		hub = game.NewHub(cfg.roomTTL, time.Minute)
 		defer hub.Close()
 
-		handler = buildAppHandler(mux, hub, signer, iapVerifier, googleOAuth, voiceService, cfg.publicBaseURL, cfg.hostBaseURL, origins, cfg.gaMeasurementID, cfg.gaCookieDomain)
+		handler = buildAppHandler(mux, hub, signer, iapVerifier, googleOAuth, voiceService, cfg.publicBaseURL, cfg.hostBaseURL, origins, cfg.gaMeasurementID, cfg.gaCookieDomain, cfg.picker)
 	}
 
 	srv := &http.Server{
@@ -197,8 +218,8 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("sheetquiz listening on :%s (proxy_mode=%v, iap_required=%v, google_oauth=%v, gemini_live=%v, voice_model=%s, ga_enabled=%v)",
-			cfg.port, cfg.hostProxyTarget != "", cfg.iapRequired, googleConfigured, cfg.voice.Enabled(), cfg.voice.Model, cfg.gaMeasurementID != "")
+		log.Printf("sheetquiz listening on :%s (proxy_mode=%v, iap_required=%v, google_oauth=%v, google_picker=%v, gemini_live=%v, voice_model=%s, ga_enabled=%v)",
+			cfg.port, cfg.hostProxyTarget != "", cfg.iapRequired, googleConfigured, cfg.picker.Enabled(), cfg.voice.Enabled(), cfg.voice.Model, cfg.gaMeasurementID != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server: %v", err)
 		}
@@ -223,7 +244,12 @@ func buildAppHandler(
 	wsOrigins []string,
 	gaMeasurementID string,
 	gaCookieDomain string,
+	picker ...pickerConfig,
 ) http.Handler {
+	var pickerCfg pickerConfig
+	if len(picker) > 0 {
+		pickerCfg = picker[0]
+	}
 	createLimiter := newIPRateLimiter(10, time.Minute)
 	joinLimiter := newIPRateLimiter(30, time.Minute)
 
@@ -236,7 +262,7 @@ func buildAppHandler(
 	mux.HandleFunc("GET /host/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/host", http.StatusMovedPermanently)
 	})
-	mux.HandleFunc("GET /api/auth/me", handleAuthMe(iapVerifier, googleOAuth, hostBaseURL))
+	mux.HandleFunc("GET /api/auth/me", handleAuthMe(iapVerifier, googleOAuth, pickerCfg, hostBaseURL))
 	if googleOAuth != nil {
 		mux.HandleFunc("GET /api/oauth/google/start", googleOAuth.HandleStart(iapVerifier))
 		mux.HandleFunc("GET /api/oauth/google/callback", googleOAuth.HandleCallback(iapVerifier))
@@ -246,14 +272,14 @@ func buildAppHandler(
 		mux.HandleFunc("GET /api/voice/status", voiceService.HandleStatus)
 		mux.HandleFunc("GET /ws/voice", voiceService.HandleWS(hub, signer))
 	}
-	mux.Handle("POST /api/rooms", rateLimitMiddleware(createLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, publicBaseURL)))
+	mux.Handle("POST /api/rooms", rateLimitMiddleware(createLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, pickerCfg, publicBaseURL)))
 	mux.HandleFunc("GET /api/rooms/{code}", handleGetRoom(hub))
 	mux.HandleFunc("GET /api/rooms/{code}/qr", qr.Handler(hub, publicBaseURL))
 	mux.Handle("POST /api/rooms/{code}/join", rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer)))
 	mux.HandleFunc("GET /ws", handleWS(hub, signer, wsOrigins))
 	mux.Handle("GET /", http.FileServerFS(web.Assets))
 
-	return securityHeadersMiddleware(buildContentSecurityPolicy(cleanGAID != ""), cacheControlMiddleware(gzipMiddleware(mux)))
+	return securityHeadersMiddleware(buildContentSecurityPolicy(cleanGAID != "", pickerCfg.Enabled()), cacheControlMiddleware(gzipMiddleware(mux)))
 }
 
 func allowedOriginPatterns(publicBaseURL, hostBaseURL, extraOrigins string) []string {
@@ -404,9 +430,10 @@ func newHostProxyHandlerWithTransport(target *url.URL, iap *auth.IAPVerifier, pr
 	})
 }
 
-func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, hostURL string) http.HandlerFunc {
+func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker pickerConfig, hostURL string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		oauthConfigured := googleOAuth != nil && googleOAuth.Configured()
+		pickerConfigured := picker.Enabled()
 		googleConnected := false
 		googleEmail := ""
 		if googleOAuth != nil {
@@ -416,8 +443,19 @@ func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, hostURL 
 			}
 		}
 
+		addPickerFields := func(m map[string]any, allow bool) {
+			if allow && pickerConfigured {
+				m["picker_configured"] = true
+				m["picker_client_id"] = picker.ClientID
+				m["picker_api_key"] = picker.APIKey
+				m["picker_app_id"] = picker.AppID
+			} else {
+				m["picker_configured"] = false
+			}
+		}
+
 		if !iap.Required() {
-			writeJSON(w, http.StatusOK, map[string]any{
+			resp := map[string]any{
 				"iap_required":     false,
 				"authenticated":    false,
 				"is_admin":         true,
@@ -425,7 +463,9 @@ func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, hostURL 
 				"oauth_configured": oauthConfigured,
 				"google_connected": googleConnected,
 				"google_email":     googleEmail,
-			})
+			}
+			addPickerFields(resp, true)
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 		ident, err := iap.VerifyRequest(r.Context(), r)
@@ -434,7 +474,7 @@ func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, hostURL 
 			if ident != nil {
 				email = ident.Email
 			}
-			writeJSON(w, http.StatusOK, map[string]any{
+			resp := map[string]any{
 				"iap_required":     true,
 				"authenticated":    ident != nil,
 				"email":            email,
@@ -443,10 +483,12 @@ func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, hostURL 
 				"oauth_configured": oauthConfigured,
 				"google_connected": false,
 				"google_email":     "",
-			})
+			}
+			addPickerFields(resp, false)
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"iap_required":     true,
 			"authenticated":    true,
 			"email":            ident.Email,
@@ -455,11 +497,13 @@ func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, hostURL 
 			"oauth_configured": oauthConfigured,
 			"google_connected": googleConnected,
 			"google_email":     googleEmail,
-		})
+		}
+		addPickerFields(resp, ident.IsAdmin)
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
-func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, publicBaseURL string) http.HandlerFunc {
+func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker pickerConfig, publicBaseURL string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if iap.Required() {
 			if _, err := iap.VerifyRequest(r.Context(), r); err != nil {
@@ -473,11 +517,12 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 		}
 
 		var req struct {
-			SheetURL string `json:"sheet_url"`
-			Demo     bool   `json:"demo"`
-			Lang     string `json:"lang"`
+			SheetURL          string `json:"sheet_url"`
+			Demo              bool   `json:"demo"`
+			Lang              string `json:"lang"`
+			GoogleAccessToken string `json:"google_access_token"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid JSON request body")
 			return
 		}
@@ -493,7 +538,13 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 				writeError(w, http.StatusBadRequest, "sheet_url is required")
 				return
 			}
-			if googleOAuth != nil {
+			if pickerTok := strings.TrimSpace(req.GoogleAccessToken); pickerTok != "" {
+				spec, err = sheets.LoadFromURLWithOAuth(r.Context(), req.SheetURL, pickerTok)
+				if errors.Is(err, sheets.ErrOAuthTokenExpired) {
+					writeError(w, http.StatusUnauthorized, "google_picker_token_expired")
+					return
+				}
+			} else if googleOAuth != nil {
 				if oauthSess, ok := googleOAuth.ReadSession(r); ok {
 					spec, err = sheets.LoadFromURLWithOAuth(r.Context(), req.SheetURL, oauthSess.AccessToken)
 					if errors.Is(err, sheets.ErrOAuthTokenExpired) {
@@ -505,9 +556,18 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 			}
 			if spec == nil && err == nil {
 				spec, err = sheets.LoadFromURL(r.Context(), req.SheetURL)
-				if errors.Is(err, sheets.ErrPublicSheetAuthGate) && googleOAuth != nil && googleOAuth.Configured() {
-					writeError(w, http.StatusUnprocessableEntity, "Sheet is private; click 'Connect Google Sheets' to read it with your Google account, or share it publicly.")
-					return
+				if errors.Is(err, sheets.ErrPublicSheetAuthGate) {
+					switch {
+					case picker.Enabled() && googleOAuth != nil && googleOAuth.Configured():
+						writeError(w, http.StatusUnprocessableEntity, "Sheet is private; use 'Browse Google Drive' or 'Connect Google Sheets', or share it publicly.")
+						return
+					case picker.Enabled():
+						writeError(w, http.StatusUnprocessableEntity, "Sheet is private; click 'Browse Google Drive' to pick it with one-file access, or share it publicly.")
+						return
+					case googleOAuth != nil && googleOAuth.Configured():
+						writeError(w, http.StatusUnprocessableEntity, "Sheet is private; click 'Connect Google Sheets' to read it with your Google account, or share it publicly.")
+						return
+					}
 				}
 			}
 			if err != nil {
@@ -696,11 +756,37 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func buildContentSecurityPolicy(analyticsEnabled bool) string {
-	if !analyticsEnabled {
-		return "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; media-src 'self' blob:; connect-src 'self' wss: ws:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool) string {
+	scriptSrc := "'self' 'unsafe-inline'"
+	if analyticsEnabled {
+		scriptSrc += " https://www.googletagmanager.com https://*.googletagmanager.com"
 	}
-	return "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://*.googletagmanager.com; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; media-src 'self' blob:; connect-src 'self' wss: ws: https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+	if pickerEnabled {
+		scriptSrc += " https://apis.google.com https://accounts.google.com"
+	}
+
+	styleSrc := "'self' 'unsafe-inline'"
+	if pickerEnabled {
+		styleSrc += " https://accounts.google.com"
+	}
+
+	connectSrc := "'self' wss: ws:"
+	if analyticsEnabled {
+		connectSrc += " https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com"
+	}
+	if pickerEnabled {
+		connectSrc += " https://apis.google.com https://accounts.google.com https://docs.google.com https://www.googleapis.com"
+	}
+
+	csp := "default-src 'self'; script-src " + scriptSrc +
+		"; style-src " + styleSrc +
+		"; img-src 'self' https: data:; media-src 'self' blob:; connect-src " + connectSrc +
+		"; font-src 'self' data:"
+	if pickerEnabled {
+		csp += "; frame-src 'self' https://docs.google.com https://accounts.google.com"
+	}
+	csp += "; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+	return csp
 }
 
 func securityHeadersMiddleware(csp string, next http.Handler) http.Handler {

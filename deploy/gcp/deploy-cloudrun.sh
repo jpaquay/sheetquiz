@@ -26,6 +26,7 @@ GEMINI_LIVE_MODEL="${GEMINI_LIVE_MODEL:-gemini-4-live}"
 GEMINI_LIVE_VOICE="${GEMINI_LIVE_VOICE:-Puck}"
 GA_MEASUREMENT_ID="${GA_MEASUREMENT_ID:-}"
 GA_COOKIE_DOMAIN="${GA_COOKIE_DOMAIN:-}"
+GOOGLE_PICKER_APP_ID="${GOOGLE_PICKER_APP_ID:-}"
 
 TAG="${TAG:-$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M)}"
 
@@ -54,9 +55,10 @@ Environment variables:
   IAP_ADMIN_EMAILS   Comma-separated allowlist of authorized host emails
   GEMINI_LIVE_MODEL  Gemini Live model name (default: gemini-4-live)
   GEMINI_LIVE_VOICE  Default prebuilt voice (default: Puck)
-  GA_MEASUREMENT_ID  Optional GA4 Measurement ID (e.g. G-XXXXXXXXXX)
-  GA_COOKIE_DOMAIN   Optional parent cookie domain for shared consent (e.g. example.com)
-  TAG                Image tag (default: git short SHA)
+  GA_MEASUREMENT_ID     Optional GA4 Measurement ID (e.g. G-XXXXXXXXXX)
+  GA_COOKIE_DOMAIN      Optional parent cookie domain for shared consent (e.g. example.com)
+  GOOGLE_PICKER_APP_ID  Optional GCP project number for Google Picker drive.file selection
+  TAG                   Image tag (default: git short SHA)
 EOF
       exit 0
       ;;
@@ -103,6 +105,7 @@ run_cmd gcloud services enable \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
   sheets.googleapis.com \
+  picker.googleapis.com \
   --project="${RUN_PROJECT}"
 
 if [[ "${SKIP_BUILD}" == "false" ]]; then
@@ -150,12 +153,23 @@ else
   echo "WARN: Secret 'sheetquiz-gemini-api-key' not found in ${RUN_PROJECT} (voice host will stay in browser fallback mode)."
 fi
 
+HAS_OAUTH_CLIENT_ID=false
 if check_secret "sheetquiz-google-oauth-client-id" && check_secret "sheetquiz-google-oauth-client-secret"; then
   bind_secret_accessor "sheetquiz-google-oauth-client-id"
   bind_secret_accessor "sheetquiz-google-oauth-client-secret"
   SECRETS_ARG="${SECRETS_ARG:+${SECRETS_ARG},}GOOGLE_OAUTH_CLIENT_ID=sheetquiz-google-oauth-client-id:latest,GOOGLE_OAUTH_CLIENT_SECRET=sheetquiz-google-oauth-client-secret:latest"
+  HAS_OAUTH_CLIENT_ID=true
 else
-  echo "WARN: Google OAuth secrets ('sheetquiz-google-oauth-client-id', 'sheetquiz-google-oauth-client-secret') not found in ${RUN_PROJECT} (only public sheets will load)."
+  echo "WARN: Google OAuth secrets ('sheetquiz-google-oauth-client-id', 'sheetquiz-google-oauth-client-secret') not found in ${RUN_PROJECT} (only public sheets will load without Picker)."
+fi
+
+if check_secret "sheetquiz-google-picker-api-key"; then
+  bind_secret_accessor "sheetquiz-google-picker-api-key"
+  SECRETS_ARG="${SECRETS_ARG:+${SECRETS_ARG},}GOOGLE_PICKER_API_KEY=sheetquiz-google-picker-api-key:latest"
+  if [[ "${HAS_OAUTH_CLIENT_ID}" == "false" ]] && check_secret "sheetquiz-google-oauth-client-id"; then
+    bind_secret_accessor "sheetquiz-google-oauth-client-id"
+    SECRETS_ARG="${SECRETS_ARG:+${SECRETS_ARG},}GOOGLE_PICKER_CLIENT_ID=sheetquiz-google-oauth-client-id:latest"
+  fi
 fi
 
 ENV_VARS="ROOM_TTL=60m,GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL},GEMINI_LIVE_VOICE=${GEMINI_LIVE_VOICE},IAP_REQUIRED=${IAP_REQUIRED}"
@@ -179,6 +193,9 @@ if [[ -n "${GA_MEASUREMENT_ID}" ]]; then
 fi
 if [[ -n "${GA_COOKIE_DOMAIN}" ]]; then
   ENV_VARS="${ENV_VARS},GA_COOKIE_DOMAIN=${GA_COOKIE_DOMAIN}"
+fi
+if [[ -n "${GOOGLE_PICKER_APP_ID}" ]]; then
+  ENV_VARS="${ENV_VARS},GOOGLE_PICKER_APP_ID=${GOOGLE_PICKER_APP_ID}"
 fi
 
 DEPLOY_ARGS=(

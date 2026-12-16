@@ -66,6 +66,9 @@ spec:
             #   value: "G-XXXXXXXXXX"
             # - name: GA_COOKIE_DOMAIN
             #   value: "example.com"
+            # Optional Google Drive Picker (uses drive.file least-privilege scope):
+            # - name: GOOGLE_PICKER_APP_ID
+            #   value: "YOUR_PROJECT_NUMBER"
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:
@@ -86,6 +89,16 @@ spec:
             #   valueFrom:
             #     secretKeyRef:
             #       name: sheetquiz-google-oauth-client-secret
+            #       key: latest
+            # - name: GOOGLE_PICKER_CLIENT_ID
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-oauth-client-id
+            #       key: latest
+            # - name: GOOGLE_PICKER_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-picker-api-key
             #       key: latest
           startupProbe:
             httpGet:

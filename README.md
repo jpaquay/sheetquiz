@@ -17,8 +17,8 @@ Single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded frontend, 
 ## First Quiz in 30 Seconds
 
 1. **[Make a copy of the Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy)** ([view sample](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)) with pre-formatted `Meta` and `Questions` tabs.
-2. Edit your questions (`mcq`, `text`, or `number`) and set **Share → Anyone with the link (Viewer)** (or sign in with Google OAuth for private sheets).
-3. Open **[quiz.netdev.be](https://quiz.netdev.be)** (or your self-hosted instance), paste the Sheet URL, and click **Launch Quiz Lobby** — or click **Try Demo Quiz** to test immediately.
+2. Edit your questions (`mcq`, `text`, or `number`) and set **Share → Anyone with the link (Viewer)** — or keep the Sheet private and use **Browse Google Drive** (`drive.file` Picker) or server-side Google OAuth.
+3. Open **[quiz.netdev.be](https://quiz.netdev.be)** (or your self-hosted instance), paste the Sheet URL or pick it from Drive, and click **Launch Quiz Lobby** — or click **Try Demo Quiz** to test immediately.
 
 ## Architecture
 
@@ -36,7 +36,23 @@ Single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded frontend, 
 
 - **Google Sheets Integration**:
   - Zero-auth ingestion via Google Visualization CSV (`/gviz/tq?tqx=out:csv`) for sheets shared as **Anyone with the link can view**.
-  - Optional **Google OAuth 2.0** (`spreadsheets.readonly`) so hosts can load private Google Sheets directly.
+  - **Browse Google Drive (`drive.file` scope)**: optional Google Picker flow (`GOOGLE_PICKER_CLIENT_ID`, `GOOGLE_PICKER_API_KEY`, `GOOGLE_PICKER_APP_ID`) that lazy-loads Google Identity Services only on click, grants access only to the selected spreadsheet, sends the short-lived token once on `POST /api/rooms`, and discards it immediately without OAuth cookies.
+  - Optional **Google OAuth 2.0** (`spreadsheets.readonly`) so authenticated hosts can connect persistent access to private Google Sheets.
+
+```mermaid
+sequenceDiagram
+  participant Host as Host Browser
+  participant GIS as Google Identity Services & Picker (drive.file)
+  participant Server as SheetQuiz Server
+  participant Sheets as Google Sheets API v4
+
+  Host->>GIS: Click "Browse Google Drive" (lazy-loaded on click)
+  GIS-->>Host: In-memory token for selected spreadsheet only
+  Host->>Server: POST /api/rooms (sheet_url + google_access_token)
+  Server->>Sheets: Fetch Meta & Questions once into room memory
+  Sheets-->>Server: QuizSpec
+  Server-->>Host: Room Code + QR (client clears token)
+```
 - **Question Types**:
   - **MCQ** (`mcq`): 2–4 options (supports True/False with 2 options).
   - **Open Text** (`text`): accent- and case-insensitive matching with pipe-separated (`|`) accepted aliases.
@@ -110,6 +126,9 @@ docker run --rm -p 8080:8080 \
 | `GOOGLE_OAUTH_CLIENT_ID` | `""` | Optional Google OAuth 2.0 Web Client ID for private Sheets (`spreadsheets.readonly`) |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | `""` | Optional Google OAuth 2.0 Web Client Secret |
 | `GOOGLE_OAUTH_REDIRECT_URL` | `""` | Explicit OAuth callback URL override |
+| `GOOGLE_PICKER_CLIENT_ID` | `GOOGLE_OAUTH_CLIENT_ID` | Optional OAuth Client ID for browser Google Picker (`drive.file` single-file scope) |
+| `GOOGLE_PICKER_API_KEY` | `""` | Optional referrer-restricted Google Picker API Key |
+| `GOOGLE_PICKER_APP_ID` | `""` | Optional GCP Project Number for `PickerBuilder.setAppId` |
 | `IAP_REQUIRED` | `false` | Require ES256 Google Cloud IAP JWT on host endpoints (`/api/rooms`, `/api/oauth/google/*`) |
 | `IAP_AUDIENCE` | `""` | Expected IAP JWT audience (comma-separated) |
 | `IAP_ADMIN_EMAILS` | `""` | Comma-separated allowlist of authorized host emails (fails closed when `IAP_REQUIRED=true` and empty) |

@@ -19,6 +19,9 @@
 
   const createForm = document.getElementById('host-create-form');
   const sheetInput = document.getElementById('sheet-url-input');
+  const drivePickerRow = document.getElementById('drive-picker-row');
+  const drivePickerBtn = document.getElementById('drive-picker-btn');
+  const drivePickerStatus = document.getElementById('drive-picker-status');
   const demoBtn = document.getElementById('demo-btn');
   const launchBtn = document.getElementById('launch-btn');
   const hostError = document.getElementById('host-error');
@@ -37,6 +40,11 @@
   let hostBlockedByIAP = false;
   let isCreatingRoom = false;
   let activeCreateAction = '';
+  let pickerToken = '';
+  let pickerSheetID = '';
+  let pickerSheetName = '';
+  let pickerBusy = false;
+  const externalScriptLoads = new Map();
   let guestJoinExpanded = false;
   let wsConnState = 'connected';
   let lastPhase = '';
@@ -71,6 +79,153 @@
     });
   }
 
+  function extractSheetID(raw) {
+    const s = String(raw || '').trim();
+    const m = s.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+    if (m) return m[1];
+    return /^[a-zA-Z0-9-_]{20,}$/.test(s) ? s : '';
+  }
+
+  function syncDrivePickerUI() {
+    const show = Boolean(authInfo && authInfo.picker_configured && !(authInfo.iap_required && !authInfo.is_admin));
+    if (drivePickerRow) drivePickerRow.classList.toggle('hidden', !show);
+    if (drivePickerBtn) {
+      drivePickerBtn.disabled = !show || pickerBusy || isCreatingRoom || hostBlockedByIAP;
+      drivePickerBtn.textContent = pickerBusy ? t('drive_picker_loading') : t('drive_picker_btn');
+    }
+    if (drivePickerStatus) {
+      if (pickerToken && pickerSheetID) {
+        drivePickerStatus.textContent = t('drive_picker_selected', { name: pickerSheetName || pickerSheetID });
+        drivePickerStatus.classList.remove('hidden');
+      } else {
+        drivePickerStatus.textContent = '';
+        drivePickerStatus.classList.add('hidden');
+      }
+    }
+  }
+
+  function loadExternalScript(src) {
+    if (externalScriptLoads.has(src)) return externalScriptLoads.get(src);
+    const p = new Promise((resolve, reject) => {
+      const existing = document.querySelector(`script[src="${src}"]`);
+      if (existing && existing.dataset.loaded === '1') {
+        resolve();
+        return;
+      }
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.defer = true;
+      s.onload = () => {
+        s.dataset.loaded = '1';
+        resolve();
+      };
+      s.onerror = () => {
+        externalScriptLoads.delete(src);
+        reject(new Error('script_load_failed'));
+      };
+      document.head.appendChild(s);
+    });
+    externalScriptLoads.set(src, p);
+    return p;
+  }
+
+  async function ensurePickerReady() {
+    await Promise.all([
+      loadExternalScript('https://accounts.google.com/gsi/client'),
+      loadExternalScript('https://apis.google.com/js/api.js'),
+    ]);
+    if (!window.google || !window.google.accounts || !window.google.accounts.oauth2 || !window.gapi) {
+      throw new Error('picker_unavailable');
+    }
+    if (!window.google.picker || !window.google.picker.PickerBuilder) {
+      await new Promise((resolve, reject) => {
+        window.gapi.load('picker', {
+          callback: resolve,
+          onerror: () => reject(new Error('picker_load_failed')),
+        });
+      });
+    }
+  }
+
+  function openGoogleDrivePicker() {
+    if (!authInfo || !authInfo.picker_configured || pickerBusy) return;
+    hostError.textContent = '';
+    pickerBusy = true;
+    syncDrivePickerUI();
+
+    ensurePickerReady()
+      .then(() => {
+        const tokenClient = window.google.accounts.oauth2.initTokenClient({
+          client_id: authInfo.picker_client_id,
+          scope: 'https://www.googleapis.com/auth/drive.file',
+          callback: (resp) => {
+            if (!resp || resp.error || !resp.access_token) {
+              pickerBusy = false;
+              syncDrivePickerUI();
+              if (resp && resp.error && resp.error !== 'access_denied') {
+                hostError.textContent = t('drive_picker_load_err');
+              }
+              return;
+            }
+            const accessToken = resp.access_token;
+            const view = new window.google.picker.View(window.google.picker.ViewId.SPREADSHEETS);
+            const picker = new window.google.picker.PickerBuilder()
+              .addView(view)
+              .setLocale(i18n.getLang())
+              .setOAuthToken(accessToken)
+              .setDeveloperKey(authInfo.picker_api_key)
+              .setAppId(authInfo.picker_app_id)
+              .setOrigin(window.location.origin)
+              .setCallback((data) => {
+                if (data && data.action === window.google.picker.Action.PICKED && data.docs && data.docs[0]) {
+                  const doc = data.docs[0];
+                  pickerToken = accessToken;
+                  pickerSheetID = doc.id || '';
+                  pickerSheetName = doc.name || doc.id || '';
+                  if (sheetInput) {
+                    sheetInput.value = doc.url || `https://docs.google.com/spreadsheets/d/${encodeURIComponent(pickerSheetID)}`;
+                  }
+                  syncDrivePickerUI();
+                  if (launchBtn) launchBtn.focus();
+                }
+              })
+              .build();
+            pickerBusy = false;
+            syncDrivePickerUI();
+            picker.setVisible(true);
+          },
+          error_callback: (err) => {
+            pickerBusy = false;
+            syncDrivePickerUI();
+            if (err && err.type === 'popup_failed_to_open') {
+              hostError.textContent = t('drive_picker_popup_err');
+            }
+          },
+        });
+        tokenClient.requestAccessToken({ prompt: '' });
+      })
+      .catch(() => {
+        pickerBusy = false;
+        syncDrivePickerUI();
+        hostError.textContent = t('drive_picker_load_err');
+      });
+  }
+
+  if (drivePickerBtn) {
+    drivePickerBtn.addEventListener('click', openGoogleDrivePicker);
+  }
+  if (sheetInput) {
+    sheetInput.addEventListener('input', () => {
+      if (pickerSheetID && extractSheetID(sheetInput.value) !== pickerSheetID) {
+        pickerToken = '';
+        pickerSheetID = '';
+        pickerSheetName = '';
+        syncDrivePickerUI();
+      }
+    });
+  }
+
   function setCreateLoading(loading, action) {
     isCreatingRoom = loading;
     activeCreateAction = loading ? action : '';
@@ -78,6 +233,7 @@
     launchBtn.disabled = disable;
     demoBtn.disabled = disable;
     if (sheetInput) sheetInput.disabled = loading || hostBlockedByIAP;
+    syncDrivePickerUI();
 
     if (loading && action === 'launch') {
       launchBtn.setAttribute('aria-busy', 'true');
@@ -280,14 +436,24 @@
     hostError.textContent = '';
     setCreateLoading(true, action);
     try {
+      const requestPayload = { ...payload, lang: i18n.getLang() };
+      if (!payload.demo && pickerToken && pickerSheetID && extractSheetID(payload.sheet_url) === pickerSheetID) {
+        requestPayload.google_access_token = pickerToken;
+      }
       const resp = await fetch(SQ.apiUrl('api/rooms'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, lang: i18n.getLang() }),
+        body: JSON.stringify(requestPayload),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        if (resp.status === 401 && data.error === 'google_oauth_expired') {
+        if (resp.status === 401 && data.error === 'google_picker_token_expired') {
+          pickerToken = '';
+          pickerSheetID = '';
+          pickerSheetName = '';
+          syncDrivePickerUI();
+          hostError.textContent = t('drive_picker_expired');
+        } else if (resp.status === 401 && data.error === 'google_oauth_expired') {
           hostError.textContent = t('oauth_expired_err');
           await checkAuthStatus();
         } else if (resp.status === 401 || resp.status === 403) {
@@ -297,6 +463,10 @@
         }
         return;
       }
+      pickerToken = '';
+      pickerSheetID = '';
+      pickerSheetName = '';
+      syncDrivePickerUI();
       window.SheetQuizAnalytics?.track('quiz_room_created', {
         source: payload.demo ? 'demo' : 'sheet',
         scoring_mode: data.scoring_mode || 'speed',
@@ -1282,6 +1452,7 @@
   });
 
   window.addEventListener('sq:langchange', () => {
+    syncDrivePickerUI();
     checkAuthStatus();
     if (!hostView.classList.contains('hidden')) {
       renderHost();

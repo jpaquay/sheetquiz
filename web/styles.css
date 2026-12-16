@@ -2122,3 +2122,26 @@ html[data-season="christmas"] .edition-pill {
   justify-content: flex-end;
   gap: 10px;
 }
+
+/* GOOGLE DRIVE PICKER ROW */
+.drive-picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.drive-picker-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--badge-player-bg);
+  color: var(--badge-player-fg);
+  font-size: 0.78rem;
+  font-weight: 700;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -95,6 +95,10 @@
               </div>
               <input id="sheet-url-input" type="text" data-i18n-placeholder="sheet_url_placeholder" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off">
             </div>
+            <div id="drive-picker-row" class="drive-picker-row hidden">
+              <button type="button" class="btn btn-secondary btn-compact" id="drive-picker-btn" data-i18n="drive_picker_btn">📂 Browse Google Drive</button>
+              <span id="drive-picker-status" class="drive-picker-status hidden"></span>
+            </div>
             <div class="btn-row">
               <button type="submit" class="btn btn-primary" id="launch-btn" data-i18n="launch_btn">Launch Quiz Lobby</button>
               <button type="button" class="btn btn-gold" id="demo-btn" data-i18n="demo_btn">Try Demo Quiz</button>
@@ -171,7 +175,7 @@
     <p class="privacy-dialog-lead" data-i18n="privacy_lead">SheetQuiz is stateless by design. Nothing is stored in a database.</p>
     <ul class="privacy-list">
       <li data-i18n="privacy_p1" data-i18n-html><strong>No login, no accounts</strong> — Join and play with just a temporary nickname. No sign-up or profile is created.</li>
-      <li data-i18n="privacy_p2" data-i18n-html><strong>Everything lives in your Google Sheet</strong> — Your questions stay in your spreadsheet. SheetQuiz only reads it when you launch a room and never modifies or archives it.</li>
+      <li data-i18n="privacy_p2" data-i18n-html><strong>Everything lives in your Google Sheet</strong> — Your questions stay in your spreadsheet. SheetQuiz only reads it on room launch (public link or optional Drive picker granting one-file read access only to the sheet you select, with no profile or token stored) and never modifies or archives it.</li>
       <li data-i18n="privacy_p3" data-i18n-html><strong>Session-only memory cache</strong> — Questions, nicknames, and scores are cached in volatile server memory only while the game is live, then permanently wiped when the room ends or idles out.</li>
       <li data-i18n="privacy_p4" data-i18n-html><strong>Minimal cookies</strong> — Essential session cookies keep your room connection alive (theme &amp; language stay in your browser). Optional analytics (GA4, zero ads) never collect nicknames, room codes, sheet URLs, or answers.</li>
     </ul>

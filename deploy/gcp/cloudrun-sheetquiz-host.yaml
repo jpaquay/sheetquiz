@@ -45,11 +45,24 @@ spec:
               value: "host@example.com"
             - name: IAP_AUDIENCE
               value: "/projects/YOUR_PROJECT_NUMBER/locations/YOUR_REGION/services/sheetquiz-host"
+            # Optional Google Drive Picker (needed on proxy so CSP allows accounts/apis/docs.google.com):
+            # - name: GOOGLE_PICKER_APP_ID
+            #   value: "YOUR_PROJECT_NUMBER"
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:
                   name: sheetquiz-session-secret
                   key: latest
+            # - name: GOOGLE_PICKER_CLIENT_ID
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-oauth-client-id
+            #       key: latest
+            # - name: GOOGLE_PICKER_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-picker-api-key
+            #       key: latest
           startupProbe:
             httpGet:
               path: /healthz

@@ -708,12 +708,139 @@ func TestAnalyticsInjectionAndCSP(t *testing.T) {
 		t.Fatalf("/analytics.js Cache-Control = %q", jsResp.Header.Get("Cache-Control"))
 	}
 
-	proxyCSPHandler := securityHeadersMiddleware(buildContentSecurityPolicy(true), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	proxyCSPHandler := securityHeadersMiddleware(buildContentSecurityPolicy(true, false), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	proxyRec := httptest.NewRecorder()
 	proxyCSPHandler.ServeHTTP(proxyRec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if !strings.Contains(proxyRec.Header().Get("Content-Security-Policy"), "https://www.googletagmanager.com") {
 		t.Fatalf("proxy CSP missing googletagmanager.com: %q", proxyRec.Header().Get("Content-Security-Policy"))
+	}
+}
+
+func TestGooglePickerConfigAuthMeCreateRoomAndCSP(t *testing.T) {
+	signer, err := auth.NewSigner("picker-test-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	origins := allowedOriginPatterns("https://quiz.example.com", "https://host.quiz.example.com", "")
+	publicIAP := auth.NewIAPVerifier(auth.IAPConfig{Required: false})
+
+	// 1. Unconfigured picker: picker_configured=false and no Google Picker origins in CSP.
+	unconfiguredMux := http.NewServeMux()
+	unconfiguredSrv := httptest.NewServer(buildAppHandler(unconfiguredMux, hub, signer, publicIAP, nil, nil, "https://quiz.example.com", "", origins, "", "", pickerConfig{}))
+	defer unconfiguredSrv.Close()
+
+	resp, err := http.Get(unconfiguredSrv.URL + "/api/auth/me")
+	if err != nil {
+		t.Fatalf("GET /api/auth/me (unconfigured): %v", err)
+	}
+	var authMeUnconf map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&authMeUnconf); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode /api/auth/me (unconfigured): %v", err)
+	}
+	_ = resp.Body.Close()
+	if got, _ := authMeUnconf["picker_configured"].(bool); got {
+		t.Fatalf("picker_configured = true when unconfigured")
+	}
+
+	rootResp, err := http.Get(unconfiguredSrv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET / (unconfigured): %v", err)
+	}
+	_ = rootResp.Body.Close()
+	if csp := rootResp.Header.Get("Content-Security-Policy"); strings.Contains(csp, "https://apis.google.com") || strings.Contains(csp, "frame-src") {
+		t.Fatalf("unconfigured CSP unexpectedly allows Picker origins: %q", csp)
+	}
+
+	// 2. Configured picker on public server exposes config and Picker CSP.
+	pCfg := pickerConfig{
+		ClientID: "picker-client.apps.googleusercontent.com",
+		APIKey:   "AIzaFakePickerKeyForTests",
+		AppID:    "123456789012",
+	}
+	configuredMux := http.NewServeMux()
+	configuredSrv := httptest.NewServer(buildAppHandler(configuredMux, hub, signer, publicIAP, nil, nil, "https://quiz.example.com", "", origins, "", "", pCfg))
+	defer configuredSrv.Close()
+
+	resp, err = http.Get(configuredSrv.URL + "/api/auth/me")
+	if err != nil {
+		t.Fatalf("GET /api/auth/me (configured): %v", err)
+	}
+	var authMeConf map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&authMeConf); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode /api/auth/me (configured): %v", err)
+	}
+	_ = resp.Body.Close()
+	if got, _ := authMeConf["picker_configured"].(bool); !got {
+		t.Fatalf("picker_configured = false, want true (body=%v)", authMeConf)
+	}
+	if authMeConf["picker_client_id"] != pCfg.ClientID || authMeConf["picker_api_key"] != pCfg.APIKey || authMeConf["picker_app_id"] != pCfg.AppID {
+		t.Fatalf("unexpected picker fields in /api/auth/me: %v", authMeConf)
+	}
+
+	// 3. IAP-protected server hides Picker config from unauthenticated callers.
+	protectedIAP := auth.NewIAPVerifier(auth.IAPConfig{Required: true, Audience: "/projects/1/apps/sq"})
+	protectedMux := http.NewServeMux()
+	protectedSrv := httptest.NewServer(buildAppHandler(protectedMux, hub, signer, protectedIAP, nil, nil, "https://quiz.example.com", "https://host.quiz.example.com", origins, "", "", pCfg))
+	defer protectedSrv.Close()
+
+	resp, err = http.Get(protectedSrv.URL + "/api/auth/me")
+	if err != nil {
+		t.Fatalf("GET /api/auth/me (protected unauth): %v", err)
+	}
+	var authMeProtected map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&authMeProtected); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode /api/auth/me (protected): %v", err)
+	}
+	_ = resp.Body.Close()
+	if got, _ := authMeProtected["picker_configured"].(bool); got {
+		t.Fatalf("expected picker_configured=false for unauthenticated IAP request, got %v", authMeProtected)
+	}
+	if _, leaked := authMeProtected["picker_api_key"]; leaked {
+		t.Fatalf("expected no picker_api_key leaked to unauthenticated IAP caller")
+	}
+
+	// 4. Picker CSP emits required script, connect, style, and frame origins.
+	pickerCSP := buildContentSecurityPolicy(true, true)
+	for _, wantCSP := range []string{
+		"https://apis.google.com",
+		"https://accounts.google.com",
+		"https://docs.google.com",
+		"https://www.googleapis.com",
+		"frame-src 'self' https://docs.google.com https://accounts.google.com;",
+		"https://www.googletagmanager.com",
+	} {
+		if !strings.Contains(pickerCSP, wantCSP) {
+			t.Fatalf("picker CSP missing %q: %q", wantCSP, pickerCSP)
+		}
+	}
+
+	// 5. LoadFromURLWithOAuthAndBase sends Bearer token and maps 401 -> ErrOAuthTokenExpired.
+	fakeSheets := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer ya29.test-picker-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"valueRanges":[{"range":"Meta!A1:D2","values":[["title"],["Picker Quiz"]]},{"range":"Questions!A1:E2","values":[["type","question","option_a","option_b","correct_option"],["mcq","2+2?","3","4","B"]]}]}`))
+	}))
+	defer fakeSheets.Close()
+
+	spec, err := sheets.LoadFromURLWithOAuthAndBase(context.Background(), "https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit", "ya29.test-picker-token", fakeSheets.URL)
+	if err != nil {
+		t.Fatalf("LoadFromURLWithOAuthAndBase valid token: %v", err)
+	}
+	if spec.Title != "Picker Quiz" || len(spec.Questions) != 1 {
+		t.Fatalf("unexpected spec: %+v", spec)
+	}
+	_, err = sheets.LoadFromURLWithOAuthAndBase(context.Background(), "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms", "expired-tok", fakeSheets.URL)
+	if err == nil || !strings.Contains(err.Error(), sheets.ErrOAuthTokenExpired.Error()) {
+		t.Fatalf("expected ErrOAuthTokenExpired, got %v", err)
 	}
 }
