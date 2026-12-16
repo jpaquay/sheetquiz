@@ -114,6 +114,8 @@ docker run --rm -p 8080:8080 \
 | `IAP_AUDIENCE` | `""` | Expected IAP JWT audience (comma-separated) |
 | `IAP_ADMIN_EMAILS` | `""` | Comma-separated allowlist of authorized host emails (fails closed when `IAP_REQUIRED=true` and empty) |
 | `HOST_PROXY_TARGET` | `""` | Upstream URL when running as an IAP-protected reverse proxy (`sheetquiz-host`) |
+| `GA_MEASUREMENT_ID` | `""` | Optional Google Analytics 4 Measurement ID (`G-...`); disabled with zero external scripts when empty |
+| `GA_COOKIE_DOMAIN` | `""` | Optional parent cookie domain (e.g. `example.com`) for shared consent and `nd_consent` / `nd_internal` flags |
 
 ## Deployment
 

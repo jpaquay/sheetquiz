@@ -61,6 +61,11 @@ spec:
               value: "/projects/YOUR_PROJECT_NUMBER/locations/YOUR_REGION/services/sheetquiz-host"
             - name: GOOGLE_OAUTH_REDIRECT_URL
               value: "https://host.quiz.example.com/api/oauth/google/callback"
+            # Optional Google Analytics 4 (disabled when unset):
+            # - name: GA_MEASUREMENT_ID
+            #   value: "G-XXXXXXXXXX"
+            # - name: GA_COOKIE_DOMAIN
+            #   value: "example.com"
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:

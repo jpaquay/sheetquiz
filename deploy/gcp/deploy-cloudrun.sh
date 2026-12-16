@@ -24,6 +24,8 @@ IAP_AUDIENCE="${IAP_AUDIENCE:-}"
 IAP_ADMIN_EMAILS="${IAP_ADMIN_EMAILS:-}"
 GEMINI_LIVE_MODEL="${GEMINI_LIVE_MODEL:-gemini-4-live}"
 GEMINI_LIVE_VOICE="${GEMINI_LIVE_VOICE:-Puck}"
+GA_MEASUREMENT_ID="${GA_MEASUREMENT_ID:-}"
+GA_COOKIE_DOMAIN="${GA_COOKIE_DOMAIN:-}"
 
 TAG="${TAG:-$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M)}"
 
@@ -52,6 +54,8 @@ Environment variables:
   IAP_ADMIN_EMAILS   Comma-separated allowlist of authorized host emails
   GEMINI_LIVE_MODEL  Gemini Live model name (default: gemini-4-live)
   GEMINI_LIVE_VOICE  Default prebuilt voice (default: Puck)
+  GA_MEASUREMENT_ID  Optional GA4 Measurement ID (e.g. G-XXXXXXXXXX)
+  GA_COOKIE_DOMAIN   Optional parent cookie domain for shared consent (e.g. example.com)
   TAG                Image tag (default: git short SHA)
 EOF
       exit 0
@@ -169,6 +173,12 @@ if [[ -n "${IAP_ADMIN_EMAILS}" ]]; then
 fi
 if [[ -n "${IAP_AUDIENCE}" ]]; then
   ENV_VARS="${ENV_VARS},IAP_AUDIENCE=${IAP_AUDIENCE}"
+fi
+if [[ -n "${GA_MEASUREMENT_ID}" ]]; then
+  ENV_VARS="${ENV_VARS},GA_MEASUREMENT_ID=${GA_MEASUREMENT_ID}"
+fi
+if [[ -n "${GA_COOKIE_DOMAIN}" ]]; then
+  ENV_VARS="${ENV_VARS},GA_COOKIE_DOMAIN=${GA_COOKIE_DOMAIN}"
 fi
 
 DEPLOY_ARGS=(

@@ -332,6 +332,8 @@ func TestEndToEndProxyWithGFEStrippingAndWSOrigins(t *testing.T) {
 		"https://quiz.example.com",
 		"https://host.quiz.example.com",
 		origins,
+		"",
+		"",
 	)
 
 	// Wrap upstreamHandler to simulate Google Frontend (GFE) stripping X-Goog-IAP-JWT-Assertion
@@ -475,7 +477,7 @@ func TestSecurityHeadersCacheControlGzipAndRateLimit(t *testing.T) {
 
 	origins := allowedOriginPatterns("https://quiz.example.com", "https://host.quiz.example.com", "")
 	mux := http.NewServeMux()
-	app := buildAppHandler(mux, hub, signer, iap, nil, nil, "https://quiz.example.com", "https://host.quiz.example.com", origins)
+	app := buildAppHandler(mux, hub, signer, iap, nil, nil, "https://quiz.example.com", "https://host.quiz.example.com", origins, "", "")
 	srv := httptest.NewServer(app)
 	defer srv.Close()
 
@@ -597,5 +599,114 @@ func TestAllowedOriginPatternsFromConfig(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("got[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
 		}
+	}
+}
+
+func TestAnalyticsInjectionAndCSP(t *testing.T) {
+	if got := parseGAMeasurementID("G-BAD<script>"); got != "" {
+		t.Fatalf("expected invalid GA_MEASUREMENT_ID to be rejected, got %q", got)
+	}
+	if got := parseGAMeasurementID(" g-exampletag1 "); got != "G-EXAMPLETAG1" {
+		t.Fatalf("parseGAMeasurementID normalization = %q, want G-EXAMPLETAG1", got)
+	}
+	if got := parseGACookieDomain("example.com;evil"); got != "" {
+		t.Fatalf("expected invalid GA_COOKIE_DOMAIN to be rejected, got %q", got)
+	}
+	if got := parseGACookieDomain(" .EXAMPLE.COM "); got != "example.com" {
+		t.Fatalf("parseGACookieDomain normalization = %q, want example.com", got)
+	}
+
+	signer, err := auth.NewSigner("analytics-test-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	iap := auth.NewIAPVerifier(auth.IAPConfig{Required: false})
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	origins := allowedOriginPatterns("https://quiz.example.com", "https://host.quiz.example.com", "")
+
+	// 1. Disabled analytics emits zero GA tags/scripts and preserves strict CSP.
+	disabledMux := http.NewServeMux()
+	disabledSrv := httptest.NewServer(buildAppHandler(disabledMux, hub, signer, iap, nil, nil, "https://quiz.example.com", "https://host.quiz.example.com", origins, "", ""))
+	defer disabledSrv.Close()
+
+	for _, p := range []string{"/", "/host"} {
+		resp, err := http.Get(disabledSrv.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s (disabled): %v", p, err)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		body := string(bodyBytes)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", p, resp.StatusCode)
+		}
+		if strings.Contains(body, `name="sq-ga-id"`) || strings.Contains(body, `./analytics.js`) {
+			t.Fatalf("GET %s unexpectedly injected GA tags when disabled", p)
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		if strings.Contains(csp, "googletagmanager.com") || strings.Contains(csp, "google-analytics.com") {
+			t.Fatalf("GET %s CSP unexpectedly includes Google Analytics when disabled: %q", p, csp)
+		}
+	}
+
+	// 2. Enabled analytics injects meta tags, analytics.js, consent trigger, and extends CSP.
+	enabledMux := http.NewServeMux()
+	enabledSrv := httptest.NewServer(buildAppHandler(enabledMux, hub, signer, iap, nil, nil, "https://quiz.example.com", "https://host.quiz.example.com", origins, "G-EXAMPLETAG1", "example.com"))
+	defer enabledSrv.Close()
+
+	for _, p := range []string{"/", "/index.html", "/host"} {
+		resp, err := http.Get(enabledSrv.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s (enabled): %v", p, err)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		body := string(bodyBytes)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", p, resp.StatusCode)
+		}
+		for _, want := range []string{
+			`<meta name="sq-ga-id" content="G-EXAMPLETAG1">`,
+			`<meta name="sq-ga-domain" content="example.com">`,
+			`<script defer src="./analytics.js"></script>`,
+			`data-nd-consent`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("GET %s missing %q", p, want)
+			}
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		for _, wantCSP := range []string{
+			"https://www.googletagmanager.com",
+			"https://*.googletagmanager.com",
+			"https://*.google-analytics.com",
+			"https://*.analytics.google.com",
+		} {
+			if !strings.Contains(csp, wantCSP) {
+				t.Fatalf("GET %s CSP missing %q: %q", p, wantCSP, csp)
+			}
+		}
+	}
+
+	jsResp, err := http.Get(enabledSrv.URL + "/analytics.js")
+	if err != nil {
+		t.Fatalf("GET /analytics.js: %v", err)
+	}
+	_ = jsResp.Body.Close()
+	if jsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /analytics.js status = %d, want 200", jsResp.StatusCode)
+	}
+	if jsResp.Header.Get("Cache-Control") != "public, max-age=300, stale-while-revalidate=600" {
+		t.Fatalf("/analytics.js Cache-Control = %q", jsResp.Header.Get("Cache-Control"))
+	}
+
+	proxyCSPHandler := securityHeadersMiddleware(buildContentSecurityPolicy(true), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	proxyRec := httptest.NewRecorder()
+	proxyCSPHandler.ServeHTTP(proxyRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(proxyRec.Header().Get("Content-Security-Policy"), "https://www.googletagmanager.com") {
+		t.Fatalf("proxy CSP missing googletagmanager.com: %q", proxyRec.Header().Get("Content-Security-Policy"))
 	}
 }

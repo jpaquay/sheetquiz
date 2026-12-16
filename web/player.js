@@ -90,6 +90,10 @@
         return;
       }
       audio.playJoin();
+      window.SheetQuizAnalytics?.track('quiz_player_joined', {
+        via: new URLSearchParams(window.location.search).has('room') ? 'qr_link' : 'code',
+        lang: i18n.getLang(),
+      });
       startPlayerMode(data.room_code, data.player_token, data.name);
     } catch (_) {
       playerError.textContent = t('err_network_join');

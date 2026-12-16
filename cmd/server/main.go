@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,7 +46,54 @@ type config struct {
 	googleClientID    string
 	googleClientSec   string
 	googleRedirectURL string
+	gaMeasurementID   string
+	gaCookieDomain    string
 	voice             voice.Config
+}
+
+var (
+	gaMeasurementIDRe = regexp.MustCompile(`^G-[A-Z0-9]{6,14}$`)
+	gaCookieDomainRe  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+)
+
+func validGAMeasurementID(raw string) string {
+	trimmed := strings.ToUpper(strings.TrimSpace(raw))
+	if gaMeasurementIDRe.MatchString(trimmed) {
+		return trimmed
+	}
+	return ""
+}
+
+func parseGAMeasurementID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if valid := validGAMeasurementID(trimmed); valid != "" {
+		return valid
+	}
+	log.Printf("WARN: ignoring invalid GA_MEASUREMENT_ID %q", trimmed)
+	return ""
+}
+
+func validGACookieDomain(raw string) string {
+	trimmed := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if gaCookieDomainRe.MatchString(trimmed) {
+		return trimmed
+	}
+	return ""
+}
+
+func parseGACookieDomain(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if valid := validGACookieDomain(trimmed); valid != "" {
+		return valid
+	}
+	log.Printf("WARN: ignoring invalid GA_COOKIE_DOMAIN %q", trimmed)
+	return ""
 }
 
 func loadConfig() config {
@@ -74,6 +122,8 @@ func loadConfig() config {
 		googleClientID:    strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_CLIENT_ID")),
 		googleClientSec:   strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_CLIENT_SECRET")),
 		googleRedirectURL: strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_REDIRECT_URL")),
+		gaMeasurementID:   parseGAMeasurementID(os.Getenv("GA_MEASUREMENT_ID")),
+		gaCookieDomain:    parseGACookieDomain(os.Getenv("GA_COOKIE_DOMAIN")),
 		voice:             voice.ConfigFromEnv(),
 	}
 }
@@ -114,7 +164,7 @@ func main() {
 			log.Fatalf("invalid HOST_PROXY_TARGET %q", cfg.hostProxyTarget)
 		}
 		mux.Handle("/", newHostProxyHandler(targetURL, iapVerifier, signer.KeyMaterial()))
-		handler = securityHeadersMiddleware(mux)
+		handler = securityHeadersMiddleware(buildContentSecurityPolicy(cfg.gaMeasurementID != ""), mux)
 	} else {
 		googleOAuth, err := auth.NewGoogleOAuth(auth.GoogleOAuthConfig{
 			ClientID:      cfg.googleClientID,
@@ -134,7 +184,7 @@ func main() {
 		hub = game.NewHub(cfg.roomTTL, time.Minute)
 		defer hub.Close()
 
-		handler = buildAppHandler(mux, hub, signer, iapVerifier, googleOAuth, voiceService, cfg.publicBaseURL, cfg.hostBaseURL, origins)
+		handler = buildAppHandler(mux, hub, signer, iapVerifier, googleOAuth, voiceService, cfg.publicBaseURL, cfg.hostBaseURL, origins, cfg.gaMeasurementID, cfg.gaCookieDomain)
 	}
 
 	srv := &http.Server{
@@ -147,8 +197,8 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("sheetquiz listening on :%s (proxy_mode=%v, iap_required=%v, google_oauth=%v, gemini_live=%v, voice_model=%s)",
-			cfg.port, cfg.hostProxyTarget != "", cfg.iapRequired, googleConfigured, cfg.voice.Enabled(), cfg.voice.Model)
+		log.Printf("sheetquiz listening on :%s (proxy_mode=%v, iap_required=%v, google_oauth=%v, gemini_live=%v, voice_model=%s, ga_enabled=%v)",
+			cfg.port, cfg.hostProxyTarget != "", cfg.iapRequired, googleConfigured, cfg.voice.Enabled(), cfg.voice.Model, cfg.gaMeasurementID != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server: %v", err)
 		}
@@ -171,11 +221,18 @@ func buildAppHandler(
 	publicBaseURL string,
 	hostBaseURL string,
 	wsOrigins []string,
+	gaMeasurementID string,
+	gaCookieDomain string,
 ) http.Handler {
 	createLimiter := newIPRateLimiter(10, time.Minute)
 	joinLimiter := newIPRateLimiter(30, time.Minute)
 
-	mux.HandleFunc("GET /host", handleHostPage())
+	cleanGAID := validGAMeasurementID(gaMeasurementID)
+	cleanGADomain := validGACookieDomain(gaCookieDomain)
+	indexHandler := handleIndexPage(renderIndexHTML(cleanGAID, cleanGADomain))
+	mux.HandleFunc("GET /{$}", indexHandler)
+	mux.HandleFunc("GET /index.html", indexHandler)
+	mux.HandleFunc("GET /host", indexHandler)
 	mux.HandleFunc("GET /host/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/host", http.StatusMovedPermanently)
 	})
@@ -196,7 +253,7 @@ func buildAppHandler(
 	mux.HandleFunc("GET /ws", handleWS(hub, signer, wsOrigins))
 	mux.Handle("GET /", http.FileServerFS(web.Assets))
 
-	return securityHeadersMiddleware(cacheControlMiddleware(gzipMiddleware(mux)))
+	return securityHeadersMiddleware(buildContentSecurityPolicy(cleanGAID != ""), cacheControlMiddleware(gzipMiddleware(mux)))
 }
 
 func allowedOriginPatterns(publicBaseURL, hostBaseURL, extraOrigins string) []string {
@@ -241,11 +298,37 @@ func handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func handleHostPage() http.HandlerFunc {
-	indexHTML, err := fs.ReadFile(web.Assets, "index.html")
+const analyticsPlaceholder = "<!-- __SQ_ANALYTICS__ -->"
+
+func renderIndexHTML(gaID, gaCookieDomain string) []byte {
+	raw, err := fs.ReadFile(web.Assets, "index.html")
 	if err != nil {
 		log.Fatalf("read embedded index.html: %v", err)
 	}
+	html := string(raw)
+	if !strings.Contains(html, analyticsPlaceholder) {
+		return raw
+	}
+	cleanID := validGAMeasurementID(gaID)
+	if cleanID == "" {
+		return []byte(strings.ReplaceAll(html, analyticsPlaceholder, ""))
+	}
+	var snippet strings.Builder
+	snippet.WriteString(`<meta name="sq-ga-id" content="`)
+	snippet.WriteString(cleanID)
+	snippet.WriteString(`">`)
+	if cleanDomain := validGACookieDomain(gaCookieDomain); cleanDomain != "" {
+		snippet.WriteString("\n  ")
+		snippet.WriteString(`<meta name="sq-ga-domain" content="`)
+		snippet.WriteString(cleanDomain)
+		snippet.WriteString(`">`)
+	}
+	snippet.WriteString("\n  ")
+	snippet.WriteString(`<script defer src="./analytics.js"></script>`)
+	return []byte(strings.ReplaceAll(html, analyticsPlaceholder, snippet.String()))
+}
+
+func handleIndexPage(indexHTML []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -613,16 +696,21 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; media-src 'self' blob:; connect-src 'self' wss: ws:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+func buildContentSecurityPolicy(analyticsEnabled bool) string {
+	if !analyticsEnabled {
+		return "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; media-src 'self' blob:; connect-src 'self' wss: ws:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+	}
+	return "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://*.googletagmanager.com; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; media-src 'self' blob:; connect-src 'self' wss: ws: https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+}
 
-func securityHeadersMiddleware(next http.Handler) http.Handler {
+func securityHeadersMiddleware(csp string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("Content-Security-Policy", csp)
 		if auth.IsHTTPS(r) {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}

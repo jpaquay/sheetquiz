@@ -297,6 +297,12 @@
         }
         return;
       }
+      window.SheetQuizAnalytics?.track('quiz_room_created', {
+        source: payload.demo ? 'demo' : 'sheet',
+        scoring_mode: data.scoring_mode || 'speed',
+        question_count: data.question_count || 0,
+        lang: i18n.getLang(),
+      });
       startHostMode(data.room_code, data.host_token);
     } catch (_) {
       hostError.textContent = t('err_network_create');
@@ -442,6 +448,11 @@
     } else if (msg.phase === 'PODIUM') {
       if (voice) voice.stop();
       audio.playPodium();
+      window.SheetQuizAnalytics?.track('quiz_completed', {
+        question_count: msg.total_questions || 0,
+        player_count: (msg.players || []).length,
+        lang: i18n.getLang(),
+      });
     } else {
       if (voice) voice.stop();
     }

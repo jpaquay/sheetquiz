@@ -1,0 +1,436 @@
+(() => {
+  'use strict';
+
+  const CONSENT_COOKIE = 'nd_consent';
+  const INTERNAL_COOKIE = 'nd_internal';
+  const CONSENT_DAYS = 180;
+  const INTERNAL_DAYS = 400;
+
+  const ALLOWED_EVENTS = {
+    quiz_room_created: 1,
+    quiz_player_joined: 1,
+    quiz_completed: 1,
+  };
+
+  const ALLOWED_PARAMS = {
+    source: 'str',
+    scoring_mode: 'str',
+    question_count: 'num',
+    player_count: 'num',
+    via: 'str',
+    lang: 'str',
+    site_surface: 'str',
+    page_context: 'str',
+    estate_section: 'str',
+  };
+
+  let lastTriggerEl = null;
+
+  function noop() {}
+  window.SheetQuizAnalytics = {
+    track: noop,
+    openConsent: noop,
+    getConsent: () => 'denied',
+  };
+
+  function readMeta(name) {
+    const el = document.querySelector(`meta[name="${name}"]`);
+    return el ? (el.getAttribute('content') || '').trim() : '';
+  }
+
+  function cleanVal(val) {
+    if (val === undefined || val === null) return '';
+    return String(val)
+      .toLowerCase()
+      .replace(/[^a-z0-9_./:-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 64);
+  }
+
+  const gaId = readMeta('sq-ga-id').toUpperCase();
+  if (!/^G-[A-Z0-9]{6,14}$/.test(gaId)) {
+    return;
+  }
+
+  const host = String(window.location.hostname || '').toLowerCase().replace(/\.$/, '');
+  const rawDomain = readMeta('sq-ga-domain').toLowerCase().replace(/^\./, '');
+  const cookieDomain =
+    rawDomain && /^[a-z0-9.-]+$/.test(rawDomain) && (host === rawDomain || host.endsWith('.' + rawDomain))
+      ? rawDomain
+      : '';
+
+  const isLoopback =
+    !host ||
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local');
+
+  const isHttps = window.location.protocol === 'https:';
+
+  function getCookie(name) {
+    const escaped = name.replace(/[.$?*|{}()[\]\\/+^]/g, '\\$&');
+    const match = document.cookie.match(new RegExp(`(?:^|; )${escaped}=([^;]*)`));
+    return match ? decodeURIComponent(match[1]) : null;
+  }
+
+  function clearHostCookie(name) {
+    let str = `${name}=; Path=/; Max-Age=0; SameSite=Lax`;
+    if (isHttps) str += '; Secure';
+    document.cookie = str;
+  }
+
+  function setCookie(name, value, days) {
+    if (cookieDomain) {
+      clearHostCookie(name);
+    }
+    const maxAge = Math.round(days * 86400);
+    let str = `${name}=${encodeURIComponent(value)}`;
+    if (cookieDomain) str += `; Domain=${cookieDomain}`;
+    str += `; Path=/; Max-Age=${maxAge}; SameSite=Lax`;
+    if (isHttps) str += '; Secure';
+    document.cookie = str;
+  }
+
+  function purgeGaCookies() {
+    const parts = document.cookie ? document.cookie.split(';') : [];
+    const sec = isHttps ? '; Secure' : '';
+    for (let i = 0; i < parts.length; i++) {
+      const eq = parts[i].indexOf('=');
+      const cname = (eq > -1 ? parts[i].slice(0, eq) : parts[i]).trim();
+      if (cname === '_ga' || cname.indexOf('_ga_') === 0 || cname === '_gid' || cname === '_gat' || cname.indexOf('_gat_') === 0) {
+        document.cookie = `${cname}=; Path=/; Max-Age=0; SameSite=Lax${sec}`;
+        if (cookieDomain) {
+          document.cookie = `${cname}=; Domain=${cookieDomain}; Path=/; Max-Age=0; SameSite=Lax${sec}`;
+          document.cookie = `${cname}=; Domain=.${cookieDomain}; Path=/; Max-Age=0; SameSite=Lax${sec}`;
+        }
+      }
+    }
+  }
+
+  let debugMode = false;
+  let hasRoomParam = false;
+  try {
+    const urlObj = new URL(window.location.href);
+    let changed = false;
+    hasRoomParam = urlObj.searchParams.has('room');
+    if (urlObj.searchParams.has('nd_internal')) {
+      const iv = urlObj.searchParams.get('nd_internal');
+      if (iv === '1') setCookie(INTERNAL_COOKIE, '1', INTERNAL_DAYS);
+      else if (iv === '0') setCookie(INTERNAL_COOKIE, '', -1);
+      urlObj.searchParams.delete('nd_internal');
+      changed = true;
+    }
+    if (urlObj.searchParams.get('nd_debug') === '1') {
+      debugMode = true;
+    }
+    if (changed && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', urlObj.pathname + (urlObj.search || '') + (urlObj.hash || ''));
+    }
+  } catch (_) {}
+
+  if (isLoopback && !debugMode) {
+    return;
+  }
+
+  function deriveSiteSurface() {
+    if (cookieDomain) {
+      if (host === cookieDomain) return 'apex';
+      const sub = host.slice(0, -(cookieDomain.length + 1));
+      return cleanVal(sub.replace(/\./g, '-')) || 'app';
+    }
+    return cleanVal(host.replace(/\./g, '-')) || 'app';
+  }
+
+  function resolvePageContext() {
+    const p = window.location.pathname;
+    if (p === '/host' || p === '/host/') return 'host';
+    if (hasRoomParam) return 'player';
+    return 'app';
+  }
+
+  const siteSurface = deriveSiteSurface();
+  const pageContext = resolvePageContext();
+  const estateSection = cookieDomain ? cleanVal(cookieDomain.split('.')[0]) : '';
+  const isInternal = getCookie(INTERNAL_COOKIE) === '1';
+
+  let gtagLoaded = false;
+
+  function ensureGtag() {
+    window.dataLayer = window.dataLayer || [];
+    if (typeof window.gtag !== 'function') {
+      window.gtag = function () {
+        window.dataLayer.push(arguments);
+      };
+    }
+    return window.gtag;
+  }
+
+  function buildBaseParams() {
+    const p = {
+      site_surface: siteSurface,
+      page_context: pageContext,
+    };
+    if (estateSection) {
+      p.estate_section = estateSection;
+    }
+    return p;
+  }
+
+  function bootGtag() {
+    if (gtagLoaded) return;
+    gtagLoaded = true;
+    window[`ga-disable-${gaId}`] = false;
+
+    const gtag = ensureGtag();
+    gtag('consent', 'default', {
+      ad_storage: 'denied',
+      ad_user_data: 'denied',
+      ad_personalization: 'denied',
+      analytics_storage: 'granted',
+      functionality_storage: 'granted',
+      security_storage: 'granted',
+    });
+
+    gtag('js', new Date());
+
+    const cfg = buildBaseParams();
+    if (estateSection) {
+      cfg.content_group = `${estateSection}/${siteSurface}`;
+    }
+    cfg.allow_google_signals = false;
+    cfg.allow_ad_personalization_signals = false;
+    cfg.cookie_domain = cookieDomain || 'auto';
+    cfg.cookie_flags = isHttps ? 'SameSite=Lax;Secure' : 'SameSite=Lax';
+    cfg.page_location = window.location.origin + window.location.pathname;
+    if (isInternal) cfg.traffic_type = 'internal';
+    if (debugMode) cfg.debug_mode = true;
+
+    gtag('config', gaId, cfg);
+
+    const s = document.createElement('script');
+    s.async = true;
+    s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
+    (document.head || document.documentElement).appendChild(s);
+  }
+
+  function getConsentState() {
+    return getCookie(CONSENT_COOKIE) === 'denied' ? 'denied' : 'granted';
+  }
+
+  function safeTrack(eventName, rawParams) {
+    if (!gtagLoaded || getConsentState() === 'denied') return;
+    const ename = cleanVal(eventName);
+    if (!ALLOWED_EVENTS[ename]) return;
+
+    const clean = buildBaseParams();
+    if (rawParams && typeof rawParams === 'object') {
+      const keys = Object.keys(rawParams);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const kind = ALLOWED_PARAMS[k];
+        if (!kind) continue;
+        if (kind === 'num') {
+          const n = Number(rawParams[k]);
+          if (Number.isFinite(n) && n >= 0) {
+            clean[k] = Math.min(100000, Math.floor(n));
+          }
+        } else {
+          const v = cleanVal(rawParams[k]);
+          if (v) clean[k] = v;
+        }
+      }
+    }
+    ensureGtag()('event', ename, clean);
+  }
+
+  function t(key, fallback, vars) {
+    const i18n = window.SheetQuizI18n;
+    if (i18n && typeof i18n.t === 'function') {
+      const translated = i18n.t(key, vars);
+      if (translated && translated !== key) return translated;
+    }
+    let out = fallback || key;
+    if (vars) {
+      const entries = Object.entries(vars);
+      for (let i = 0; i < entries.length; i++) {
+        out = out.replaceAll(`{${entries[i][0]}}`, String(entries[i][1] ?? ''));
+      }
+    }
+    return out;
+  }
+
+  let bannerEl = null;
+
+  function syncTriggerAria(expanded) {
+    const btn = document.querySelector('[data-nd-consent]');
+    if (!btn) return;
+    btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    const label = t('cookie_settings_label', 'Cookie & analytics settings');
+    btn.setAttribute('title', label);
+    btn.setAttribute('aria-label', label);
+  }
+
+  function hideBanner(restoreFocus) {
+    if (bannerEl && bannerEl.parentNode) {
+      bannerEl.parentNode.removeChild(bannerEl);
+    }
+    bannerEl = null;
+    syncTriggerAria(false);
+    if (restoreFocus && lastTriggerEl && typeof lastTriggerEl.focus === 'function') {
+      lastTriggerEl.focus();
+      lastTriggerEl = null;
+    }
+  }
+
+  function renderBannerContent(bar) {
+    bar.replaceChildren();
+    const state = getConsentState();
+    const isGranted = state === 'granted';
+    const scope = cookieDomain ? `*.${cookieDomain}` : t('cookie_scope_site', 'this site');
+
+    bar.setAttribute('aria-label', t('cookie_settings_label', 'Cookie & analytics settings'));
+
+    const copy = document.createElement('div');
+    copy.className = 'cookie-banner-copy';
+
+    const status = document.createElement('span');
+    status.className = `cookie-banner-status ${isGranted ? 'is-on' : 'is-off'}`;
+    status.textContent = isGranted
+      ? t('cookie_status_on', 'Analytics: Active')
+      : t('cookie_status_off', 'Analytics: Declined');
+
+    const msg = document.createElement('p');
+    msg.className = 'cookie-banner-msg';
+    msg.textContent = t(
+      'cookie_banner_msg',
+      `Essential cookies keep quiz rooms working. Analytics cookies (GA4, zero ads) measure usage across ${scope} — change anytime.`,
+      { scope }
+    );
+
+    copy.appendChild(status);
+    copy.appendChild(msg);
+
+    const actions = document.createElement('div');
+    actions.className = 'cookie-banner-actions';
+
+    const declineBtn = document.createElement('button');
+    declineBtn.type = 'button';
+    declineBtn.className = `cookie-banner-btn${!isGranted ? ' is-selected' : ''}`;
+    declineBtn.setAttribute('data-nd-action', 'decline');
+    declineBtn.setAttribute('aria-pressed', !isGranted ? 'true' : 'false');
+    declineBtn.textContent = t('cookie_decline', 'Decline');
+
+    const acceptBtn = document.createElement('button');
+    acceptBtn.type = 'button';
+    acceptBtn.className = `cookie-banner-btn${isGranted ? ' is-selected' : ''}`;
+    acceptBtn.setAttribute('data-nd-action', 'accept');
+    acceptBtn.setAttribute('aria-pressed', isGranted ? 'true' : 'false');
+    acceptBtn.textContent = t('cookie_accept', 'Accept');
+
+    declineBtn.addEventListener('click', () => {
+      setCookie(CONSENT_COOKIE, 'denied', CONSENT_DAYS);
+      window[`ga-disable-${gaId}`] = true;
+      if (gtagLoaded) {
+        ensureGtag()('consent', 'update', { analytics_storage: 'denied' });
+      }
+      purgeGaCookies();
+      hideBanner(true);
+    });
+
+    acceptBtn.addEventListener('click', () => {
+      setCookie(CONSENT_COOKIE, 'granted', CONSENT_DAYS);
+      window[`ga-disable-${gaId}`] = false;
+      if (gtagLoaded) {
+        ensureGtag()('consent', 'update', { analytics_storage: 'granted' });
+      }
+      hideBanner(true);
+      bootGtag();
+    });
+
+    actions.appendChild(declineBtn);
+    actions.appendChild(acceptBtn);
+    bar.appendChild(copy);
+    bar.appendChild(actions);
+  }
+
+  function showBanner() {
+    if (bannerEl || !document.body) return;
+    const bar = document.createElement('div');
+    bar.className = 'cookie-banner';
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('data-nd-banner', '1');
+    renderBannerContent(bar);
+    document.body.appendChild(bar);
+    bannerEl = bar;
+    syncTriggerAria(true);
+  }
+
+  function toggleBanner(triggerEl) {
+    if (bannerEl) {
+      hideBanner(false);
+    } else {
+      lastTriggerEl = triggerEl || document.querySelector('[data-nd-consent]');
+      showBanner();
+    }
+  }
+
+  function initConsent() {
+    const wrap = document.getElementById('footer-consent-wrap');
+    if (wrap) wrap.classList.remove('hidden');
+    syncTriggerAria(false);
+
+    const stored = getCookie(CONSENT_COOKIE);
+    if (stored === 'denied') {
+      window[`ga-disable-${gaId}`] = true;
+      return;
+    }
+    if (stored !== 'granted') {
+      setCookie(CONSENT_COOKIE, 'granted', CONSENT_DAYS);
+    }
+    bootGtag();
+  }
+
+  document.addEventListener('click', (e) => {
+    const target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const trigger = target.closest('[data-nd-consent]');
+    if (trigger) {
+      e.preventDefault();
+      toggleBanner(trigger);
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && bannerEl) {
+      hideBanner(true);
+    }
+  });
+
+  window.addEventListener('sq:langchange', () => {
+    syncTriggerAria(Boolean(bannerEl));
+    if (bannerEl) {
+      renderBannerContent(bannerEl);
+    }
+  });
+
+  window.SheetQuizAnalytics = {
+    track: safeTrack,
+    openConsent: () => {
+      if (!bannerEl) {
+        lastTriggerEl = document.activeElement;
+        showBanner();
+      }
+    },
+    getConsent: getConsentState,
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initConsent);
+  } else {
+    initConsent();
+  }
+})();
