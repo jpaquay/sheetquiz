@@ -2145,3 +2145,40 @@ html[data-season="christmas"] .edition-pill {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* UX FIXES: CONTRAST, CONTROL FONTS, ANSWER-LABEL ORDER */
+
+/* Answer colours: white text on orange/green now meets WCAG AA (4.5:1). */
+:root,
+[data-theme="dark"],
+[data-theme="light"] {
+  --opt-2: #b45309;
+  --opt-3: #15803d;
+}
+
+/* Accent buttons (non-Christmas): darker green for readable white text. */
+:root:not([data-season="christmas"]) {
+  --accent: #047857;
+  --accent-hover: #065f46;
+}
+
+/* Gold buttons: same AA-safe tone in both themes. */
+.btn-gold {
+  background: #b45309;
+}
+.btn-gold:hover:not(:disabled) {
+  background: #92400e;
+}
+
+/* Form controls use the page font instead of the browser default. */
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+/* Phone answer pads: show the letter before the shape, like the projector. */
+.pad-badge > span {
+  order: -1;
+}
