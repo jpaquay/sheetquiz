@@ -1,0 +1,113 @@
+# ==============================================================================
+# Cloud Run Manifest for SheetQuiz
+#
+# Notes:
+# - maxScale=1 + sessionAffinity=true keeps in-memory quiz rooms and WebSockets
+#   pinned to a single warm container during an event (scale-to-zero when idle).
+# - timeoutSeconds=3600 keeps WebSocket connections open up to 60 minutes.
+# - IAP_REQUIRED=true enforces ES256 X-Goog-IAP-JWT-Assertion verification on
+#   POST /api/rooms and /api/oauth/google/* while keeping player QR/join/WS open.
+# ==============================================================================
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: sheetquiz
+  labels:
+    cloud.googleapis.com/location: YOUR_REGION
+    app: sheetquiz
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/sessionAffinity: "true"
+        run.googleapis.com/cpu-throttling: "false"
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 3600
+      serviceAccountName: sheetquiz-runner@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com
+      containers:
+        - image: YOUR_REGION-docker.pkg.dev/YOUR_GCP_PROJECT_ID/sheetquiz/sheetquiz:latest
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          env:
+            - name: PUBLIC_BASE_URL
+              value: "https://quiz.example.com"
+            - name: HOST_BASE_URL
+              value: "https://host.quiz.example.com"
+            - name: ALLOWED_ORIGINS
+              value: "quiz.example.com,host.quiz.example.com"
+            - name: ROOM_TTL
+              value: "60m"
+            - name: GEMINI_LIVE_MODEL
+              value: "gemini-4-live"
+            - name: GEMINI_LIVE_VOICE
+              value: "Puck"
+            - name: IAP_REQUIRED
+              value: "true"
+            - name: IAP_ADMIN_EMAILS
+              value: "host@example.com"
+            - name: IAP_AUDIENCE
+              value: "/projects/YOUR_PROJECT_NUMBER/locations/YOUR_REGION/services/sheetquiz-host"
+            - name: GOOGLE_OAUTH_REDIRECT_URL
+              value: "https://host.quiz.example.com/api/oauth/google/callback"
+            # Optional Google Analytics 4 (disabled when unset):
+            # - name: GA_MEASUREMENT_ID
+            #   value: "G-XXXXXXXXXX"
+            # - name: GA_COOKIE_DOMAIN
+            #   value: "example.com"
+            # Optional Google Drive Picker (uses drive.file least-privilege scope):
+            # - name: GOOGLE_PICKER_APP_ID
+            #   value: "YOUR_PROJECT_NUMBER"
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: sheetquiz-session-secret
+                  key: latest
+            # Optional Secret Manager injections:
+            # - name: GEMINI_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-gemini-api-key
+            #       key: latest
+            # - name: GOOGLE_OAUTH_CLIENT_ID
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-oauth-client-id
+            #       key: latest
+            # - name: GOOGLE_OAUTH_CLIENT_SECRET
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-oauth-client-secret
+            #       key: latest
+            # - name: GOOGLE_PICKER_CLIENT_ID
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-oauth-client-id
+            #       key: latest
+            # - name: GOOGLE_PICKER_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-picker-api-key
+            #       key: latest
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 30

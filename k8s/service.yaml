@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sheetquiz
+  namespace: sheetquiz
+  labels:
+    app: sheetquiz
+    app.kubernetes.io/name: sheetquiz
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+  selector:
+    app: sheetquiz

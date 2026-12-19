@@ -1,0 +1,649 @@
+(() => {
+  const SQ = window.SheetQuiz;
+
+  const STORAGE_ENABLED = 'sheetquiz_voice_enabled';
+  const STORAGE_AUTO = 'sheetquiz_voice_auto';
+  const STORAGE_VOICE = 'sheetquiz_voice_name';
+  const WS_CONNECT_TIMEOUT_MS = 6000;
+  const WS_PING_INTERVAL_MS = 25000;
+
+  let status = {
+    gemini_live_enabled: false,
+    model: 'gemini-4-live',
+    default_voice: 'Puck',
+    available_voices: ['Puck', 'Aoede', 'Sulafat', 'Kore', 'Fenrir', 'Charon', 'Zephyr', 'Leda'],
+    sample_rate: 24000,
+  };
+
+  let enabled = true;
+  let autoRead = true;
+  let voiceName = 'Puck';
+  try {
+    const se = localStorage.getItem(STORAGE_ENABLED);
+    if (se === 'off') enabled = false;
+    const sa = localStorage.getItem(STORAGE_AUTO);
+    if (sa === 'off') autoRead = false;
+    const sv = localStorage.getItem(STORAGE_VOICE);
+    if (sv) voiceName = sv;
+  } catch (_) {}
+
+  let roomCode = '';
+  let hostToken = '';
+  let ws = null;
+  let connectPromise = null;
+  let pingTimer = 0;
+
+  let audioCtx = null;
+  let masterGain = null;
+  let nextPlayTime = 0;
+  let pcmCarryByte = null;
+  const activeSources = new Set();
+
+  let liveState = 'idle'; // 'idle' | 'connecting' | 'speaking' | 'error'
+  let transcript = '';
+  let lastError = '';
+  let turnDone = true;
+  let acceptingAudio = false;
+  let receivedAudioForTurn = false;
+  let activeTurnFallback = null;
+  let utteranceEpoch = 0;
+  let initPromise = null;
+
+  function emitState() {
+    window.dispatchEvent(new CustomEvent('sq:voicestate', {
+      detail: {
+        enabled,
+        autoRead,
+        voiceName,
+        geminiLive: Boolean(status.gemini_live_enabled),
+        model: status.model,
+        availableVoices: status.available_voices || [],
+        state: liveState,
+        transcript,
+        error: lastError,
+      },
+    }));
+  }
+
+  function createMasterGain(ctx) {
+    const gain = ctx.createGain();
+    const now = ctx.currentTime;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(1.0, now + 0.004);
+    gain.connect(ctx.destination);
+    return gain;
+  }
+
+  function ensureAudioCtx() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!audioCtx) {
+      try {
+        audioCtx = new AudioCtx({ sampleRate: status.sample_rate || 24000 });
+      } catch (_) {
+        audioCtx = new AudioCtx();
+      }
+      masterGain = createMasterGain(audioCtx);
+    }
+    if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
+      audioCtx.resume().catch(() => {});
+      // Unlock iOS Safari Web Audio on gesture with an inaudible 1-sample buffer.
+      try {
+        const silent = audioCtx.createBuffer(1, 1, audioCtx.sampleRate || 24000);
+        const src = audioCtx.createBufferSource();
+        src.buffer = silent;
+        src.connect(audioCtx.destination);
+        src.start(0);
+      } catch (_) {}
+    }
+    return audioCtx;
+  }
+
+  function handleUserGestureUnlock() {
+    if (audioCtx && audioCtx.state === 'running') return;
+    if (enabled) {
+      ensureAudioCtx();
+    }
+  }
+
+  function flushAudioQueue() {
+    pcmCarryByte = null;
+    const oldSources = Array.from(activeSources);
+    activeSources.clear();
+
+    if (audioCtx && masterGain && oldSources.length > 0) {
+      const oldGain = masterGain;
+      const now = audioCtx.currentTime;
+      try {
+        oldGain.gain.cancelScheduledValues(now);
+        oldGain.gain.setValueAtTime(Math.max(0.0001, oldGain.gain.value), now);
+        oldGain.gain.linearRampToValueAtTime(0.0001, now + 0.015);
+      } catch (_) {}
+      masterGain = createMasterGain(audioCtx);
+      nextPlayTime = now + 0.02;
+      setTimeout(() => {
+        for (const src of oldSources) {
+          try { src.stop(); } catch (_) {}
+          try { src.disconnect(); } catch (_) {}
+        }
+        try { oldGain.disconnect(); } catch (_) {}
+      }, 25);
+      return;
+    }
+
+    for (const src of oldSources) {
+      try { src.stop(); } catch (_) {}
+      try { src.disconnect(); } catch (_) {}
+    }
+    if (audioCtx) {
+      if (!masterGain) masterGain = createMasterGain(audioCtx);
+      nextPlayTime = audioCtx.currentTime;
+    } else {
+      nextPlayTime = 0;
+    }
+  }
+
+  function schedulePCM(arrayBuffer) {
+    const ctx = ensureAudioCtx();
+    if (!ctx) return;
+    if (!masterGain) masterGain = createMasterGain(ctx);
+
+    let bytes = new Uint8Array(arrayBuffer);
+    if (pcmCarryByte !== null) {
+      const merged = new Uint8Array(bytes.length + 1);
+      merged[0] = pcmCarryByte;
+      merged.set(bytes, 1);
+      bytes = merged;
+      pcmCarryByte = null;
+    }
+    if (bytes.length % 2 === 1) {
+      pcmCarryByte = bytes[bytes.length - 1];
+      bytes = bytes.subarray(0, bytes.length - 1);
+    }
+    if (bytes.length <= 0) return;
+
+    const sampleCount = bytes.length / 2;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const rate = status.sample_rate || 24000;
+    const audioBuf = ctx.createBuffer(1, sampleCount, rate);
+    const channel = audioBuf.getChannelData(0);
+    for (let i = 0; i < sampleCount; i++) {
+      channel[i] = view.getInt16(i * 2, true) / 32768.0;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(masterGain);
+
+    const now = ctx.currentTime;
+    const leadIn = nextPlayTime <= now ? 0.04 : 0;
+    const startAt = Math.max(nextPlayTime, now + leadIn);
+    nextPlayTime = startAt + audioBuf.duration;
+    activeSources.add(src);
+    src.onended = () => {
+      activeSources.delete(src);
+      if (activeSources.size === 0 && turnDone && liveState === 'speaking') {
+        liveState = 'idle';
+        emitState();
+      }
+    };
+    src.start(startAt);
+  }
+
+  function clearPingTimer() {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = 0;
+    }
+  }
+
+  function startPingTimer(socket) {
+    clearPingTimer();
+    pingTimer = setInterval(() => {
+      if (ws === socket && socket.readyState === WebSocket.OPEN) {
+        try {
+          socket.send(JSON.stringify({ type: 'PING' }));
+        } catch (_) {}
+      } else {
+        clearPingTimer();
+      }
+    }, WS_PING_INTERVAL_MS);
+  }
+
+  function voiceWsUrl() {
+    const u = new URL(SQ.wsUrl(roomCode, hostToken));
+    u.pathname = u.pathname.replace(/\/ws$/, '/ws/voice');
+    return u.toString();
+  }
+
+  function triggerFallbackIfEligible(reason) {
+    const fb = activeTurnFallback;
+    if (!fb || fb.epoch !== utteranceEpoch || !enabled || receivedAudioForTurn) {
+      return false;
+    }
+    activeTurnFallback = null;
+    acceptingAudio = false;
+    turnDone = true;
+    flushAudioQueue();
+    lastError = reason || 'Gemini Live fallback';
+    const text = buildLocalScript(fb.question, fb.qIndex, fb.total, fb.lang, fb.isReveal);
+    speakBrowserTTS(text, fb.lang, fb.epoch);
+    return true;
+  }
+
+  function ensureWS() {
+    if (!status.gemini_live_enabled || !roomCode || !hostToken) {
+      return Promise.reject(new Error('Gemini Live unavailable'));
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      return Promise.resolve(ws);
+    }
+    if (connectPromise) return connectPromise;
+
+    liveState = 'connecting';
+    lastError = '';
+    emitState();
+
+    connectPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      const socket = new WebSocket(voiceWsUrl());
+      socket.binaryType = 'arraybuffer';
+      ws = socket;
+
+      const timeoutId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        connectPromise = null;
+        if (ws === socket) ws = null;
+        try { socket.close(); } catch (_) {}
+        reject(new Error('Voice WebSocket timeout'));
+      }, WS_CONNECT_TIMEOUT_MS);
+
+      const onOpen = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        connectPromise = null;
+        startPingTimer(socket);
+        if (liveState === 'connecting') {
+          liveState = 'idle';
+          emitState();
+        }
+        resolve(socket);
+      };
+
+      const onError = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeoutId);
+          connectPromise = null;
+          if (ws === socket) ws = null;
+          liveState = 'error';
+          lastError = 'Voice connection failed';
+          emitState();
+          reject(new Error('Voice WebSocket failed'));
+        }
+      };
+
+      socket.addEventListener('open', onOpen, { once: true });
+      socket.addEventListener('error', onError, { once: true });
+
+      socket.addEventListener('message', (ev) => {
+        if (ws !== socket) return;
+        if (ev.data instanceof ArrayBuffer) {
+          if (!enabled || !acceptingAudio) return;
+          receivedAudioForTurn = true;
+          liveState = 'speaking';
+          schedulePCM(ev.data);
+          emitState();
+          return;
+        }
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch (_) {
+          return;
+        }
+        switch (msg.type) {
+          case 'PONG':
+            break;
+          case 'STATUS':
+            if (msg.state === 'connecting') {
+              if (acceptingAudio || activeTurnFallback) {
+                liveState = 'connecting';
+                emitState();
+              }
+            } else if (msg.state === 'idle' && activeSources.size === 0 && !activeTurnFallback && liveState !== 'error') {
+              liveState = 'idle';
+              emitState();
+            }
+            break;
+          case 'SPEAKING_START':
+            if (msg.request_id != null && msg.request_id !== utteranceEpoch) {
+              return;
+            }
+            flushAudioQueue();
+            acceptingAudio = true;
+            receivedAudioForTurn = false;
+            turnDone = false;
+            liveState = 'speaking';
+            transcript = '';
+            lastError = '';
+            emitState();
+            break;
+          case 'TRANSCRIPT':
+            if (!acceptingAudio) return;
+            if (msg.text) {
+              transcript = transcript ? `${transcript} ${msg.text}`.replace(/\s+/g, ' ').trim() : msg.text.trim();
+              emitState();
+            }
+            break;
+          case 'INTERRUPTED':
+            if (!acceptingAudio) return;
+            acceptingAudio = false;
+            activeTurnFallback = null;
+            turnDone = true;
+            flushAudioQueue();
+            liveState = 'idle';
+            emitState();
+            break;
+          case 'TURN_COMPLETE':
+            if (!acceptingAudio) return;
+            acceptingAudio = false;
+            activeTurnFallback = null;
+            turnDone = true;
+            if (activeSources.size === 0) {
+              liveState = 'idle';
+              emitState();
+            }
+            break;
+          case 'ERROR':
+            if (triggerFallbackIfEligible(msg.error || 'Voice error')) {
+              return;
+            }
+            acceptingAudio = false;
+            activeTurnFallback = null;
+            turnDone = true;
+            flushAudioQueue();
+            liveState = 'error';
+            lastError = msg.error || 'Voice error';
+            emitState();
+            break;
+        }
+      });
+
+      socket.addEventListener('close', () => {
+        clearTimeout(timeoutId);
+        if (ws === socket) {
+          ws = null;
+          connectPromise = null;
+          clearPingTimer();
+          if (!settled) {
+            settled = true;
+            reject(new Error('Voice WebSocket closed'));
+            return;
+          }
+          if (triggerFallbackIfEligible('Voice connection closed')) {
+            return;
+          }
+          acceptingAudio = false;
+          if (liveState === 'connecting') {
+            liveState = 'idle';
+            emitState();
+          }
+        }
+      });
+    });
+
+    return connectPromise;
+  }
+
+  function buildLocalScript(question, qIndex, total, lang, isReveal) {
+    const isFR = lang === 'fr';
+    const letters = ['A', 'B', 'C', 'D'];
+    if (isReveal) {
+      if (question.type === 'text' || question.type === 'number' || question.correct_index == null) {
+        const ans = question.correct_answer || '';
+        return isFR ? `La bonne réponse est : ${ans}.` : `The correct answer is: ${ans}.`;
+      }
+      const idx = question.correct_index;
+      const opt = (question.options || [])[idx] || '';
+      const letter = letters[idx] || String(idx + 1);
+      return isFR
+        ? `Bonne réponse : option ${letter}, ${opt}.`
+        : `Correct answer: option ${letter}, ${opt}.`;
+    }
+
+    const header = isFR
+      ? `Question ${qIndex + 1} sur ${total}. ${question.prompt}`
+      : `Question ${qIndex + 1} of ${total}. ${question.prompt}`;
+
+    if (question.type === 'text' || question.type === 'number') {
+      const hint = isFR ? 'Question ouverte, écrivez votre réponse.' : 'Open question, type your answer.';
+      return `${header}. ${hint}`;
+    }
+
+    const opts = (question.options || []).map((opt, idx) => {
+      const letter = letters[idx] || String(idx + 1);
+      return isFR ? `Option ${letter} : ${opt}.` : `Option ${letter}: ${opt}.`;
+    });
+    return opts.length ? `${header}. ${opts.join(' ')}` : header;
+  }
+
+  function speakBrowserTTS(text, lang, epoch) {
+    if (!('speechSynthesis' in window)) {
+      liveState = 'idle';
+      emitState();
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const utt = new SpeechSynthesisUtterance(text);
+      utt.lang = lang === 'fr' ? 'fr-FR' : 'en-US';
+      utt.rate = 1.03;
+      const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+      const prefix = lang === 'fr' ? 'fr' : 'en';
+      const match = voices.find((v) => (v.lang || '').toLowerCase().startsWith(prefix));
+      if (match) utt.voice = match;
+
+      transcript = text;
+      liveState = 'speaking';
+      lastError = '';
+      emitState();
+
+      utt.onend = () => {
+        if (epoch !== utteranceEpoch) return;
+        liveState = 'idle';
+        emitState();
+      };
+      utt.onerror = () => {
+        if (epoch !== utteranceEpoch) return;
+        liveState = 'idle';
+        emitState();
+      };
+      window.speechSynthesis.speak(utt);
+    } catch (_) {
+      liveState = 'idle';
+      emitState();
+    }
+  }
+
+  async function init() {
+    if (initPromise) return initPromise;
+    initPromise = (async () => {
+      try {
+        const resp = await fetch(SQ.apiUrl('api/voice/status'));
+        if (resp.ok) {
+          const data = await resp.json();
+          status = { ...status, ...data };
+          const list = status.available_voices || [];
+          if (!list.includes(voiceName)) {
+            voiceName = status.default_voice || 'Puck';
+          }
+        }
+      } catch (_) {}
+      emitState();
+      return status;
+    })();
+    return initPromise;
+  }
+
+  function setRoom(code, token) {
+    if (roomCode !== code || hostToken !== token) {
+      disconnect();
+      roomCode = code || '';
+      hostToken = token || '';
+    }
+  }
+
+  function isEnabled() {
+    return enabled;
+  }
+
+  function setEnabled(val) {
+    enabled = Boolean(val);
+    try { localStorage.setItem(STORAGE_ENABLED, enabled ? 'on' : 'off'); } catch (_) {}
+    if (!enabled) {
+      stop();
+    } else {
+      ensureAudioCtx();
+      emitState();
+    }
+  }
+
+  function isAutoRead() {
+    return autoRead;
+  }
+
+  function setAutoRead(val) {
+    autoRead = Boolean(val);
+    try { localStorage.setItem(STORAGE_AUTO, autoRead ? 'on' : 'off'); } catch (_) {}
+    emitState();
+  }
+
+  function getVoice() {
+    return voiceName;
+  }
+
+  function setVoice(name) {
+    if (!name) return;
+    voiceName = name;
+    try { localStorage.setItem(STORAGE_VOICE, voiceName); } catch (_) {}
+    emitState();
+  }
+
+  function getState() {
+    return {
+      enabled,
+      autoRead,
+      voiceName,
+      geminiLive: Boolean(status.gemini_live_enabled),
+      model: status.model,
+      availableVoices: status.available_voices || [],
+      state: liveState,
+      transcript,
+      error: lastError,
+    };
+  }
+
+  async function speakCommand(cmdType, question, qIndex, total, lang, isReveal) {
+    if (!enabled || !question) return;
+    await init();
+    if (!enabled) return;
+
+    const epoch = ++utteranceEpoch;
+    acceptingAudio = false;
+    receivedAudioForTurn = false;
+    turnDone = false;
+    activeTurnFallback = { epoch, question, qIndex, total, lang, isReveal };
+    ensureAudioCtx();
+    flushAudioQueue();
+    if ('speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+    transcript = '';
+    lastError = '';
+
+    if (status.gemini_live_enabled && roomCode && hostToken) {
+      try {
+        const socket = await ensureWS();
+        if (epoch !== utteranceEpoch || !enabled) return;
+        liveState = 'connecting';
+        emitState();
+        socket.send(JSON.stringify({
+          type: cmdType,
+          question_index: qIndex,
+          lang: lang === 'fr' ? 'fr' : 'en',
+          voice: voiceName,
+          request_id: epoch,
+        }));
+        return;
+      } catch (err) {
+        if (epoch !== utteranceEpoch || !enabled) return;
+        lastError = (err && err.message) || 'Gemini Live fallback';
+      }
+    }
+
+    if (epoch !== utteranceEpoch || !enabled) return;
+    activeTurnFallback = null;
+    const text = buildLocalScript(question, qIndex, total, lang, isReveal);
+    speakBrowserTTS(text, lang, epoch);
+  }
+
+  function speakQuestion(question, qIndex, total, lang) {
+    return speakCommand('SPEAK_QUESTION', question, qIndex, total, lang, false);
+  }
+
+  function speakReveal(question, qIndex, total, lang) {
+    return speakCommand('SPEAK_REVEAL', question, qIndex, total, lang, true);
+  }
+
+  function stop() {
+    utteranceEpoch++;
+    acceptingAudio = false;
+    receivedAudioForTurn = false;
+    activeTurnFallback = null;
+    turnDone = true;
+    flushAudioQueue();
+    if ('speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify({ type: 'STOP' })); } catch (_) {}
+    }
+    liveState = 'idle';
+    emitState();
+  }
+
+  function disconnect() {
+    stop();
+    clearPingTimer();
+    if (ws) {
+      const old = ws;
+      ws = null;
+      connectPromise = null;
+      try { old.close(); } catch (_) {}
+    }
+  }
+
+  window.addEventListener('pointerdown', handleUserGestureUnlock, { passive: true });
+  window.addEventListener('touchend', handleUserGestureUnlock, { passive: true });
+  window.addEventListener('click', handleUserGestureUnlock, { passive: true });
+  window.addEventListener('keydown', handleUserGestureUnlock, { passive: true });
+
+  window.SheetQuizVoice = {
+    init,
+    setRoom,
+    isEnabled,
+    setEnabled,
+    isAutoRead,
+    setAutoRead,
+    getVoice,
+    setVoice,
+    getState,
+    speakQuestion,
+    speakReveal,
+    stop,
+    disconnect,
+  };
+})();

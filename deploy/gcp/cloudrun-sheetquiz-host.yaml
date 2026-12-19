@@ -1,0 +1,76 @@
+# ==============================================================================
+# Cloud Run Manifest for SheetQuiz Host Proxy (host.quiz.example.com)
+# Protected by Direct Cloud Run IAP (--iap) with zero Load Balancer cost.
+# Grant roles/iap.httpsResourceAccessor only to authorized quiz hosts.
+# ==============================================================================
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: sheetquiz-host
+  labels:
+    cloud.googleapis.com/location: YOUR_REGION
+    app: sheetquiz-host
+  annotations:
+    run.googleapis.com/iap-enabled: "true"
+    run.googleapis.com/ingress: all
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/sessionAffinity: "true"
+        run.googleapis.com/cpu-throttling: "false"
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 3600
+      serviceAccountName: sheetquiz-runner@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com
+      containers:
+        - image: YOUR_REGION-docker.pkg.dev/YOUR_GCP_PROJECT_ID/sheetquiz/sheetquiz:latest
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          env:
+            - name: HOST_PROXY_TARGET
+              value: "https://YOUR_SHEETQUIZ_CLOUD_RUN_URL"
+            - name: IAP_REQUIRED
+              value: "true"
+            - name: IAP_ADMIN_EMAILS
+              value: "host@example.com"
+            - name: IAP_AUDIENCE
+              value: "/projects/YOUR_PROJECT_NUMBER/locations/YOUR_REGION/services/sheetquiz-host"
+            # Optional Google Drive Picker (needed on proxy so CSP allows accounts/apis/docs.google.com):
+            # - name: GOOGLE_PICKER_APP_ID
+            #   value: "YOUR_PROJECT_NUMBER"
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: sheetquiz-session-secret
+                  key: latest
+            # - name: GOOGLE_PICKER_CLIENT_ID
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-oauth-client-id
+            #       key: latest
+            # - name: GOOGLE_PICKER_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: sheetquiz-google-picker-api-key
+            #       key: latest
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 30

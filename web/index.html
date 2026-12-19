@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>SheetQuiz — Live Quiz Engine</title>
+  <link rel="icon" href="./favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
+  <script src="./theme-init.js"></script>
+  <link rel="stylesheet" href="./styles.css">
+  <!-- __SQ_ANALYTICS__ -->
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+  <div class="snowflakes" aria-hidden="true">
+    <span>❄</span><span>✦</span><span>❄</span><span>•</span>
+    <span>❄</span><span>✦</span><span>❄</span><span>•</span>
+    <span>❄</span><span>✦</span><span>❄</span><span>•</span>
+  </div>
+
+  <header class="topbar">
+    <a href="./" class="brand" id="brand-home">
+      <span class="brand-mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+      <span class="brand-name">SheetQuiz</span>
+      <span class="edition-pill" id="edition-pill" data-i18n="edition_badge">Live Quiz</span>
+    </a>
+
+    <div class="topbar-actions">
+      <div class="topbar-meta" id="topbar-meta"></div>
+      <div class="iap-pill hidden" id="iap-admin-badge"></div>
+
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button type="button" class="chip-btn" id="lang-fr" data-lang="fr">FR</button>
+        <button type="button" class="chip-btn" id="lang-en" data-lang="en">EN</button>
+      </div>
+
+      <button type="button" class="icon-btn" id="sound-toggle" title="Toggle sound"></button>
+      <button type="button" class="icon-btn" id="christmas-toggle" aria-pressed="false" title="Christmas special theme"></button>
+      <button type="button" class="icon-btn" id="theme-toggle" title="Toggle dark/light theme"></button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- LANDING VIEW -->
+    <section id="view-landing" class="view">
+      <div class="hero">
+        <h1 data-i18n="hero_title">Live Quiz Powered by Google Sheets</h1>
+        <p class="subtitle" data-i18n="hero_subtitle">Share a Google Sheet, scan the QR code, and play together in real time!</p>
+      </div>
+
+      <div class="landing-grid" id="landing-grid">
+        <article class="card card-host" id="landing-host-card">
+          <div class="card-badge" data-i18n="host_badge">Host Projector</div>
+          <h2 id="host-card-title" data-i18n="host_title">Launch a Quiz Room</h2>
+          <p class="muted" id="host-desc" data-i18n="host_desc" data-i18n-html>Share your Google Sheet as <strong>Anyone with the link can view</strong> and paste its URL or ID below.</p>
+          <div id="host-auth-box" class="host-auth-box hidden"></div>
+          <div id="host-signin-compact" class="host-signin-compact hidden"></div>
+          <form id="host-create-form" class="stack">
+            <div class="field">
+              <div class="field-head">
+                <label for="sheet-url-input" data-i18n="sheet_url_label">Google Sheet URL or ID</label>
+                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="starter_sheet_link">Copy starter sheet ↗</a>
+              </div>
+              <input id="sheet-url-input" type="text" data-i18n-placeholder="sheet_url_placeholder" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off">
+            </div>
+            <div id="drive-picker-row" class="drive-picker-row hidden">
+              <button type="button" class="btn btn-secondary btn-compact" id="drive-picker-btn" data-i18n="drive_picker_btn">📂 Browse Google Drive</button>
+              <span id="drive-picker-status" class="drive-picker-status hidden"></span>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary" id="launch-btn" data-i18n="launch_btn">Launch Quiz Lobby</button>
+              <button type="button" class="btn btn-gold" id="demo-btn" data-i18n="demo_btn">Try Demo Quiz</button>
+            </div>
+          </form>
+          <p class="form-error" id="host-error" role="alert"></p>
+
+          <details class="guide" id="host-guide">
+            <summary data-i18n="guide_summary">Google Sheet Format Guide (Meta &amp; Questions tabs)</summary>
+            <div class="guide-body">
+              <p class="guide-template">
+                <span data-i18n="guide_template_prefix">Fastest start:</span>
+                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_copy">Make a copy of the starter Google Sheet</a>
+                &middot;
+                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_view">Preview</a>
+              </p>
+              <p data-i18n="guide_tab1" data-i18n-html><strong>Tab 1: <code>Meta</code></strong> (Row 1 headers, Row 2 values)</p>
+              <code>title, default_time_sec, scoring_mode, webhook_url</code>
+              <p data-i18n="guide_tab2" data-i18n-html><strong>Tab 2: <code>Questions</code></strong> (Row 1 headers, Rows 2..N questions)</p>
+              <code>type, question, option_a, option_b, option_c, option_d, correct_option, correct_answer, tolerance, time_sec, image_url</code>
+              <p class="muted small" data-i18n="guide_note" data-i18n-html>Leave <code>option_c</code> and <code>option_d</code> blank for True/False questions.</p>
+            </div>
+          </details>
+        </article>
+
+        <article class="card card-player" id="landing-player-card">
+          <div class="card-badge accent" data-i18n="player_badge">Player Buzzer</div>
+          <h2 data-i18n="player_title">Join the Game</h2>
+          <p class="muted" id="player-room-preview" data-i18n="player_desc">Enter the 6-character room code shown on the big screen.</p>
+          <form id="player-join-form" class="stack">
+            <label class="field">
+              <span data-i18n="room_code_label">Room Code</span>
+              <input id="join-code-input" type="text" maxlength="6" placeholder="K7P9M2" autocomplete="off" autocapitalize="characters" required>
+            </label>
+            <label class="field">
+              <span data-i18n="nickname_label">Nickname</span>
+              <input id="join-name-input" type="text" maxlength="24" data-i18n-placeholder="nickname_placeholder" placeholder="Your name" autocomplete="off" required>
+            </label>
+            <button type="submit" class="btn btn-accent" id="join-btn" data-i18n="join_btn">Join Game</button>
+          </form>
+          <p class="form-error" id="player-error" role="alert"></p>
+        </article>
+      </div>
+
+      <div id="guest-join-toggle-wrap" class="guest-join-toggle hidden">
+        <span class="muted small" data-i18n="guest_join_toggle">Joining a room as a player instead?</span>
+        <button type="button" class="btn btn-secondary btn-compact" id="toggle-guest-join-btn" data-i18n="guest_join_btn">Enter room code</button>
+      </div>
+    </section>
+
+    <!-- HOST PROJECTOR VIEW -->
+    <section id="view-host" class="view hidden" aria-live="polite"></section>
+
+    <!-- PLAYER MOBILE CONTROLLER VIEW -->
+    <section id="view-player" class="view hidden" aria-live="polite"></section>
+  </main>
+
+  <footer class="site-footer" role="contentinfo">
+    <p>
+      SheetQuiz — Open-Source Live Quiz Engine &middot;
+      <a href="https://github.com/jpaquay/sheetquiz" target="_blank" rel="noopener noreferrer" class="footer-link">GitHub</a> &middot;
+      <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer" class="footer-link">CC BY-SA 4.0</a> &middot;
+      <button type="button" id="privacy-open-btn" class="footer-consent-btn" data-i18n="privacy_btn">🔒 Privacy</button><span class="footer-consent-wrap hidden" id="footer-consent-wrap"> &middot; <button type="button" data-nd-consent class="footer-consent-btn" data-i18n="cookie_btn" aria-expanded="false">🍪 Cookies</button></span>
+    </p>
+  </footer>
+
+  <dialog id="privacy-dialog" class="privacy-dialog" closedby="any" aria-labelledby="privacy-dialog-title">
+    <div class="privacy-dialog-head">
+      <h1 id="privacy-dialog-title" class="privacy-dialog-title" data-i18n="privacy_title">Privacy &amp; Data — Zero Retention</h1>
+      <form method="dialog">
+        <button type="submit" class="icon-btn privacy-close-icon" id="privacy-close-x" aria-label="Close privacy note">✕</button>
+      </form>
+    </div>
+    <p class="privacy-dialog-lead" data-i18n="privacy_lead">SheetQuiz is stateless by design. Nothing is stored in a database.</p>
+    <ul class="privacy-list">
+      <li data-i18n="privacy_p1" data-i18n-html><strong>No login, no accounts</strong> — Join and play with just a temporary nickname. No sign-up or profile is created.</li>
+      <li data-i18n="privacy_p2" data-i18n-html><strong>Everything lives in your Google Sheet</strong> — Your questions stay in your spreadsheet. SheetQuiz only reads it on room launch (public link or optional Drive picker granting one-file read access only to the sheet you select, with no profile or token stored) and never modifies or archives it.</li>
+      <li data-i18n="privacy_p3" data-i18n-html><strong>Session-only memory cache</strong> — Questions, nicknames, and scores are cached in volatile server memory only while the game is live, then permanently wiped when the room ends or idles out.</li>
+      <li data-i18n="privacy_p4" data-i18n-html><strong>Minimal cookies</strong> — Essential session cookies keep your room connection alive (theme &amp; language stay in your browser). Optional analytics (GA4, zero ads) never collect nicknames, room codes, sheet URLs, or answers.</li>
+    </ul>
+    <div class="privacy-dialog-actions">
+      <button type="button" class="btn btn-secondary btn-compact hidden" id="privacy-cookies-btn" data-i18n="privacy_cookies_btn">🍪 Cookie settings</button>
+      <form method="dialog">
+        <button type="submit" class="btn btn-primary btn-compact" autofocus data-i18n="privacy_close">Got it</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- RIGHT-SIDE HOST QUESTION NAVIGATION DRAWER (persistent across phase renders) -->
+  <div id="host-nav-root" class="host-nav-root hidden"></div>
+
+  <script src="./i18n.js"></script>
+  <script src="./sound.js"></script>
+  <script src="./core.js"></script>
+  <script defer src="./voice.js"></script>
+  <script defer src="./host.js"></script>
+  <script defer src="./player.js"></script>
+</body>
+</html>
