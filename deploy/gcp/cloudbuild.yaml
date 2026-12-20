@@ -10,16 +10,17 @@ options:
   logging: CLOUD_LOGGING_ONLY
 
 steps:
-  - name: "docker.io/library/golang:1.24-alpine"
+  - name: "docker.io/library/golang:1.24"
     id: "test-sheetquiz"
     env:
-      - "CGO_ENABLED=0"
+      - "CGO_ENABLED=1"
     entrypoint: "sh"
     args:
       - "-ceu"
       - |
+        go mod verify
         go vet ./...
-        go test -v ./...
+        go test -count=1 -race -v ./...
 
   - name: "gcr.io/cloud-builders/docker"
     id: "build-and-push-sheetquiz"

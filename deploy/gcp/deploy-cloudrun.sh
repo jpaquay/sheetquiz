@@ -121,9 +121,6 @@ fi
 SECRETS_ARG=""
 check_secret() {
   local secret_name="$1"
-  if [[ "$DRY_RUN" == "true" ]]; then
-    return 0
-  fi
   gcloud secrets describe "${secret_name}" --project="${RUN_PROJECT}" >/dev/null 2>&1
 }
 
@@ -172,31 +169,47 @@ if check_secret "sheetquiz-google-picker-api-key"; then
   fi
 fi
 
-ENV_VARS="ROOM_TTL=60m,GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL},GEMINI_LIVE_VOICE=${GEMINI_LIVE_VOICE},IAP_REQUIRED=${IAP_REQUIRED}"
+ENV_ITEMS=(
+  "ROOM_TTL=60m"
+  "GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL}"
+  "GEMINI_LIVE_VOICE=${GEMINI_LIVE_VOICE}"
+  "IAP_REQUIRED=${IAP_REQUIRED}"
+)
 if [[ -n "${PUBLIC_BASE_URL}" ]]; then
-  ENV_VARS="${ENV_VARS},PUBLIC_BASE_URL=${PUBLIC_BASE_URL}"
+  ENV_ITEMS+=("PUBLIC_BASE_URL=${PUBLIC_BASE_URL}")
 fi
 if [[ -n "${HOST_BASE_URL}" ]]; then
-  ENV_VARS="${ENV_VARS},HOST_BASE_URL=${HOST_BASE_URL}"
+  ENV_ITEMS+=("HOST_BASE_URL=${HOST_BASE_URL}")
 fi
 if [[ -n "${ALLOWED_ORIGINS}" ]]; then
-  ENV_VARS="${ENV_VARS},ALLOWED_ORIGINS=${ALLOWED_ORIGINS}"
+  ENV_ITEMS+=("ALLOWED_ORIGINS=${ALLOWED_ORIGINS}")
 fi
 if [[ -n "${IAP_ADMIN_EMAILS}" ]]; then
-  ENV_VARS="${ENV_VARS},IAP_ADMIN_EMAILS=${IAP_ADMIN_EMAILS}"
+  ENV_ITEMS+=("IAP_ADMIN_EMAILS=${IAP_ADMIN_EMAILS}")
 fi
 if [[ -n "${IAP_AUDIENCE}" ]]; then
-  ENV_VARS="${ENV_VARS},IAP_AUDIENCE=${IAP_AUDIENCE}"
+  ENV_ITEMS+=("IAP_AUDIENCE=${IAP_AUDIENCE}")
 fi
 if [[ -n "${GA_MEASUREMENT_ID}" ]]; then
-  ENV_VARS="${ENV_VARS},GA_MEASUREMENT_ID=${GA_MEASUREMENT_ID}"
+  ENV_ITEMS+=("GA_MEASUREMENT_ID=${GA_MEASUREMENT_ID}")
 fi
 if [[ -n "${GA_COOKIE_DOMAIN}" ]]; then
-  ENV_VARS="${ENV_VARS},GA_COOKIE_DOMAIN=${GA_COOKIE_DOMAIN}"
+  ENV_ITEMS+=("GA_COOKIE_DOMAIN=${GA_COOKIE_DOMAIN}")
 fi
 if [[ -n "${GOOGLE_PICKER_APP_ID}" ]]; then
-  ENV_VARS="${ENV_VARS},GOOGLE_PICKER_APP_ID=${GOOGLE_PICKER_APP_ID}"
+  ENV_ITEMS+=("GOOGLE_PICKER_APP_ID=${GOOGLE_PICKER_APP_ID}")
 fi
+
+# Use '|' as gcloud custom delimiter so comma-separated values (ALLOWED_ORIGINS,
+# IAP_ADMIN_EMAILS, IAP_AUDIENCE) and '@' in email addresses are preserved intact.
+ENV_VARS=""
+for item in "${ENV_ITEMS[@]}"; do
+  if [[ "${item}" == *"|"* ]]; then
+    echo "ERROR: Environment entry contains unsupported '|' delimiter: ${item%%=*}" >&2
+    exit 1
+  fi
+  ENV_VARS="${ENV_VARS:+${ENV_VARS}|}${item}"
+done
 
 DEPLOY_ARGS=(
   gcloud run deploy "${SERVICE_NAME}"
@@ -213,7 +226,7 @@ DEPLOY_ARGS=(
   --memory=512Mi
   --no-cpu-throttling
   --session-affinity
-  --set-env-vars="${ENV_VARS}"
+  --set-env-vars="^|^${ENV_VARS}"
 )
 
 if [[ -n "${SERVICE_ACCOUNT}" ]]; then

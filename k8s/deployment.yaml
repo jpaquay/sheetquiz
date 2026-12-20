@@ -48,12 +48,13 @@ spec:
               drop:
                 - ALL
           resources:
+            # Aligned with internal/game/hub.go DefaultMaxRooms = 200 on 512Mi instances.
             requests:
-              cpu: 15m
-              memory: 32Mi
-            limits:
-              cpu: 250m
+              cpu: 50m
               memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
           startupProbe:
             httpGet:
               path: /healthz
