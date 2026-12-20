@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/jpaquay/sheetquiz/internal/sheets"
@@ -437,7 +440,7 @@ func TestSlowClientEvictionNeverBlocksBroadcast(t *testing.T) {
 			var lu LobbyUpdateMsg
 			if json.Unmarshal(raw, &lu) == nil && lu.Type == "LOBBY_UPDATE" {
 				for _, p := range lu.Players {
-					if p.ID == pSlow.ID && p.Connected {
+					if p.ID == pSlow.PublicID && p.Name == pSlow.Name && p.Connected {
 						sawSlow = true
 					}
 				}
@@ -507,5 +510,537 @@ func TestPostWebhookSummaryBlocksSSRF(t *testing.T) {
 
 	if got := hits.Load(); got != 0 {
 		t.Fatalf("expected SSRF dial block to prevent hitting loopback servers, got %d hits", got)
+	}
+}
+
+func TestRoomNonBlockingHelpersAndDone(t *testing.T) {
+	room := NewRoom("NB0001", sheets.DemoQuiz())
+	room.Start(context.Background())
+
+	c := &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 16)}
+	if !room.Register(c) {
+		t.Fatal("expected Register to succeed on running room")
+	}
+	if !room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_LOCK"}) {
+		t.Fatal("expected SendInbound to succeed on running room")
+	}
+	if !room.Unregister(c) {
+		t.Fatal("expected Unregister to succeed on running room")
+	}
+
+	room.Stop()
+	select {
+	case <-room.Done():
+	default:
+		t.Fatal("expected Done() channel to be closed after Stop()")
+	}
+
+	if room.Register(c) {
+		t.Fatal("expected Register to return false after Stop()")
+	}
+	if room.Unregister(c) {
+		t.Fatal("expected Unregister to return false after Stop()")
+	}
+	if room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"}) {
+		t.Fatal("expected SendInbound to return false after Stop()")
+	}
+}
+
+func TestAntiSpoilerAndPeerIDRedaction(t *testing.T) {
+	quiz := &sheets.QuizSpec{
+		SheetID:        "spoiler-test",
+		Title:          "Anti-Spoiler Quiz",
+		DefaultTimeSec: 20,
+		ScoringMode:    "standard",
+		Questions: []sheets.QuestionSpec{
+			{
+				Index:            0,
+				Type:             sheets.QuestionTypeMCQ,
+				Prompt:           "Double points Q?",
+				Options:          []string{"Wrong", "Right"},
+				CorrectIndex:     1,
+				Explanation:      "Right is always right.",
+				PointsMultiplier: 2,
+				ImageAlt:         "Alt description",
+				TimeSec:          20,
+			},
+		},
+	}
+
+	ctx := context.Background()
+	hub := NewHub(10*time.Minute, time.Hour)
+	defer hub.Close()
+	room, err := hub.CreateRoom(quiz)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	p1, err := room.JoinPlayer(ctx, "Alice")
+	if err != nil {
+		t.Fatalf("JoinPlayer 1: %v", err)
+	}
+	p2, err := room.JoinPlayer(ctx, "Bob")
+	if err != nil {
+		t.Fatalf("JoinPlayer 2: %v", err)
+	}
+
+	p1Conn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	p2Conn := &ClientConn{ID: p2.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(p1Conn)
+	room.Register(p2Conn)
+
+	drainSync := func(ch chan []byte, wantPhase Phase) StateSyncMsg {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case raw := <-ch:
+				var probe struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(raw, &probe) == nil && probe.Type == "STATE_SYNC" {
+					var sync StateSyncMsg
+					if err := json.Unmarshal(raw, &sync); err != nil {
+						t.Fatalf("unmarshal sync: %v", err)
+					}
+					if sync.Phase == wantPhase {
+						return sync
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for STATE_SYNC phase=%s", wantPhase)
+			}
+		}
+	}
+
+	lobbySync := drainSync(p1Conn.SendCh, PhaseLobby)
+	// Self ID is private to owner; peer IDs in Players must be redacted to PublicID.
+	if lobbySync.Self == nil || lobbySync.Self.ID != p1.ID {
+		t.Fatalf("expected Self.ID == %q, got %+v", p1.ID, lobbySync.Self)
+	}
+	for _, pl := range lobbySync.Players {
+		if pl.ID == p1.ID || pl.ID == p2.ID {
+			t.Fatalf("internal player ID leaked in STATE_SYNC.Players: %+v", pl)
+		}
+	}
+
+	// Start Q0.
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
+	activeSync := drainSync(p1Conn.SendCh, PhaseQuestionActive)
+	if activeSync.Question == nil || activeSync.Question.Explanation != "" {
+		t.Fatalf("explanation MUST NOT be revealed during QUESTION_ACTIVE: %+v", activeSync.Question)
+	}
+	if activeSync.Question.ImageAlt != "Alt description" || activeSync.Question.PointsMultiplier != 2 {
+		t.Fatalf("expected image_alt and points_multiplier on active question, got %+v", activeSync.Question)
+	}
+
+	// P1 answers correctly while P2 has not answered yet.
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 1})
+
+	// P1 reconnects mid-round: STATE_SYNC must NOT leak P1's pending 2000 points or streak!
+	p1Reconn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(p1Reconn)
+	reconnActive := drainSync(p1Reconn.SendCh, PhaseQuestionActive)
+	if reconnActive.Self == nil || !reconnActive.Self.HasAnswered {
+		t.Fatalf("expected Self.HasAnswered=true on reconnect, got %+v", reconnActive.Self)
+	}
+	if reconnActive.Self.Score != 0 || reconnActive.Self.Streak != 0 || reconnActive.Self.LastDelta != 0 {
+		t.Fatalf("anti-spoiler violation in Self during QUESTION_ACTIVE: %+v", reconnActive.Self)
+	}
+	for _, pl := range reconnActive.Players {
+		if pl.Score != 0 || pl.Streak != 0 || pl.LastDelta != 0 {
+			t.Fatalf("anti-spoiler violation in Players during QUESTION_ACTIVE: %+v", pl)
+		}
+		if pl.ID == p1.ID || pl.ID == p2.ID {
+			t.Fatalf("internal player ID leaked in Players: %+v", pl)
+		}
+	}
+
+	// P2 answers wrong -> auto-reveal with 2x points (2000) and explanation populated.
+	room.SendInbound(InboundMsg{PlayerID: p2.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 0})
+	reveal := drainSync(p1Reconn.SendCh, PhaseQuestionReveal)
+	if reveal.Question == nil || reveal.Question.Explanation != "Right is always right." {
+		t.Fatalf("expected explanation in reveal, got %+v", reveal.Question)
+	}
+	if reveal.Self == nil || reveal.Self.Score != 2000 || reveal.Self.LastDelta != 2000 || reveal.Self.Streak != 1 {
+		t.Fatalf("expected 2x score=2000 delta=2000 streak=1 after reveal, got %+v", reveal.Self)
+	}
+	for _, pl := range reveal.Leaderboard {
+		if pl.ID == p1.ID || pl.ID == p2.ID {
+			t.Fatalf("internal player ID leaked in Leaderboard: %+v", pl)
+		}
+	}
+}
+
+func TestDisconnectTriggersAllConnectedAnswered(t *testing.T) {
+	ctx := context.Background()
+	hub := NewHub(10*time.Minute, time.Hour)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	p1, _ := room.JoinPlayer(ctx, "Alice")
+	p2, _ := room.JoinPlayer(ctx, "Bob")
+	p1Conn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	p2Conn := &ClientConn{ID: p2.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(p1Conn)
+	room.Register(p2Conn)
+
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
+	// P1 answers; P2 has not answered.
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 1})
+	// P2 disconnects -> P1 is the only connected player and has answered -> must auto-reveal!
+	room.Unregister(p2Conn)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case raw := <-p1Conn.SendCh:
+			var sync StateSyncMsg
+			if json.Unmarshal(raw, &sync) == nil && sync.Type == "STATE_SYNC" && sync.Phase == PhaseQuestionReveal {
+				return
+			}
+		case <-deadline:
+			t.Fatal("expected disconnect of last unanswered player to trigger QUESTION_REVEAL")
+		}
+	}
+}
+
+func TestRejectedAnswerEmitsAckFalse(t *testing.T) {
+	ctx := context.Background()
+	hub := NewHub(10*time.Minute, time.Hour)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	p1, _ := room.JoinPlayer(ctx, "Alice")
+	p1Conn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(p1Conn)
+
+	// Answering during LOBBY must emit ANSWER_ACK{accepted: false}.
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 1})
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case raw := <-p1Conn.SendCh:
+			var ack AnswerAckMsg
+			if json.Unmarshal(raw, &ack) == nil && ack.Type == "ANSWER_ACK" {
+				if ack.Accepted {
+					t.Fatalf("expected Accepted=false for out-of-phase answer, got %+v", ack)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for ANSWER_ACK{accepted: false}")
+		}
+	}
+}
+
+func TestHostReopenAndRevisitStreakMath(t *testing.T) {
+	quiz := &sheets.QuizSpec{
+		SheetID:        "streak-test",
+		Title:          "Streak Test",
+		DefaultTimeSec: 20,
+		ScoringMode:    "standard",
+		Questions: []sheets.QuestionSpec{
+			{Index: 0, Type: sheets.QuestionTypeMCQ, Prompt: "Q0", Options: []string{"A", "B"}, CorrectIndex: 0, TimeSec: 20},
+			{Index: 1, Type: sheets.QuestionTypeMCQ, Prompt: "Q1", Options: []string{"A", "B"}, CorrectIndex: 0, TimeSec: 20},
+			{Index: 2, Type: sheets.QuestionTypeMCQ, Prompt: "Q2", Options: []string{"A", "B"}, CorrectIndex: 0, TimeSec: 20},
+		},
+	}
+
+	ctx := context.Background()
+	hub := NewHub(10*time.Minute, time.Hour)
+	defer hub.Close()
+	room, _ := hub.CreateRoom(quiz)
+	p1, _ := room.JoinPlayer(ctx, "Alice")
+	p1Conn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(p1Conn)
+
+	drainSync := func(wantPhase Phase, wantIdx int) StateSyncMsg {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case raw := <-p1Conn.SendCh:
+				var sync StateSyncMsg
+				if json.Unmarshal(raw, &sync) == nil && sync.Type == "STATE_SYNC" &&
+					sync.Phase == wantPhase && sync.QuestionIndex == wantIdx {
+					return sync
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for phase=%s idx=%d", wantPhase, wantIdx)
+			}
+		}
+	}
+
+	// Q0: correct (1000, streak 1).
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_GOTO", QuestionIndex: 0})
+	drainSync(PhaseQuestionActive, 0)
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 0})
+	drainSync(PhaseQuestionReveal, 0)
+
+	// Q1: wrong (0, streak 0).
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_GOTO", QuestionIndex: 1})
+	drainSync(PhaseQuestionActive, 1)
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 1, Choice: 1})
+	q1Rev := drainSync(PhaseQuestionReveal, 1)
+	if q1Rev.Self.Streak != 0 {
+		t.Fatalf("expected streak 0 after wrong Q1, got %d", q1Rev.Self.Streak)
+	}
+
+	// Revisit Q0 (which was correct) -> streak MUST remain 0 (most recent Q1 was wrong).
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_GOTO", QuestionIndex: 0})
+	q0Revisit := drainSync(PhaseQuestionReveal, 0)
+	if q0Revisit.Self.Streak != 0 {
+		t.Fatalf("revisiting Q0 corrupted streak to %d, want 0", q0Revisit.Self.Streak)
+	}
+
+	// Reopen Q0 and answer correctly -> Q1 was wrong, so new streak must be 1 (1000 pts).
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_REOPEN", QuestionIndex: 0})
+	drainSync(PhaseQuestionActive, 0)
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 0})
+	q0Replay := drainSync(PhaseQuestionReveal, 0)
+	if q0Replay.Self.Streak != 1 || q0Replay.Self.Score != 1000 {
+		t.Fatalf("unexpected stats after replaying Q0: %+v", q0Replay.Self)
+	}
+}
+
+func TestNicknameSanitizationAndDeduplicationCap(t *testing.T) {
+	ctx := context.Background()
+	hub := NewHub(10*time.Minute, time.Hour)
+	defer hub.Close()
+	room, _ := hub.CreateRoom(sheets.DemoQuiz())
+
+	// Bidi override and zero-width characters must be stripped.
+	pBidi, err := room.JoinPlayer(ctx, "\u202eAli\u200bce\u2066\ufeff")
+	if err != nil {
+		t.Fatalf("JoinPlayer bidi: %v", err)
+	}
+	if pBidi.Name != "Alice" {
+		t.Fatalf("expected bidi/zero-width stripped to 'Alice', got %q", pBidi.Name)
+	}
+
+	// 24-rune base name deduplicated must remain <= 24 runes.
+	longName := strings.Repeat("A", 24)
+	p1, err := room.JoinPlayer(ctx, longName)
+	if err != nil {
+		t.Fatalf("JoinPlayer long 1: %v", err)
+	}
+	p2, err := room.JoinPlayer(ctx, longName)
+	if err != nil {
+		t.Fatalf("JoinPlayer long 2: %v", err)
+	}
+	if utf8.RuneCountInString(p1.Name) != 24 {
+		t.Fatalf("p1 len = %d, want 24", utf8.RuneCountInString(p1.Name))
+	}
+	if utf8.RuneCountInString(p2.Name) > 24 {
+		t.Fatalf("deduplicated name %q exceeds 24-rune cap (%d runes)", p2.Name, utf8.RuneCountInString(p2.Name))
+	}
+	if !strings.HasSuffix(p2.Name, " #2") {
+		t.Fatalf("expected deduplicated suffix ' #2', got %q", p2.Name)
+	}
+}
+
+func TestAnswerNormalizationLigaturesAndNFD(t *testing.T) {
+	textQ := sheets.QuestionSpec{
+		Type:            sheets.QuestionTypeText,
+		AcceptedAnswers: []string{"Cœur", "Æther", "Straße", "École"},
+	}
+	for _, guess := range []string{"coeur", "CŒUR", "aether", "strasse", "ecole", "e\u0301cole", "E\u0301cole!"} {
+		if !IsOpenAnswerCorrect(textQ, guess) {
+			t.Fatalf("expected %q to match accepted answers", guess)
+		}
+	}
+
+	numQ := sheets.QuestionSpec{
+		Type:            sheets.QuestionTypeNumber,
+		AcceptedAnswers: []string{"1000"},
+		Tolerance:       0,
+	}
+	if !IsOpenAnswerCorrect(numQ, "1,000") {
+		t.Fatal("expected '1,000' to match numeric target 1000")
+	}
+	if IsOpenAnswerCorrect(numQ, "1.0") {
+		t.Fatal("expected '1.0' NOT to match numeric target 1000")
+	}
+}
+
+func TestWebhookPayloadOmitsInternalIDs(t *testing.T) {
+	var receivedBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	room := NewRoom("WH0001", sheets.DemoQuiz())
+	standings := []PlayerState{
+		{ID: "secret-internal-id-1234", PublicID: "p1", Name: "Alice", Score: 1500, Streak: 2},
+	}
+	room.postWebhookSummaryWithClient(srv.Client(), srv.URL, room.Code, room.Quiz.Title, standings)
+
+	if len(receivedBody) == 0 {
+		t.Fatal("expected webhook payload to be delivered")
+	}
+	if strings.Contains(string(receivedBody), "secret-internal-id-1234") {
+		t.Fatalf("webhook payload leaked internal player ID: %s", string(receivedBody))
+	}
+	if !strings.Contains(string(receivedBody), `"name":"Alice"`) || !strings.Contains(string(receivedBody), `"rank":1`) {
+		t.Fatalf("unexpected webhook payload: %s", string(receivedBody))
+	}
+}
+
+func TestLiveHostControlsAndRankDelta(t *testing.T) {
+	quiz := &sheets.QuizSpec{
+		SheetID:        "host-controls",
+		Title:          "Host Controls Quiz",
+		DefaultTimeSec: 20,
+		ScoringMode:    "standard",
+		Questions: []sheets.QuestionSpec{
+			{Index: 0, Type: sheets.QuestionTypeText, Prompt: "Capital of France?", AcceptedAnswers: []string{"Paris"}, CorrectAnswer: "Paris", TimeSec: 20},
+			{Index: 1, Type: sheets.QuestionTypeMCQ, Prompt: "2+2?", Options: []string{"3", "4"}, CorrectIndex: 1, PointsMultiplier: 2, TimeSec: 20},
+		},
+	}
+
+	ctx := context.Background()
+	hub := NewHub(10*time.Minute, time.Hour)
+	defer hub.Close()
+	room, _ := hub.CreateRoom(quiz)
+
+	p1, _ := room.JoinPlayer(ctx, "Alice")
+	p2, _ := room.JoinPlayer(ctx, "Bob")
+	p3, _ := room.JoinPlayer(ctx, "Charlie")
+
+	hostConn := &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	p1Conn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	p2Conn := &ClientConn{ID: p2.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	p3Conn := &ClientConn{ID: p3.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(hostConn)
+	room.Register(p1Conn)
+	room.Register(p2Conn)
+	room.Register(p3Conn)
+
+	drainSync := func(ch chan []byte, pred func(StateSyncMsg) bool) StateSyncMsg {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case raw := <-ch:
+				var sync StateSyncMsg
+				if json.Unmarshal(raw, &sync) == nil && sync.Type == "STATE_SYNC" && pred(sync) {
+					return sync
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for matching STATE_SYNC")
+			}
+		}
+	}
+
+	// 1. HOST_LOCK blocks new joins until unlocked.
+	lockedTrue := true
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_LOCK", Locked: &lockedTrue})
+	drainSync(hostConn.SendCh, func(s StateSyncMsg) bool { return s.Locked })
+	if _, err := room.JoinPlayer(ctx, "Blocked"); !errors.Is(err, ErrRoomLocked) {
+		t.Fatalf("expected ErrRoomLocked, got %v", err)
+	}
+	lockedFalse := false
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_LOCK", Locked: &lockedFalse})
+	drainSync(hostConn.SendCh, func(s StateSyncMsg) bool { return !s.Locked })
+
+	// 2. Start Q0 -> HOST_PAUSE -> HOST_EXTEND_TIMER -> resume.
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
+	drainSync(hostConn.SendCh, func(s StateSyncMsg) bool { return s.Phase == PhaseQuestionActive && s.QuestionIndex == 0 })
+
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_PAUSE"})
+	pausedSync := drainSync(hostConn.SendCh, func(s StateSyncMsg) bool { return s.Paused })
+	if pausedSync.RemainingMs <= 0 {
+		t.Fatalf("expected RemainingMs > 0 while paused, got %d", pausedSync.RemainingMs)
+	}
+
+	// Answer while paused must be rejected with Accepted=false.
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Text: "Paris"})
+	ackDeadline := time.After(2 * time.Second)
+	for {
+		select {
+		case raw := <-p1Conn.SendCh:
+			var ack AnswerAckMsg
+			if json.Unmarshal(raw, &ack) == nil && ack.Type == "ANSWER_ACK" {
+				if ack.Accepted {
+					t.Fatalf("expected Accepted=false while paused, got %+v", ack)
+				}
+				goto extendedCheck
+			}
+		case <-ackDeadline:
+			t.Fatal("timed out waiting for rejected ANSWER_ACK while paused")
+		}
+	}
+
+extendedCheck:
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_EXTEND_TIMER", Seconds: 10})
+	extSync := drainSync(hostConn.SendCh, func(s StateSyncMsg) bool { return s.Paused && s.RemainingMs >= pausedSync.RemainingMs+9000 })
+	if extSync.RemainingMs < pausedSync.RemainingMs+9000 {
+		t.Fatalf("expected RemainingMs to increase by ~10s, before=%d after=%d", pausedSync.RemainingMs, extSync.RemainingMs)
+	}
+
+	// Resume Q0.
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_PAUSE"})
+	drainSync(hostConn.SendCh, func(s StateSyncMsg) bool { return s.Phase == PhaseQuestionActive && !s.Paused && s.EndsAtUnixMs > 0 })
+
+	// 3. P1 answers "Paris" (correct), P2 answers "Pari" (typo/wrong), P3 gets kicked by PublicID -> auto-reveal!
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Text: "Paris"})
+	room.SendInbound(InboundMsg{PlayerID: p2.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Text: "Pari"})
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_KICK", TargetPlayerID: p3.PublicID})
+
+	// Verify p3Conn SendCh is closed.
+	kickDeadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, open := <-p3Conn.SendCh:
+			if !open {
+				goto checkReveal
+			}
+		case <-kickDeadline:
+			t.Fatal("expected kicked player's SendCh to be closed")
+		}
+	}
+
+checkReveal:
+	q0Rev := drainSync(hostConn.SendCh, func(s StateSyncMsg) bool { return s.Phase == PhaseQuestionReveal && s.QuestionIndex == 0 })
+	if len(q0Rev.Players) != 2 {
+		t.Fatalf("expected 2 players after kick, got %d", len(q0Rev.Players))
+	}
+
+	// 4. HOST_OVERRIDE_ANSWER: host forgives Bob's typo ("Pari") -> marks correct=true!
+	overrideTrue := true
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_OVERRIDE_ANSWER", QuestionIndex: 0, TargetPlayerID: p2.PublicID, Correct: &overrideTrue})
+	overridden := drainSync(p2Conn.SendCh, func(s StateSyncMsg) bool { return s.Self != nil && s.Self.Score == 1000 })
+	if overridden.Self.Streak != 1 {
+		t.Fatalf("expected Bob streak=1 after override, got %+v", overridden.Self)
+	}
+	// Override back to false so Alice leads #1 (1000) and Bob is #2 (0) before Q1.
+	overrideFalse := false
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_OVERRIDE_ANSWER", QuestionIndex: 0, TargetPlayerID: p2.PublicID, Correct: &overrideFalse})
+	drainSync(p2Conn.SendCh, func(s StateSyncMsg) bool { return s.Self != nil && s.Self.Score == 0 })
+
+	// 5. Play Q1 (2x points): Bob answers right (2000 pts -> #1, RankDelta +1), Alice answers wrong (1000 pts -> #2, RankDelta -1).
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_GOTO", QuestionIndex: 1})
+	drainSync(p2Conn.SendCh, func(s StateSyncMsg) bool { return s.Phase == PhaseQuestionActive && s.QuestionIndex == 1 })
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 1, Choice: 0})
+	room.SendInbound(InboundMsg{PlayerID: p2.ID, Type: "PLAYER_ANSWER", QuestionIndex: 1, Choice: 1})
+
+	bobQ1 := drainSync(p2Conn.SendCh, func(s StateSyncMsg) bool { return s.Phase == PhaseQuestionReveal && s.QuestionIndex == 1 })
+	if bobQ1.Self == nil || bobQ1.Self.Rank != 1 || bobQ1.Self.RankDelta != 1 {
+		t.Fatalf("expected Bob rank=1 rank_delta=+1, got %+v", bobQ1.Self)
+	}
+	aliceQ1 := drainSync(p1Conn.SendCh, func(s StateSyncMsg) bool { return s.Phase == PhaseQuestionReveal && s.QuestionIndex == 1 })
+	if aliceQ1.Self == nil || aliceQ1.Self.Rank != 2 || aliceQ1.Self.RankDelta != -1 {
+		t.Fatalf("expected Alice rank=2 rank_delta=-1, got %+v", aliceQ1.Self)
 	}
 }

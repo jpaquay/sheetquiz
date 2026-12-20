@@ -29,13 +29,17 @@ const (
 
 // InboundMsg represents a WebSocket command received from a host or player connection.
 type InboundMsg struct {
-	PlayerID      string `json:"-"`
-	IsHost        bool   `json:"-"`
-	Type          string `json:"type"`
-	QuestionIndex int    `json:"question_index"`
-	Choice        int    `json:"choice"`
-	Text          string `json:"text"`
-	Phase         Phase  `json:"phase"`
+	PlayerID       string `json:"-"`
+	IsHost         bool   `json:"-"`
+	Type           string `json:"type"`
+	QuestionIndex  int    `json:"question_index"`
+	Choice         int    `json:"choice"`
+	Text           string `json:"text"`
+	Phase          Phase  `json:"phase"`
+	TargetPlayerID string `json:"target_player_id,omitempty"`
+	Locked         *bool  `json:"locked,omitempty"`
+	Seconds        int    `json:"seconds,omitempty"`
+	Correct        *bool  `json:"correct,omitempty"`
 }
 
 // RoundAnswer stores a player's immutable submission and earned points for one question.
@@ -72,13 +76,16 @@ type QuestionSnapshot struct {
 }
 
 // PlayerState holds the server-authoritative state for a joined player.
+// When serialized in peer-visible lists, ID is replaced with the non-secret PublicID.
 type PlayerState struct {
 	ID            string              `json:"id"`
+	PublicID      string              `json:"-"`
 	Name          string              `json:"name"`
 	Score         int                 `json:"score"`
 	Streak        int                 `json:"streak"`
 	Connected     bool                `json:"connected"`
 	LastDelta     int                 `json:"last_delta"`
+	RankDelta     int                 `json:"rank_delta,omitempty"`
 	AnsweredRound int                 `json:"-"`
 	LastChoice    int                 `json:"-"`
 	LastText      string              `json:"-"`
@@ -95,27 +102,32 @@ type OpenAnswerEntry struct {
 }
 
 // PublicQuestion is the sanitized question payload sent over WebSockets.
-// Answer keys are only populated during QUESTION_REVEAL and LEADERBOARD.
+// Answer keys and explanations are only populated during QUESTION_REVEAL and LEADERBOARD.
 type PublicQuestion struct {
-	Index         int      `json:"index"`
-	Type          string   `json:"type"`
-	Prompt        string   `json:"prompt"`
-	Options       []string `json:"options,omitempty"`
-	Tolerance     float64  `json:"tolerance,omitempty"`
-	TimeSec       int      `json:"time_sec"`
-	ImageURL      string   `json:"image_url,omitempty"`
-	CorrectIndex  *int     `json:"correct_index,omitempty"`
-	CorrectAnswer string   `json:"correct_answer,omitempty"`
+	Index            int      `json:"index"`
+	Type             string   `json:"type"`
+	Prompt           string   `json:"prompt"`
+	Options          []string `json:"options,omitempty"`
+	Tolerance        float64  `json:"tolerance,omitempty"`
+	TimeSec          int      `json:"time_sec"`
+	ImageURL         string   `json:"image_url,omitempty"`
+	ImageAlt         string   `json:"image_alt,omitempty"`
+	PointsMultiplier float64  `json:"points_multiplier,omitempty"`
+	Explanation      string   `json:"explanation,omitempty"`
+	CorrectIndex     *int     `json:"correct_index,omitempty"`
+	CorrectAnswer    string   `json:"correct_answer,omitempty"`
 }
 
 // PlayerSelfView communicates personalized round feedback and reconnect state to a player.
 type PlayerSelfView struct {
 	ID          string `json:"id"`
+	PublicID    string `json:"public_id,omitempty"`
 	Name        string `json:"name"`
 	Score       int    `json:"score"`
 	Streak      int    `json:"streak"`
 	LastDelta   int    `json:"last_delta"`
 	Rank        int    `json:"rank"`
+	RankDelta   int    `json:"rank_delta,omitempty"`
 	HasAnswered bool   `json:"has_answered"`
 	LastChoice  int    `json:"last_choice"`
 	LastText    string `json:"last_text,omitempty"`
@@ -129,6 +141,9 @@ type StateSyncMsg struct {
 	ScoringMode     string            `json:"scoring_mode"`
 	Phase           Phase             `json:"phase"`
 	IsHost          bool              `json:"is_host"`
+	Locked          bool              `json:"locked,omitempty"`
+	Paused          bool              `json:"paused,omitempty"`
+	RemainingMs     int64             `json:"remaining_ms,omitempty"`
 	QuestionIndex   int               `json:"question_index"`
 	TotalQuestions  int               `json:"total_questions"`
 	CompletedCount  int               `json:"completed_count"`
@@ -164,18 +179,20 @@ type RevealMsg struct {
 	Type          string            `json:"type"`
 	CorrectIndex  int               `json:"correct_index"`
 	CorrectAnswer string            `json:"correct_answer,omitempty"`
+	Explanation   string            `json:"explanation,omitempty"`
 	Counts        []int             `json:"counts,omitempty"`
 	OpenAnswers   []OpenAnswerEntry `json:"open_answers,omitempty"`
 	Leaderboard   []PlayerState     `json:"leaderboard"`
 }
 
-// AnswerAckMsg confirms receipt of a player's answer for the active question.
+// AnswerAckMsg confirms receipt (or rejection) of a player's answer for the active question.
 type AnswerAckMsg struct {
 	Type          string `json:"type"`
 	Accepted      bool   `json:"accepted"`
 	QuestionIndex int    `json:"question_index"`
 	Choice        int    `json:"choice"`
 	Text          string `json:"text,omitempty"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // RoomInfo provides a read-only summary for HTTP metadata inspection.
@@ -186,6 +203,7 @@ type RoomInfo struct {
 	QuestionCount int    `json:"question_count"`
 	Phase         Phase  `json:"phase"`
 	PlayerCount   int    `json:"player_count"`
+	Locked        bool   `json:"locked,omitempty"`
 }
 
 // CalculateScore computes the server-authoritative points awarded for a correct answer.
@@ -252,6 +270,24 @@ func normalizeAnswerText(s string) string {
 	var b strings.Builder
 	prevSpace := true
 	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.Is(unicode.Mn, r) {
+			// Skip NFD combining diacritical marks without introducing a space.
+			continue
+		}
+		switch r {
+		case 'œ':
+			b.WriteString("oe")
+			prevSpace = false
+			continue
+		case 'æ':
+			b.WriteString("ae")
+			prevSpace = false
+			continue
+		case 'ß':
+			b.WriteString("ss")
+			prevSpace = false
+			continue
+		}
 		r = foldAccent(r)
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)

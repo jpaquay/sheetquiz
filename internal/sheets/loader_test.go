@@ -2,12 +2,15 @@ package sheets
 
 import (
 	"context"
-	"errors"
 	"encoding/json"
+	"errors"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExtractSheetID(t *testing.T) {
@@ -302,5 +305,259 @@ func TestSSRFURLValidationAndSafeDial(t *testing.T) {
 			_ = conn.Close()
 			t.Fatalf("SafeDialContext(%q) succeeded, expected SSRF block", addr)
 		}
+	}
+}
+
+func TestIsBlockedIPExtendedRanges(t *testing.T) {
+	blocked := []string{
+		"2002:c0a8:0101::1",        // 6to4 (2002::/16)
+		"64:ff9b::7f00:1",          // NAT64 (64:ff9b::/96)
+		"2001:0000:4136:e378::1",   // Teredo (2001::/32)
+		"198.18.0.1",               // Benchmarking (198.18.0.0/15)
+		"198.19.255.254",           // Benchmarking upper bound
+		"100.64.0.1",               // CGNAT
+		"169.254.169.254",          // Link-local / cloud metadata
+		"::ffff:127.0.0.1",         // IPv4-mapped loopback
+	}
+	for _, raw := range blocked {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			t.Fatalf("invalid test IP %q", raw)
+		}
+		if !IsBlockedIP(ip) {
+			t.Fatalf("expected IsBlockedIP(%q) == true", raw)
+		}
+	}
+
+	allowed := []string{
+		"8.8.8.8",
+		"1.1.1.1",
+		"2606:4700:4700::1111",
+		"2001:4860:4860::8888", // Public Google IPv6 (outside 2001::/32)
+	}
+	for _, raw := range allowed {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			t.Fatalf("invalid test IP %q", raw)
+		}
+		if IsBlockedIP(ip) {
+			t.Fatalf("expected IsBlockedIP(%q) == false", raw)
+		}
+	}
+}
+
+func TestSafeDialMultiIPFallback(t *testing.T) {
+	var dialed []string
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	conn, err := safeDialWithDeps(
+		context.Background(),
+		"tcp",
+		"example.com:443",
+		func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("2606:4700:4700::1111")},
+				{IP: net.ParseIP("1.1.1.1")},
+			}, nil
+		},
+		func(_ context.Context, _ string, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			if len(dialed) == 1 {
+				return nil, errors.New("network unreachable")
+			}
+			return c1, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected fallback to second IP to succeed, got %v", err)
+	}
+	if conn != c1 {
+		t.Fatalf("unexpected conn returned")
+	}
+	if len(dialed) != 2 || dialed[0] != "[2606:4700:4700::1111]:443" || dialed[1] != "1.1.1.1:443" {
+		t.Fatalf("unexpected dial sequence: %v", dialed)
+	}
+
+	// If any resolved IP is blocked, refuse before dialing anything.
+	dialCount := 0
+	_, err = safeDialWithDeps(
+		context.Background(),
+		"tcp",
+		"mixed.example.com:443",
+		func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("1.1.1.1")},
+				{IP: net.ParseIP("169.254.169.254")},
+			}, nil
+		},
+		func(_ context.Context, _ string, _ string) (net.Conn, error) {
+			dialCount++
+			return c1, nil
+		},
+	)
+	if err == nil {
+		t.Fatal("expected blocked IP in multi-IP list to be rejected")
+	}
+	if dialCount != 0 {
+		t.Fatalf("expected 0 dial attempts when any resolved IP is blocked, got %d", dialCount)
+	}
+}
+
+func TestSafeHTTPClientBlocksLoopbackForLoaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	safeClient := NewSafeHTTPClient(5 * time.Second)
+	sheetID := "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+	if _, err := loadFromURLWithClient(context.Background(), sheetID, srv.URL, safeClient); err == nil {
+		t.Fatal("expected loadFromURLWithClient with safe client to block loopback")
+	}
+	if _, err := loadFromURLWithOAuthClient(context.Background(), sheetID, "tok", srv.URL, safeClient); err == nil {
+		t.Fatal("expected loadFromURLWithOAuthClient with safe client to block loopback")
+	}
+}
+
+func TestParseFlexibleFloat(t *testing.T) {
+	cases := []struct {
+		in   string
+		want float64
+	}{
+		{"1,000", 1000},
+		{"1,000,000", 1000000},
+		{"-1,000", -1000},
+		{"1,234.56", 1234.56},
+		{"1.234,56", 1234.56},
+		{"3,14", 3.14},
+		{"0,123", 0.123},
+		{"1 000,5", 1000.5},
+		{"1\u00a0000", 1000},
+		{"42", 42},
+		{"3.1415", 3.1415},
+	}
+	for _, tc := range cases {
+		got, err := ParseFlexibleFloat(tc.in)
+		if err != nil {
+			t.Fatalf("ParseFlexibleFloat(%q) unexpected error: %v", tc.in, err)
+		}
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Fatalf("ParseFlexibleFloat(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"", "abc", "NaN", "Inf", "+Inf", "-Inf", "1,2,3"} {
+		if v, err := ParseFlexibleFloat(bad); err == nil {
+			t.Fatalf("ParseFlexibleFloat(%q) = %v, expected error", bad, v)
+		}
+	}
+}
+
+func TestParseCSVSparseMCQAndOptionalColumns(t *testing.T) {
+	meta := "title,default_time_sec,scoring_mode\nEnhanced Quiz,20,speed\n"
+	questions := strings.Join([]string{
+		"type,question,option_a,option_b,option_c,option_d,correct_option,correct_answer,tolerance,time_sec,image_url,image_alt,explanation,points_multiplier",
+		// Sparse MCQ: option_a and option_c populated, option_b blank, correct_option=C -> compacted index 1
+		"mcq,Sparse question?,Alpha,,Gamma,,C,,,,https://example.com/pic.png,A diagram,Gamma is right,2",
+		// Number with multiple valid numeric aliases (quoted for CSV comma inside "1,000")
+		`number,How many meters?,,,,,,"1000|1,000",5,20,,,,1.5`,
+	}, "\n")
+
+	spec, err := ParseCSV("sheet-enhanced", strings.NewReader(meta), strings.NewReader(questions))
+	if err != nil {
+		t.Fatalf("ParseCSV failed: %v", err)
+	}
+	if len(spec.Questions) != 2 {
+		t.Fatalf("len(Questions) = %d, want 2", len(spec.Questions))
+	}
+
+	q0 := spec.Questions[0]
+	if len(q0.Options) != 2 || q0.Options[0] != "Alpha" || q0.Options[1] != "Gamma" {
+		t.Fatalf("unexpected sparse options: %+v", q0.Options)
+	}
+	if q0.CorrectIndex != 1 {
+		t.Fatalf("sparse MCQ CorrectIndex = %d, want 1 (Gamma)", q0.CorrectIndex)
+	}
+	if q0.ImageAlt != "A diagram" || q0.Explanation != "Gamma is right" || q0.PointsMultiplier != 2 {
+		t.Fatalf("unexpected optional fields: %+v", q0)
+	}
+
+	q1 := spec.Questions[1]
+	if q1.PointsMultiplier != 1.5 || len(q1.AcceptedAnswers) != 2 {
+		t.Fatalf("unexpected q1: %+v", q1)
+	}
+}
+
+func TestParseCSVValidationHardening(t *testing.T) {
+	meta := "title,default_time_sec,scoring_mode\nTest,20,speed\n"
+
+	// 1. Sparse MCQ pointing to blank option_b must fail.
+	qSparseBlank := "question,option_a,option_b,option_c,correct_option\nQ1,Alpha,,Gamma,B\n"
+	if _, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(qSparseBlank)); err == nil {
+		t.Fatal("expected error when correct_option points to blank option_b")
+	}
+
+	// 2. Number question with non-numeric second alias must fail.
+	qBadAlias := "type,question,correct_answer\nnumber,How many?,42|forty-two\n"
+	if _, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(qBadAlias)); err == nil {
+		t.Fatal("expected error when second numeric alias is non-numeric")
+	}
+
+	// 3. Plain http:// image_url must be rejected (https:// enforced).
+	qHTTPImg := "question,option_a,option_b,correct_option,image_url\nQ1,Yes,No,A,http://example.com/pic.png\n"
+	if _, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(qHTTPImg)); err == nil {
+		t.Fatal("expected http:// image_url to be rejected")
+	}
+
+	// 4. Prompt length cap enforced.
+	longPrompt := strings.Repeat("a", MaxPromptRunes+1)
+	qLongPrompt := "question,option_a,option_b,correct_option\n" + longPrompt + ",Yes,No,A\n"
+	if _, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(qLongPrompt)); err == nil {
+		t.Fatal("expected oversized prompt to be rejected")
+	}
+
+	// 5. Option length cap enforced.
+	longOpt := strings.Repeat("b", MaxOptionRunes+1)
+	qLongOpt := "question,option_a,option_b,correct_option\nQ1," + longOpt + ",No,A\n"
+	if _, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(qLongOpt)); err == nil {
+		t.Fatal("expected oversized option to be rejected")
+	}
+
+	// 6. Invalid points_multiplier rejected.
+	qBadMult := "question,option_a,option_b,correct_option,points_multiplier\nQ1,Yes,No,A,0\n"
+	if _, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(qBadMult)); err == nil {
+		t.Fatal("expected points_multiplier=0 to be rejected")
+	}
+
+	// 7. MaxQuestions cap (200 allowed, 201 rejected).
+	var sb200 strings.Builder
+	sb200.WriteString("question,option_a,option_b,correct_option\n")
+	for i := 0; i < MaxQuestions; i++ {
+		sb200.WriteString("Q,Yes,No,A\n")
+	}
+	if spec, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(sb200.String())); err != nil || len(spec.Questions) != MaxQuestions {
+		t.Fatalf("expected exactly %d questions to succeed, got err=%v", MaxQuestions, err)
+	}
+	sb200.WriteString("Q201,Yes,No,A\n")
+	if _, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(sb200.String())); err == nil {
+		t.Fatalf("expected %d questions to exceed MaxQuestions", MaxQuestions+1)
+	}
+
+	// 8. Oversized CSV (> 2 MiB) returns explicit ErrCSVTooLarge error instead of silent truncation.
+	oversized := strings.Repeat("a", MaxCSVBytes+1)
+	if _, err := ParseCSV("id", strings.NewReader(meta), strings.NewReader(oversized)); !errors.Is(err, ErrCSVTooLarge) {
+		t.Fatalf("expected ErrCSVTooLarge, got %v", err)
+	}
+
+	// Also verify fetchTabCSVBytes rejects > 2 MiB over HTTP.
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/csv")
+		_, _ = w.Write([]byte(oversized))
+	}))
+	defer bigSrv.Close()
+	if _, err := LoadFromURLWithBase(context.Background(), "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms", bigSrv.URL); !errors.Is(err, ErrCSVTooLarge) {
+		t.Fatalf("expected LoadFromURLWithBase ErrCSVTooLarge, got %v", err)
 	}
 }
