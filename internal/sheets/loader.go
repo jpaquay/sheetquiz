@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,12 +16,22 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	QuestionTypeMCQ    = "mcq"
 	QuestionTypeText   = "text"
 	QuestionTypeNumber = "number"
+
+	MaxQuestions        = 200
+	MaxCSVBytes         = 2 << 20 // 2 MiB
+	MaxPromptRunes      = 500
+	MaxOptionRunes      = 200
+	MaxAnswerRunes      = 200
+	MaxExplanationRunes = 1000
+	MaxImageAltRunes    = 300
+	MaxTitleRunes       = 200
 )
 
 var (
@@ -30,6 +41,7 @@ var (
 	ErrOAuthTokenExpired   = errors.New("Google OAuth access token expired or revoked")
 	ErrSheetForbidden      = errors.New("logged-in Google account does not have read access to this spreadsheet")
 	ErrPublicSheetAuthGate = errors.New("Google returned an HTML sign-in page; ensure the Sheet is shared as 'Anyone with the link can view' and the tab name exists")
+	ErrCSVTooLarge         = errors.New("spreadsheet response exceeds 2 MiB size limit")
 )
 
 // QuizSpec represents a validated, immutable quiz loaded from Google Sheets or demo data.
@@ -45,16 +57,19 @@ type QuizSpec struct {
 // QuestionSpec represents a single quiz question (MCQ or open-ended text/number).
 // Answer keys are marked json:"-" and never serialized directly to players.
 type QuestionSpec struct {
-	Index           int      `json:"index"`
-	Type            string   `json:"type"` // "mcq", "text", or "number"
-	Prompt          string   `json:"prompt"`
-	Options         []string `json:"options,omitempty"` // 2 to 4 options when Type == "mcq"
-	CorrectIndex    int      `json:"-"`                 // NEVER serialized to players during active round
-	AcceptedAnswers []string `json:"-"`                 // NEVER serialized to players during active round
-	CorrectAnswer   string   `json:"-"`                 // Display answer revealed after round ends
-	Tolerance       float64  `json:"tolerance,omitempty"`
-	TimeSec         int      `json:"time_sec"`
-	ImageURL        string   `json:"image_url,omitempty"`
+	Index            int      `json:"index"`
+	Type             string   `json:"type"` // "mcq", "text", or "number"
+	Prompt           string   `json:"prompt"`
+	Options          []string `json:"options,omitempty"` // 2 to 4 options when Type == "mcq"
+	CorrectIndex     int      `json:"-"`                 // NEVER serialized to players during active round
+	AcceptedAnswers  []string `json:"-"`                 // NEVER serialized to players during active round
+	CorrectAnswer    string   `json:"-"`                 // Display answer revealed after round ends
+	Explanation      string   `json:"-"`                 // Revealed after round ends
+	PointsMultiplier float64  `json:"points_multiplier,omitempty"`
+	Tolerance        float64  `json:"tolerance,omitempty"`
+	TimeSec          int      `json:"time_sec"`
+	ImageURL         string   `json:"image_url,omitempty"`
+	ImageAlt         string   `json:"image_alt,omitempty"`
 }
 
 // ExtractSheetID extracts a Google Spreadsheet ID from a full URL or raw ID string.
@@ -71,17 +86,19 @@ func ExtractSheetID(raw string) (string, error) {
 
 // LoadFromURL fetches the Meta and Questions tabs from a public Google Sheet via gviz CSV.
 func LoadFromURL(ctx context.Context, rawURL string) (*QuizSpec, error) {
-	return LoadFromURLWithBase(ctx, rawURL, "https://docs.google.com")
+	return loadFromURLWithClient(ctx, rawURL, "https://docs.google.com", NewSafeHTTPClient(10*time.Second))
 }
 
 // LoadFromURLWithBase fetches the Meta and Questions tabs using a configurable base URL (for testing).
 func LoadFromURLWithBase(ctx context.Context, rawURL, baseURL string) (*QuizSpec, error) {
+	return loadFromURLWithClient(ctx, rawURL, baseURL, &http.Client{Timeout: 10 * time.Second})
+}
+
+func loadFromURLWithClient(ctx context.Context, rawURL, baseURL string, client *http.Client) (*QuizSpec, error) {
 	sheetID, err := ExtractSheetID(rawURL)
 	if err != nil {
 		return nil, err
 	}
-
-	client := &http.Client{Timeout: 10 * time.Second}
 
 	metaBody, err := fetchTabCSVBytes(ctx, client, baseURL, sheetID, "Meta")
 	if err != nil {
@@ -97,11 +114,15 @@ func LoadFromURLWithBase(ctx context.Context, rawURL, baseURL string) (*QuizSpec
 
 // LoadFromURLWithOAuth fetches Meta and Questions tabs via the Google Sheets API v4 using a user OAuth token.
 func LoadFromURLWithOAuth(ctx context.Context, rawURL, accessToken string) (*QuizSpec, error) {
-	return LoadFromURLWithOAuthAndBase(ctx, rawURL, accessToken, "https://sheets.googleapis.com")
+	return loadFromURLWithOAuthClient(ctx, rawURL, accessToken, "https://sheets.googleapis.com", NewSafeHTTPClient(10*time.Second))
 }
 
 // LoadFromURLWithOAuthAndBase fetches Meta and Questions tabs via Sheets API v4 using a configurable base URL (for testing).
 func LoadFromURLWithOAuthAndBase(ctx context.Context, rawURL, accessToken, apiBaseURL string) (*QuizSpec, error) {
+	return loadFromURLWithOAuthClient(ctx, rawURL, accessToken, apiBaseURL, &http.Client{Timeout: 10 * time.Second})
+}
+
+func loadFromURLWithOAuthClient(ctx context.Context, rawURL, accessToken, apiBaseURL string, client *http.Client) (*QuizSpec, error) {
 	sheetID, err := ExtractSheetID(rawURL)
 	if err != nil {
 		return nil, err
@@ -122,7 +143,6 @@ func LoadFromURLWithOAuthAndBase(ctx context.Context, rawURL, accessToken, apiBa
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("User-Agent", "SheetQuiz/1.0")
 
-	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -143,13 +163,17 @@ func LoadFromURLWithOAuthAndBase(ctx context.Context, rawURL, accessToken, apiBa
 		return nil, fmt.Errorf("Google Sheets API error (status %d)", resp.StatusCode)
 	}
 
+	rawBody, err := readBounded(resp.Body, MaxCSVBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read Google Sheets API response: %w", err)
+	}
 	var body struct {
 		ValueRanges []struct {
 			Range  string  `json:"range"`
 			Values [][]any `json:"values"`
 		} `json:"valueRanges"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&body); err != nil {
+	if err := json.Unmarshal(rawBody, &body); err != nil {
 		return nil, fmt.Errorf("decode Google Sheets API response: %w", err)
 	}
 	if len(body.ValueRanges) < 2 {
@@ -180,16 +204,36 @@ func anyMatrixToStrings(in [][]any) [][]string {
 	return out
 }
 
+func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, ErrCSVTooLarge
+	}
+	return data, nil
+}
+
 // ParseCSV parses Meta and Questions CSV streams into a validated QuizSpec.
 func ParseCSV(sheetID string, metaCSV, questionsCSV io.Reader) (*QuizSpec, error) {
-	mr := csv.NewReader(metaCSV)
+	metaBytes, err := readBounded(metaCSV, MaxCSVBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read Meta CSV: %w", err)
+	}
+	qBytes, err := readBounded(questionsCSV, MaxCSVBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read Questions CSV: %w", err)
+	}
+
+	mr := csv.NewReader(bytes.NewReader(metaBytes))
 	mr.FieldsPerRecord = -1
 	metaRows, err := mr.ReadAll()
 	if err != nil {
 		return nil, fmt.Errorf("parse Meta CSV: %w", err)
 	}
 
-	qr := csv.NewReader(questionsCSV)
+	qr := csv.NewReader(bytes.NewReader(qBytes))
 	qr.FieldsPerRecord = -1
 	qRows, err := qr.ReadAll()
 	if err != nil {
@@ -213,6 +257,9 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 		headers := indexHeaders(metaRows[0])
 		row := metaRows[1]
 		if v := cell(row, headers, "title"); v != "" {
+			if utf8.RuneCountInString(v) > MaxTitleRunes {
+				return nil, fmt.Errorf("Meta title exceeds %d characters", MaxTitleRunes)
+			}
 			spec.Title = v
 		}
 		if rawTime := cell(row, headers, "default_time_sec"); rawTime != "" {
@@ -250,14 +297,40 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 		return nil, errors.New("Questions tab requires 'correct_option' or 'correct_answer' column")
 	}
 
+	type indexedOpt struct {
+		letter byte
+		text   string
+	}
+	optCols := []struct {
+		name   string
+		letter byte
+	}{
+		{"option_a", 'A'},
+		{"option_b", 'B'},
+		{"option_c", 'C'},
+		{"option_d", 'D'},
+	}
+
 	for i, row := range qRows[1:] {
 		prompt := cell(row, qHeaders, "question")
 		if prompt == "" {
 			continue
 		}
+		if len(spec.Questions) >= MaxQuestions {
+			return nil, fmt.Errorf("quiz exceeds maximum of %d questions", MaxQuestions)
+		}
+		if utf8.RuneCountInString(prompt) > MaxPromptRunes {
+			return nil, fmt.Errorf("row %d: question prompt exceeds %d characters", i+2, MaxPromptRunes)
+		}
+
+		var indexedOpts []indexedOpt
 		var opts []string
-		for _, col := range []string{"option_a", "option_b", "option_c", "option_d"} {
-			if val := cell(row, qHeaders, col); val != "" {
+		for _, col := range optCols {
+			if val := cell(row, qHeaders, col.name); val != "" {
+				if utf8.RuneCountInString(val) > MaxOptionRunes {
+					return nil, fmt.Errorf("row %d: %s exceeds %d characters", i+2, col.name, MaxOptionRunes)
+				}
+				indexedOpts = append(indexedOpts, indexedOpt{letter: col.letter, text: val})
 				opts = append(opts, val)
 			}
 		}
@@ -285,32 +358,60 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 
 		imgURL := cell(row, qHeaders, "image_url")
 		if imgURL != "" {
-			if err := validateHTTPSURL(imgURL, false); err != nil {
+			if err := validateHTTPSURL(imgURL, true); err != nil {
 				return nil, fmt.Errorf("row %d: image_url: %w", i+2, err)
 			}
 		}
 
+		imgAlt := cell(row, qHeaders, "image_alt")
+		if utf8.RuneCountInString(imgAlt) > MaxImageAltRunes {
+			return nil, fmt.Errorf("row %d: image_alt exceeds %d characters", i+2, MaxImageAltRunes)
+		}
+
+		explanation := cell(row, qHeaders, "explanation")
+		if utf8.RuneCountInString(explanation) > MaxExplanationRunes {
+			return nil, fmt.Errorf("row %d: explanation exceeds %d characters", i+2, MaxExplanationRunes)
+		}
+
+		var pointsMult float64
+		if rawMult := cell(row, qHeaders, "points_multiplier"); rawMult != "" {
+			v, err := ParseFlexibleFloat(rawMult)
+			if err != nil || v <= 0 || v > 10 {
+				return nil, fmt.Errorf("row %d: invalid points_multiplier %q (must be > 0 and <= 10)", i+2, rawMult)
+			}
+			pointsMult = v
+		}
+
 		switch rawType {
 		case QuestionTypeMCQ:
-			if len(opts) < 2 {
-				return nil, fmt.Errorf("row %d: need at least option_a and option_b", i+2)
+			if len(indexedOpts) < 2 {
+				return nil, fmt.Errorf("row %d: need at least 2 options", i+2)
 			}
 			ansLetter := strings.ToUpper(cell(row, qHeaders, "correct_option"))
-			if len(ansLetter) != 1 {
+			if len(ansLetter) != 1 || ansLetter[0] < 'A' || ansLetter[0] > 'D' {
 				return nil, fmt.Errorf("row %d: invalid correct_option %q (expected A..D)", i+2, ansLetter)
 			}
-			correctIdx := int(ansLetter[0] - 'A')
-			if correctIdx < 0 || correctIdx >= len(opts) {
-				return nil, fmt.Errorf("row %d: correct_option %q out of range for %d options", i+2, ansLetter, len(opts))
+			correctIdx := -1
+			for idx, o := range indexedOpts {
+				if o.letter == ansLetter[0] {
+					correctIdx = idx
+					break
+				}
+			}
+			if correctIdx < 0 {
+				return nil, fmt.Errorf("row %d: correct_option %q refers to an empty or missing option", i+2, ansLetter)
 			}
 			spec.Questions = append(spec.Questions, QuestionSpec{
-				Index:        len(spec.Questions),
-				Type:         QuestionTypeMCQ,
-				Prompt:       prompt,
-				Options:      opts,
-				CorrectIndex: correctIdx,
-				TimeSec:      tSec,
-				ImageURL:     imgURL,
+				Index:            len(spec.Questions),
+				Type:             QuestionTypeMCQ,
+				Prompt:           prompt,
+				Options:          opts,
+				CorrectIndex:     correctIdx,
+				Explanation:      explanation,
+				PointsMultiplier: pointsMult,
+				TimeSec:          tSec,
+				ImageURL:         imgURL,
+				ImageAlt:         imgAlt,
 			})
 
 		case QuestionTypeText, QuestionTypeNumber:
@@ -325,6 +426,9 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			for _, part := range strings.Split(rawAns, "|") {
 				trimmed := strings.TrimSpace(part)
 				if trimmed != "" {
+					if utf8.RuneCountInString(trimmed) > MaxAnswerRunes {
+						return nil, fmt.Errorf("row %d: correct_answer alias exceeds %d characters", i+2, MaxAnswerRunes)
+					}
 					accepted = append(accepted, trimmed)
 				}
 			}
@@ -334,8 +438,10 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 
 			var tol float64
 			if rawType == QuestionTypeNumber {
-				if _, err := ParseFlexibleFloat(accepted[0]); err != nil {
-					return nil, fmt.Errorf("row %d: number question correct_answer %q is not numeric", i+2, accepted[0])
+				for _, ans := range accepted {
+					if _, err := ParseFlexibleFloat(ans); err != nil {
+						return nil, fmt.Errorf("row %d: number question correct_answer %q is not numeric", i+2, ans)
+					}
 				}
 				if rawTol := cell(row, qHeaders, "tolerance"); rawTol != "" {
 					v, err := ParseFlexibleFloat(rawTol)
@@ -347,15 +453,18 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			}
 
 			spec.Questions = append(spec.Questions, QuestionSpec{
-				Index:           len(spec.Questions),
-				Type:            rawType,
-				Prompt:          prompt,
-				CorrectIndex:    -1,
-				AcceptedAnswers: accepted,
-				CorrectAnswer:   accepted[0],
-				Tolerance:       tol,
-				TimeSec:         tSec,
-				ImageURL:        imgURL,
+				Index:            len(spec.Questions),
+				Type:             rawType,
+				Prompt:           prompt,
+				CorrectIndex:     -1,
+				AcceptedAnswers:  accepted,
+				CorrectAnswer:    accepted[0],
+				Explanation:      explanation,
+				PointsMultiplier: pointsMult,
+				Tolerance:        tol,
+				TimeSec:          tSec,
+				ImageURL:         imgURL,
+				ImageAlt:         imgAlt,
 			})
 
 		default:
@@ -369,11 +478,87 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 	return spec, nil
 }
 
-// ParseFlexibleFloat parses decimal numbers accepting either "." or "," as separator.
+// ParseFlexibleFloat parses numbers supporting US/EU decimal and thousands separators
+// (e.g. "1,000" -> 1000, "1,234.56" -> 1234.56, "1.234,56" -> 1234.56, "3,14" -> 3.14).
 func ParseFlexibleFloat(raw string) (float64, error) {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), ",", ".")
+	cleaned := strings.TrimSpace(raw)
 	cleaned = strings.ReplaceAll(cleaned, " ", "")
-	return strconv.ParseFloat(cleaned, 64)
+	cleaned = strings.ReplaceAll(cleaned, "\u00a0", "")
+	cleaned = strings.ReplaceAll(cleaned, "\u202f", "")
+	if cleaned == "" {
+		return 0, strconv.ErrSyntax
+	}
+
+	sign := ""
+	body := cleaned
+	if body[0] == '+' || body[0] == '-' {
+		sign = body[:1]
+		body = body[1:]
+	}
+
+	hasComma := strings.Contains(body, ",")
+	hasDot := strings.Contains(body, ".")
+
+	switch {
+	case hasComma && hasDot:
+		if strings.LastIndex(body, ",") > strings.LastIndex(body, ".") {
+			// European format: 1.234,56
+			body = strings.ReplaceAll(body, ".", "")
+			body = strings.ReplaceAll(body, ",", ".")
+		} else {
+			// US/UK format: 1,234.56
+			body = strings.ReplaceAll(body, ",", "")
+		}
+	case hasComma:
+		parts := strings.Split(body, ",")
+		if isThousandsGrouping(parts) {
+			body = strings.ReplaceAll(body, ",", "")
+		} else if len(parts) == 2 {
+			body = parts[0] + "." + parts[1]
+		}
+	case hasDot && strings.Count(body, ".") > 1:
+		parts := strings.Split(body, ".")
+		if isThousandsGrouping(parts) {
+			body = strings.ReplaceAll(body, ".", "")
+		}
+	}
+
+	v, err := strconv.ParseFloat(sign+body, 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, strconv.ErrSyntax
+	}
+	return v, nil
+}
+
+func isThousandsGrouping(parts []string) bool {
+	if len(parts) < 2 {
+		return false
+	}
+	// Leading group must be 1..3 ASCII digits and not "0" (so "0,123" is decimal 0.123).
+	if len(parts[0]) < 1 || len(parts[0]) > 3 || parts[0] == "0" || !allASCIIDigits(parts[0]) {
+		return false
+	}
+	for _, p := range parts[1:] {
+		if len(p) != 3 || !allASCIIDigits(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func allASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // DemoQuiz returns a built-in quiz for immediate local and cluster testing.
@@ -511,8 +696,8 @@ func fetchTabCSVBytes(ctx context.Context, client *http.Client, baseURL, sheetID
 		return nil, fmt.Errorf("unexpected status %d (ensure sheet is shared publicly)", resp.StatusCode)
 	}
 
-	// Limit read to 2 MiB to guard against oversized responses.
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	// Reject responses exceeding MaxCSVBytes (2 MiB) rather than silently truncating.
+	data, err := readBounded(resp.Body, MaxCSVBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -533,10 +718,12 @@ var (
 	_, reserved4Net, _  = net.ParseCIDR("240.0.0.0/4")
 	_, ula6Net, _       = net.ParseCIDR("fc00::/7")
 	_, nat64Net, _      = net.ParseCIDR("64:ff9b::/96")
+	_, sixToFourNet, _  = net.ParseCIDR("2002::/16")
+	_, teredoNet, _     = net.ParseCIDR("2001::/32")
 )
 
 // IsBlockedIP reports whether ip belongs to loopback, private (RFC1918 / fc00::/7),
-// link-local (169.254.0.0/16 / fe80::/10), CGNAT, NAT64, reserved, multicast, or unspecified ranges.
+// link-local (169.254.0.0/16 / fe80::/10), CGNAT, NAT64, 6to4, Teredo, benchmark, reserved, multicast, or unspecified ranges.
 func IsBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -549,14 +736,26 @@ func IsBlockedIP(ip net.IP) bool {
 	}
 	if linkLocal4.Contains(ip) || cgnatNet.Contains(ip) || thisNet.Contains(ip) ||
 		benchmark4Net.Contains(ip) || reserved4Net.Contains(ip) ||
-		ula6Net.Contains(ip) || nat64Net.Contains(ip) {
+		ula6Net.Contains(ip) || nat64Net.Contains(ip) ||
+		sixToFourNet.Contains(ip) || teredoNet.Contains(ip) {
 		return true
 	}
 	return false
 }
 
 // SafeDialContext resolves addr and refuses to dial any loopback, private, or link-local IP.
+// When multiple safe IPs are resolved, it falls back across them in order.
 func SafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	return safeDialWithDeps(ctx, network, addr, net.DefaultResolver.LookupIPAddr, dialer.DialContext)
+}
+
+func safeDialWithDeps(
+	ctx context.Context,
+	network, addr string,
+	lookup func(context.Context, string) ([]net.IPAddr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -564,7 +763,7 @@ func SafeDialContext(ctx context.Context, network, addr string) (net.Conn, error
 	if isBlockedHostname(host) {
 		return nil, fmt.Errorf("blocked destination host %q", host)
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := lookup(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -576,8 +775,18 @@ func SafeDialContext(ctx context.Context, network, addr string) (net.Conn, error
 			return nil, fmt.Errorf("blocked destination IP %s", resolved.IP.String())
 		}
 	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	var lastErr error
+	for _, resolved := range ips {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		conn, dialErr := dial(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
 }
 
 // NewSafeHTTPClient returns an HTTP client whose transport blocks SSRF destinations on dial.
