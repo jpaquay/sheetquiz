@@ -33,6 +33,8 @@ const (
 	DefaultHostAdminEmails = ""
 	iapIssuer              = "https://cloud.google.com/iap"
 	proxyAuthMaxSkewSec    = 60
+	jwkCacheTTL            = time.Hour
+	jwkRefreshCooldown     = 60 * time.Second
 )
 
 var (
@@ -72,17 +74,28 @@ type IAPIdentity struct {
 	IsAdmin bool   `json:"is_admin"`
 }
 
+type jwkRefreshCall struct {
+	done chan struct{}
+	err  error
+}
+
 // IAPVerifier verifies ES256 X-Goog-IAP-JWT-Assertion headers using Google's published JWK set.
 type IAPVerifier struct {
-	cfg        IAPConfig
-	httpClient *http.Client
+	cfg             IAPConfig
+	httpClient      *http.Client
+	refreshCooldown time.Duration
+	now             func() time.Time
 
 	mu        sync.RWMutex
 	keys      map[string]*ecdsa.PublicKey
 	fetchedAt time.Time
+
+	refreshMu          sync.Mutex
+	inFlight           *jwkRefreshCall
+	lastRefreshAttempt time.Time
 }
 
-// NewIAPVerifier constructs an IAPVerifier with a 1-hour JWK cache.
+// NewIAPVerifier constructs an IAPVerifier with a 1-hour JWK cache and 60s refresh cooldown.
 func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 	if cfg.JWKURL == "" {
 		cfg.JWKURL = DefaultIAPJWKURL
@@ -93,21 +106,24 @@ func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 		cfg.ProxySharedSecret = copied
 	}
 	return &IAPVerifier{
-		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 5 * time.Second},
-		keys:       make(map[string]*ecdsa.PublicKey),
+		cfg:             cfg,
+		httpClient:      &http.Client{Timeout: 5 * time.Second},
+		refreshCooldown: jwkRefreshCooldown,
+		now:             time.Now,
+		keys:            make(map[string]*ecdsa.PublicKey),
 	}
 }
 
 // SignProxyAssertion signs an HMAC-SHA256 attestation binding now's Unix timestamp and the SHA-256 of iapJWT.
-// Format: "<unix_ts>.<hex_hmac_sha256(key=secret, msg=ts+\n+sha256hex(iapJWT))>".
+// Format: "<unix_ts>.<hex_hmac_sha256(key=proxySubkey(secret), msg=ts+\n+sha256hex(iapJWT))>".
 func SignProxyAssertion(secret []byte, iapJWT string, now time.Time) string {
 	if len(secret) == 0 || strings.TrimSpace(iapJWT) == "" {
 		return ""
 	}
+	proxyKey := DeriveSubkey(secret, subkeyLabelProxyHMAC)
 	ts := strconv.FormatInt(now.UTC().Unix(), 10)
 	msg := proxyAssertionMessage(ts, iapJWT)
-	mac := hmac.New(sha256.New, secret)
+	mac := hmac.New(sha256.New, proxyKey)
 	_, _ = mac.Write([]byte(msg))
 	return ts + "." + hex.EncodeToString(mac.Sum(nil))
 }
@@ -133,7 +149,8 @@ func VerifyProxyAssertion(secret []byte, iapJWT, proxyAuth string, now time.Time
 	if err != nil || len(gotMAC) != sha256.Size {
 		return false
 	}
-	expected := hmac.New(sha256.New, secret)
+	proxyKey := DeriveSubkey(secret, subkeyLabelProxyHMAC)
+	expected := hmac.New(sha256.New, proxyKey)
 	_, _ = expected.Write([]byte(proxyAssertionMessage(parts[0], iapJWT)))
 	return hmac.Equal(gotMAC, expected.Sum(nil))
 }
@@ -267,9 +284,10 @@ func (v *IAPVerifier) matchesAudience(got string) bool {
 }
 
 func (v *IAPVerifier) getKey(ctx context.Context, kid string) (*ecdsa.PublicKey, error) {
+	now := v.now().UTC()
 	v.mu.RLock()
 	key, ok := v.keys[kid]
-	fresh := time.Since(v.fetchedAt) < time.Hour
+	fresh := !v.fetchedAt.IsZero() && now.Sub(v.fetchedAt) < jwkCacheTTL
 	v.mu.RUnlock()
 
 	if ok && fresh {
@@ -293,7 +311,49 @@ func (v *IAPVerifier) getKey(ctx context.Context, kid string) (*ecdsa.PublicKey,
 	return key, nil
 }
 
+// refreshKeys coalesces concurrent JWK fetches via singleflight and enforces a 60s cooldown
+// so repeated unknown-kid requests cannot trigger outbound JWK fetch storms.
 func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
+	v.refreshMu.Lock()
+	if call := v.inFlight; call != nil {
+		v.refreshMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	now := v.now().UTC()
+	if !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < v.refreshCooldown {
+		v.refreshMu.Unlock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		v.refreshMu.Unlock()
+		return err
+	}
+
+	call := &jwkRefreshCall{done: make(chan struct{})}
+	v.inFlight = call
+	v.lastRefreshAttempt = now
+	v.refreshMu.Unlock()
+
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	err := v.fetchAndStoreKeys(fetchCtx)
+	cancel()
+
+	v.refreshMu.Lock()
+	call.err = err
+	v.inFlight = nil
+	close(call.done)
+	v.refreshMu.Unlock()
+
+	return err
+}
+
+func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.cfg.JWKURL, nil)
 	if err != nil {
 		return err
@@ -344,7 +404,7 @@ func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 
 	v.mu.Lock()
 	v.keys = parsed
-	v.fetchedAt = time.Now().UTC()
+	v.fetchedAt = v.now().UTC()
 	v.mu.Unlock()
 	return nil
 }

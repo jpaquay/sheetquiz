@@ -11,6 +11,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -319,5 +321,116 @@ func TestIAPVerifierEmptyAudienceFailsClosed(t *testing.T) {
 	})
 	if _, err := verifier.VerifyToken(context.Background(), jwtToken, now); !errors.Is(err, ErrIAPInvalidAudience) {
 		t.Fatalf("expected ErrIAPInvalidAudience when IAP_AUDIENCE is empty, got %v", err)
+	}
+}
+
+func TestIAPVerifierJWKCooldownAndSingleflight(t *testing.T) {
+	priv1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey 1: %v", err)
+	}
+	priv2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey 2: %v", err)
+	}
+	encodeKey := func(kid string, pub *ecdsa.PublicKey) map[string]string {
+		xBytes, yBytes := make([]byte, 32), make([]byte, 32)
+		pub.X.FillBytes(xBytes)
+		pub.Y.FillBytes(yBytes)
+		return map[string]string{
+			"kid": kid,
+			"kty": "EC",
+			"crv": "P-256",
+			"x":   base64.RawURLEncoding.EncodeToString(xBytes),
+			"y":   base64.RawURLEncoding.EncodeToString(yBytes),
+		}
+	}
+
+	var fetchCount atomic.Int32
+	var includeKey2 atomic.Bool
+	jwkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchCount.Add(1)
+		time.Sleep(40 * time.Millisecond) // allow concurrent callers to coalesce
+		keys := []map[string]string{encodeKey("kid-1", &priv1.PublicKey)}
+		if includeKey2.Load() {
+			keys = append(keys, encodeKey("kid-2", &priv2.PublicKey))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	}))
+	defer jwkSrv.Close()
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	verifier := NewIAPVerifier(IAPConfig{
+		Required:    true,
+		Audience:    "/projects/1/apps/sq",
+		AdminEmails: ParseAdminEmails("admin@example.com"),
+		JWKURL:      jwkSrv.URL,
+	})
+	verifier.now = getNow
+
+	unknownJWT := signTestIAPJWT(t, priv2, "kid-2", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"iat":   getNow().Unix() - 5,
+		"exp":   getNow().Unix() + 600,
+	})
+
+	// 1. 20 concurrent unknown-kid requests must coalesce into a single JWK fetch.
+	var wg sync.WaitGroup
+	errs := make([]error, 20)
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = verifier.VerifyToken(context.Background(), unknownJWT, getNow())
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if !errors.Is(e, ErrIAPUnknownKey) {
+			t.Fatalf("caller %d err = %v, want ErrIAPUnknownKey", i, e)
+		}
+	}
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("concurrent unknown-kid JWK fetch count = %d, want 1 (singleflight)", got)
+	}
+
+	// 2. Subsequent unknown-kid requests within 60s cooldown must NOT trigger another fetch.
+	advance(30 * time.Second)
+	for i := 0; i < 5; i++ {
+		if _, err := verifier.VerifyToken(context.Background(), unknownJWT, getNow()); !errors.Is(err, ErrIAPUnknownKey) {
+			t.Fatalf("cooldown call %d err = %v, want ErrIAPUnknownKey", i, err)
+		}
+	}
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("JWK fetch count during 60s cooldown = %d, want 1", got)
+	}
+
+	// 3. After 60s cooldown elapses, a rotated key (kid-2) is fetched and accepted.
+	includeKey2.Store(true)
+	advance(31 * time.Second)
+	ident, err := verifier.VerifyToken(context.Background(), unknownJWT, getNow())
+	if err != nil {
+		t.Fatalf("expected rotated key kid-2 to succeed after cooldown, got %v", err)
+	}
+	if !ident.IsAdmin || ident.Email != "admin@example.com" {
+		t.Fatalf("unexpected ident after rotation: %+v", ident)
+	}
+	if got := fetchCount.Load(); got != 2 {
+		t.Fatalf("JWK fetch count after cooldown = %d, want 2", got)
 	}
 }
