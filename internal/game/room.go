@@ -100,6 +100,20 @@ type qSnapResp struct {
 	err  error
 }
 
+type roomEventKind uint8
+
+const (
+	roomEventRegister roomEventKind = iota + 1
+	roomEventUnregister
+	roomEventInbound
+)
+
+type roomEvent struct {
+	kind   roomEventKind
+	client *ClientConn
+	msg    InboundMsg
+}
+
 // Room is a single-goroutine actor managing one quiz session and its WebSocket connections.
 type Room struct {
 	Code             string
@@ -124,6 +138,7 @@ type Room struct {
 	RegisterCh   chan *ClientConn
 	UnregisterCh chan *ClientConn
 	InboundCh    chan InboundMsg
+	eventCh      chan roomEvent
 
 	joinCh  chan joinReq
 	infoCh  chan infoReq
@@ -152,6 +167,7 @@ func NewRoom(code string, quiz *sheets.QuizSpec) *Room {
 		RegisterCh:       make(chan *ClientConn, 32),
 		UnregisterCh:     make(chan *ClientConn, 32),
 		InboundCh:        make(chan InboundMsg, 64),
+		eventCh:          make(chan roomEvent, 128),
 		joinCh:           make(chan joinReq, 32),
 		infoCh:           make(chan infoReq, 16),
 		qSnapCh:          make(chan qSnapReq, 16),
@@ -197,58 +213,38 @@ func (r *Room) Done() <-chan struct{} {
 	return r.doneCh
 }
 
-// Register attempts to enqueue a client registration without blocking.
-// Returns false if the room has stopped or the registration buffer is full.
-func (r *Room) Register(c *ClientConn) bool {
+func (r *Room) enqueueEvent(ev roomEvent) bool {
 	select {
 	case <-r.doneCh:
 		return false
 	default:
 	}
 	select {
-	case r.RegisterCh <- c:
+	case r.eventCh <- ev:
 		return true
 	case <-r.doneCh:
 		return false
 	default:
 		return false
 	}
+}
+
+// Register attempts to enqueue a client registration without blocking.
+// Returns false if the room has stopped or the event buffer is full.
+func (r *Room) Register(c *ClientConn) bool {
+	return r.enqueueEvent(roomEvent{kind: roomEventRegister, client: c})
 }
 
 // Unregister attempts to enqueue a client unregistration without blocking.
-// Returns false if the room has stopped or the unregistration buffer is full.
+// Returns false if the room has stopped or the event buffer is full.
 func (r *Room) Unregister(c *ClientConn) bool {
-	select {
-	case <-r.doneCh:
-		return false
-	default:
-	}
-	select {
-	case r.UnregisterCh <- c:
-		return true
-	case <-r.doneCh:
-		return false
-	default:
-		return false
-	}
+	return r.enqueueEvent(roomEvent{kind: roomEventUnregister, client: c})
 }
 
 // SendInbound attempts to enqueue an inbound WebSocket command without blocking.
-// Returns false if the room has stopped or the inbound buffer is full.
+// Returns false if the room has stopped or the event buffer is full.
 func (r *Room) SendInbound(msg InboundMsg) bool {
-	select {
-	case <-r.doneCh:
-		return false
-	default:
-	}
-	select {
-	case r.InboundCh <- msg:
-		return true
-	case <-r.doneCh:
-		return false
-	default:
-		return false
-	}
+	return r.enqueueEvent(roomEvent{kind: roomEventInbound, msg: msg})
 }
 
 // LastActivity returns the timestamp of the last room event.
@@ -371,53 +367,22 @@ func (r *Room) Run(ctx context.Context) {
 			snap, err := r.buildQuestionSnapshot(req.index)
 			req.respCh <- qSnapResp{snap: snap, err: err}
 
+		case ev := <-r.eventCh:
+			switch ev.kind {
+			case roomEventRegister:
+				r.handleRegister(ev.client)
+			case roomEventUnregister:
+				r.handleUnregister(ev.client, timer)
+			case roomEventInbound:
+				r.touch()
+				r.handleInbound(ev.msg, timer)
+			}
+
 		case c := <-r.RegisterCh:
-			r.touch()
-			if c == nil || c.Conn == nil {
-				if c != nil {
-					c.closeSend()
-				}
-				continue
-			}
-			maxClients := r.maxPlayersLimit()*2 + 16
-			if !c.IsHost && len(r.Clients) >= maxClients {
-				c.closeSend()
-				continue
-			}
-			if old, exists := r.Clients[c.Conn]; exists && old != c {
-				old.closeSend()
-			}
-			r.Clients[c.Conn] = c
-			if !c.IsHost {
-				if p, ok := r.Players[c.ID]; ok {
-					p.Connected = true
-					r.broadcastLobby()
-				}
-			}
-			r.sendStateSync(c)
+			r.handleRegister(c)
 
 		case c := <-r.UnregisterCh:
-			r.touch()
-			if c == nil {
-				continue
-			}
-			if existing, ok := r.Clients[c.Conn]; ok {
-				delete(r.Clients, c.Conn)
-				existing.closeSend()
-				if !existing.IsHost && !r.hasOtherConn(existing.ID) {
-					if p, ok := r.Players[existing.ID]; ok {
-						p.Connected = false
-						r.broadcastLobby()
-						if r.Phase == PhaseQuestionActive {
-							r.broadcastAnswerCount()
-							if !r.Paused && r.allConnectedAnswered() {
-								stopTimer(timer)
-								r.transitionToReveal()
-							}
-						}
-					}
-				}
-			}
+			r.handleUnregister(c, timer)
 
 		case msg := <-r.InboundCh:
 			r.touch()
@@ -427,6 +392,56 @@ func (r *Room) Run(ctx context.Context) {
 			if r.Phase == PhaseQuestionActive {
 				r.touch()
 				r.transitionToReveal()
+			}
+		}
+	}
+}
+
+func (r *Room) handleRegister(c *ClientConn) {
+	r.touch()
+	if c == nil || c.Conn == nil {
+		if c != nil {
+			c.closeSend()
+		}
+		return
+	}
+	maxClients := r.maxPlayersLimit()*2 + 16
+	if !c.IsHost && len(r.Clients) >= maxClients {
+		c.closeSend()
+		return
+	}
+	if old, exists := r.Clients[c.Conn]; exists && old != c {
+		old.closeSend()
+	}
+	r.Clients[c.Conn] = c
+	if !c.IsHost {
+		if p, ok := r.Players[c.ID]; ok {
+			p.Connected = true
+			r.broadcastLobby()
+		}
+	}
+	r.sendStateSync(c)
+}
+
+func (r *Room) handleUnregister(c *ClientConn, timer *time.Timer) {
+	r.touch()
+	if c == nil {
+		return
+	}
+	if existing, ok := r.Clients[c.Conn]; ok {
+		delete(r.Clients, c.Conn)
+		existing.closeSend()
+		if !existing.IsHost && !r.hasOtherConn(existing.ID) {
+			if p, ok := r.Players[existing.ID]; ok {
+				p.Connected = false
+				r.broadcastLobby()
+				if r.Phase == PhaseQuestionActive {
+					r.broadcastAnswerCount()
+					if !r.Paused && r.allConnectedAnswered() {
+						stopTimer(timer)
+						r.transitionToReveal()
+					}
+				}
 			}
 		}
 	}
