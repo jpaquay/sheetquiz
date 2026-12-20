@@ -41,13 +41,18 @@ spec:
               value: "https://YOUR_SHEETQUIZ_CLOUD_RUN_URL"
             - name: IAP_REQUIRED
               value: "true"
+            # Multi-value allowlists support comma-separated entries (deploy-cloudrun.sh uses '^|^' delimiter).
             - name: IAP_ADMIN_EMAILS
               value: "host@example.com"
             - name: IAP_AUDIENCE
               value: "/projects/YOUR_PROJECT_NUMBER/locations/YOUR_REGION/services/sheetquiz-host"
+            # Optional comma-separated WebSocket origins allowed through the host proxy:
+            # - name: ALLOWED_ORIGINS
+            #   value: "https://host.quiz.example.com,https://quiz.example.com"
             # Optional Google Drive Picker (needed on proxy so CSP allows accounts/apis/docs.google.com):
             # - name: GOOGLE_PICKER_APP_ID
             #   value: "YOUR_PROJECT_NUMBER"
+            # Required for signed host sessions (keep mounted from Secret Manager):
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:

@@ -40,6 +40,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    # Outbound HTTPS (TCP 443) is required for Google Sheets API, Google OAuth/JWKS, and Gemini Live API.
     - ports:
         - protocol: TCP
           port: 443

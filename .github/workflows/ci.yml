@@ -6,12 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -19,11 +24,46 @@ jobs:
           go-version: "1.24"
           cache: true
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify go.mod
+        run: go mod verify
+
+      - name: Check gofmt (changed Go files)
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES="$(git diff --name-only --diff-filter=ACM origin/${{ github.base_ref }}...HEAD -- '*.go')"
+            if [ -n "$FILES" ]; then
+              UNFORMATTED="$(echo "$FILES" | xargs gofmt -l)"
+              if [ -n "$UNFORMATTED" ]; then
+                echo "Unformatted Go files:"
+                echo "$UNFORMATTED"
+                exit 1
+              fi
+            fi
+          else
+            echo "Advisory gofmt check:"
+            gofmt -l . || true
+          fi
+
       - name: Run go vet
         run: go vet ./...
 
       - name: Run unit tests
-        run: go test -race -v ./...
+        run: go test -count=1 -race -v ./...
+
+      - name: Check web JS syntax
+        run: for f in web/*.js; do [ -f "$f" ] && node --check "$f"; done
+
+      - name: Verify arm64 cross-compile
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/sheetquiz-arm64 ./cmd/server && rm -f /tmp/sheetquiz-arm64
+
+      - name: Run govulncheck (advisory)
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Build container image
         run: docker build -t sheetquiz:ci .
