@@ -7,13 +7,33 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
-	HostCookieName   = "sq_host"
-	PlayerCookieName = "sq_player"
+	HostCookieName    = "sq_host"
+	PlayerCookieName  = "sq_player"
+	DefaultSessionTTL = 24 * time.Hour
+
+	subkeyLabelSessionHMAC = "sheetquiz:v1:session-hmac"
+	subkeyLabelProxyHMAC   = "sheetquiz:v1:proxy-hmac"
+	subkeyLabelOAuthAESGCM = "sheetquiz:v1:oauth-aes-gcm"
+	subkeyLabelKeyMaterial = "sheetquiz:v1:key-material"
 )
+
+// DeriveSubkey derives a 32-byte domain-separated subkey from master using HKDF-SHA256 (RFC 5869).
+func DeriveSubkey(master []byte, label string) []byte {
+	extract := hmac.New(sha256.New, []byte(label))
+	_, _ = extract.Write(master)
+	prk := extract.Sum(nil)
+
+	expand := hmac.New(sha256.New, prk)
+	_, _ = expand.Write([]byte(label))
+	_, _ = expand.Write([]byte{0x01})
+	return expand.Sum(nil)
+}
 
 type Role string
 
@@ -24,59 +44,102 @@ const (
 
 // Signer creates and verifies HMAC-SHA256 signed session tokens for hosts and players.
 type Signer struct {
-	secret []byte
+	secret     []byte
+	sessionKey []byte
+	ttl        time.Duration
+	now        func() time.Time
 }
 
 // NewSigner initializes a Signer from secret, or generates an ephemeral 32-byte key if empty.
 func NewSigner(secret string) (*Signer, error) {
+	var raw []byte
 	if secret != "" {
-		return &Signer{secret: []byte(secret)}, nil
+		raw = []byte(secret)
+	} else {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			return nil, fmt.Errorf("generate session secret: %w", err)
+		}
+		raw = buf
 	}
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return nil, fmt.Errorf("generate session secret: %w", err)
-	}
-	return &Signer{secret: buf}, nil
+	return &Signer{
+		secret:     raw,
+		sessionKey: DeriveSubkey(raw, subkeyLabelSessionHMAC),
+		ttl:        DefaultSessionTTL,
+		now:        time.Now,
+	}, nil
 }
 
-// SignHost generates a host session token scoped to roomCode.
+// SignHost generates a host session token scoped to roomCode with an expiration claim.
 func (s *Signer) SignHost(roomCode string) string {
-	payload := "h|" + strings.ToUpper(strings.TrimSpace(roomCode))
+	return s.SignHostWithTTL(roomCode, s.ttl)
+}
+
+// SignHostWithTTL generates a host session token scoped to roomCode that expires after ttl.
+func (s *Signer) SignHostWithTTL(roomCode string, ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = DefaultSessionTTL
+	}
+	exp := s.now().UTC().Add(ttl).Unix()
+	payload := "h|" + strings.ToUpper(strings.TrimSpace(roomCode)) + "|" + strconv.FormatInt(exp, 10)
 	return payload + "|" + s.macHex(payload)
 }
 
-// SignPlayer generates a player session token scoped to roomCode and playerID.
+// SignPlayer generates a player session token scoped to roomCode and playerID with an expiration claim.
 func (s *Signer) SignPlayer(roomCode, playerID string) string {
-	payload := "p|" + strings.ToUpper(strings.TrimSpace(roomCode)) + "|" + playerID
+	return s.SignPlayerWithTTL(roomCode, playerID, s.ttl)
+}
+
+// SignPlayerWithTTL generates a player session token scoped to roomCode and playerID that expires after ttl.
+func (s *Signer) SignPlayerWithTTL(roomCode, playerID string, ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = DefaultSessionTTL
+	}
+	exp := s.now().UTC().Add(ttl).Unix()
+	payload := "p|" + strings.ToUpper(strings.TrimSpace(roomCode)) + "|" + playerID + "|" + strconv.FormatInt(exp, 10)
 	return payload + "|" + s.macHex(payload)
 }
 
-// Verify validates a token against expectedRoom and returns its role and playerID (empty for host).
+// Verify validates a token against expectedRoom at the current time and returns its role and playerID (empty for host).
 func (s *Signer) Verify(token, expectedRoom string) (Role, string, bool) {
+	return s.VerifyAt(token, expectedRoom, s.now())
+}
+
+// VerifyAt validates a token against expectedRoom at now and enforces the embedded exp claim.
+func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, string, bool) {
 	token = strings.TrimSpace(token)
 	expectedRoom = strings.ToUpper(strings.TrimSpace(expectedRoom))
 	if token == "" || expectedRoom == "" {
 		return "", "", false
 	}
 
+	unixNow := now.UTC().Unix()
 	parts := strings.Split(token, "|")
 	switch parts[0] {
 	case "h":
-		if len(parts) != 3 || parts[1] != expectedRoom {
+		if len(parts) != 4 || parts[1] != expectedRoom {
 			return "", "", false
 		}
-		payload := "h|" + parts[1]
-		if !s.verifyMAC(payload, parts[2]) {
+		exp, err := strconv.ParseInt(parts[2], 10, 64)
+		if err != nil || exp <= unixNow {
+			return "", "", false
+		}
+		payload := "h|" + parts[1] + "|" + parts[2]
+		if !s.verifyMAC(payload, parts[3]) {
 			return "", "", false
 		}
 		return RoleHost, "", true
 
 	case "p":
-		if len(parts) != 4 || parts[1] != expectedRoom || parts[2] == "" {
+		if len(parts) != 5 || parts[1] != expectedRoom || parts[2] == "" {
 			return "", "", false
 		}
-		payload := "p|" + parts[1] + "|" + parts[2]
-		if !s.verifyMAC(payload, parts[3]) {
+		exp, err := strconv.ParseInt(parts[3], 10, 64)
+		if err != nil || exp <= unixNow {
+			return "", "", false
+		}
+		payload := "p|" + parts[1] + "|" + parts[2] + "|" + parts[3]
+		if !s.verifyMAC(payload, parts[4]) {
 			return "", "", false
 		}
 		return RolePlayer, parts[2], true
@@ -120,14 +183,14 @@ func IsHTTPS(r *http.Request) bool {
 	return strings.EqualFold(proto, "https")
 }
 
-// KeyMaterial returns a 32-byte key derived from the signer secret for symmetric cookie encryption.
+// KeyMaterial returns a 32-byte domain-separated key derived from the signer secret.
+// Callers passing this to proxy HMAC or OAuth AES-GCM further derive purpose-specific subkeys.
 func (s *Signer) KeyMaterial() []byte {
-	sum := sha256.Sum256(s.secret)
-	return sum[:]
+	return DeriveSubkey(s.secret, subkeyLabelKeyMaterial)
 }
 
 func (s *Signer) macHex(payload string) string {
-	mac := hmac.New(sha256.New, s.secret)
+	mac := hmac.New(sha256.New, s.sessionKey)
 	_, _ = mac.Write([]byte(payload))
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -137,7 +200,7 @@ func (s *Signer) verifyMAC(payload, sigHex string) bool {
 	if err != nil {
 		return false
 	}
-	expected := hmac.New(sha256.New, s.secret)
+	expected := hmac.New(sha256.New, s.sessionKey)
 	_, _ = expected.Write([]byte(payload))
 	return hmac.Equal(got, expected.Sum(nil))
 }

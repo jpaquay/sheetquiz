@@ -4,12 +4,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -39,12 +41,19 @@ func TestGoogleOAuthFullFlowWithIAP(t *testing.T) {
 	}))
 	defer jwkSrv.Close()
 
+	var gotCodeVerifier string
+	var revokedToken atomic.Value
 	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			_ = r.ParseForm()
 			if r.FormValue("code") != "auth-code-123" || r.FormValue("client_id") != "cid" {
 				http.Error(w, "bad token req", http.StatusBadRequest)
+				return
+			}
+			gotCodeVerifier = r.FormValue("code_verifier")
+			if gotCodeVerifier == "" {
+				http.Error(w, "missing code_verifier", http.StatusBadRequest)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -57,9 +66,14 @@ func TestGoogleOAuthFullFlowWithIAP(t *testing.T) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"email": "Host@example.com",
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"email":          "Host@example.com",
+				"email_verified": true,
 			})
+		case "/revoke":
+			_ = r.ParseForm()
+			revokedToken.Store(r.FormValue("token"))
+			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)
 		}
@@ -83,6 +97,7 @@ func TestGoogleOAuthFullFlowWithIAP(t *testing.T) {
 		AuthURL:      oauthSrv.URL + "/auth",
 		TokenURL:     oauthSrv.URL + "/token",
 		UserInfoURL:  oauthSrv.URL + "/userinfo",
+		RevokeURL:    oauthSrv.URL + "/revoke",
 		CookieKey:    signer.KeyMaterial(),
 	})
 	if err != nil {
@@ -126,6 +141,13 @@ func TestGoogleOAuthFullFlowWithIAP(t *testing.T) {
 	if !strings.Contains(loc.Query().Get("scope"), "spreadsheets.readonly") {
 		t.Fatalf("missing spreadsheets.readonly scope: %s", loc.RawQuery)
 	}
+	if loc.Query().Get("code_challenge_method") != "S256" {
+		t.Fatalf("expected code_challenge_method=S256, got %q", loc.Query().Get("code_challenge_method"))
+	}
+	codeChallenge := loc.Query().Get("code_challenge")
+	if codeChallenge == "" {
+		t.Fatal("missing PKCE code_challenge")
+	}
 	stateVal := loc.Query().Get("state")
 
 	var stateCookie *http.Cookie
@@ -158,6 +180,11 @@ func TestGoogleOAuthFullFlowWithIAP(t *testing.T) {
 	if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/host?oauth=connected" {
 		t.Fatalf("unexpected callback redirect: code=%d loc=%q", cbRec.Code, cbRec.Header().Get("Location"))
 	}
+	// Verify PKCE S256 challenge matches the code_verifier sent to the token endpoint.
+	verSum := sha256.Sum256([]byte(gotCodeVerifier))
+	if wantChallenge := base64.RawURLEncoding.EncodeToString(verSum[:]); wantChallenge != codeChallenge {
+		t.Fatalf("PKCE challenge mismatch: sha256(verifier)=%q, sent challenge=%q", wantChallenge, codeChallenge)
+	}
 
 	var oauthCookie *http.Cookie
 	for _, c := range cbRec.Result().Cookies() {
@@ -176,12 +203,16 @@ func TestGoogleOAuthFullFlowWithIAP(t *testing.T) {
 		t.Fatalf("ReadSession mismatch: ok=%v sess=%+v", ok, sess)
 	}
 
-	// Disconnect clears cookie.
+	// Disconnect revokes token at Google and clears cookie.
 	discReq := httptest.NewRequest(http.MethodPost, "/api/oauth/google/disconnect", nil)
+	discReq.AddCookie(oauthCookie)
 	discRec := httptest.NewRecorder()
 	goAuth.HandleDisconnect().ServeHTTP(discRec, discReq)
 	if discRec.Code != http.StatusOK {
 		t.Fatalf("disconnect status = %d", discRec.Code)
+	}
+	if got, _ := revokedToken.Load().(string); got != "test-oauth-access-token" {
+		t.Fatalf("expected disconnect to revoke token, got %q", got)
 	}
 	var cleared bool
 	for _, c := range discRec.Result().Cookies() {
@@ -208,5 +239,78 @@ func TestGoogleOAuthFullFlowWithIAP(t *testing.T) {
 	}
 	if !oauthCookie.HttpOnly || !oauthCookie.Secure || oauthCookie.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("oauth cookie flags insecure: %+v", oauthCookie)
+	}
+}
+
+func TestGoogleOAuthStateExpiryAndUnverifiedEmail(t *testing.T) {
+	var emailVerified atomic.Bool
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok-123",
+				"expires_in":   3600,
+			})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"email":          "unverified@example.com",
+				"email_verified": emailVerified.Load(),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oauthSrv.Close()
+
+	curTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	goAuth, err := NewGoogleOAuth(GoogleOAuthConfig{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		AuthURL:      oauthSrv.URL + "/auth",
+		TokenURL:     oauthSrv.URL + "/token",
+		UserInfoURL:  oauthSrv.URL + "/userinfo",
+		RevokeURL:    oauthSrv.URL + "/revoke",
+		CookieKey:    []byte("test-cookie-key"),
+	})
+	if err != nil {
+		t.Fatalf("NewGoogleOAuth: %v", err)
+	}
+	goAuth.now = func() time.Time { return curTime }
+
+	// Start flow to obtain state cookie.
+	startReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/start?return_to=/host", nil)
+	startRec := httptest.NewRecorder()
+	goAuth.HandleStart(nil).ServeHTTP(startRec, startReq)
+	loc, _ := url.Parse(startRec.Header().Get("Location"))
+	stateVal := loc.Query().Get("state")
+	var stateCookie *http.Cookie
+	for _, c := range startRec.Result().Cookies() {
+		if c.Name == oauthStateCookieName {
+			stateCookie = c
+		}
+	}
+	if stateCookie == nil {
+		t.Fatal("missing state cookie")
+	}
+
+	// 1. Unverified email must be rejected with oauth_error=userinfo_failed.
+	emailVerified.Store(false)
+	cbReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?state="+url.QueryEscape(stateVal)+"&code=abc", nil)
+	cbReq.AddCookie(stateCookie)
+	cbRec := httptest.NewRecorder()
+	goAuth.HandleCallback(nil).ServeHTTP(cbRec, cbReq)
+	if got := cbRec.Header().Get("Location"); got != "/host?oauth_error=userinfo_failed" {
+		t.Fatalf("unverified email redirect = %q, want /host?oauth_error=userinfo_failed", got)
+	}
+
+	// 2. Expired state cookie (>10m) must be rejected server-side with oauth_error=state_expired.
+	emailVerified.Store(true)
+	curTime = curTime.Add(oauthStateTTL + time.Second)
+	expReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?state="+url.QueryEscape(stateVal)+"&code=abc", nil)
+	expReq.AddCookie(stateCookie)
+	expRec := httptest.NewRecorder()
+	goAuth.HandleCallback(nil).ServeHTTP(expRec, expReq)
+	if got := expRec.Header().Get("Location"); got != "/host?oauth_error=state_expired" {
+		t.Fatalf("expired state redirect = %q, want /host?oauth_error=state_expired", got)
 	}
 }

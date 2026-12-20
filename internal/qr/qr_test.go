@@ -1,10 +1,15 @@
 package qr
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jpaquay/sheetquiz/internal/game"
+	"github.com/jpaquay/sheetquiz/internal/sheets"
 )
 
 func TestJoinURLSanitizesForwardedHeaders(t *testing.T) {
@@ -16,19 +21,144 @@ func TestJoinURLSanitizesForwardedHeaders(t *testing.T) {
 	req.Header.Set("X-Forwarded-Prefix", "//evil.com/../../pwn")
 
 	got := JoinURL(req, "", "ABC123")
-	if !strings.HasPrefix(got, "https://quiz.example.com/?room=ABC123") {
+	if got != "https://quiz.example.com/?room=ABC123" {
 		t.Fatalf("JoinURL did not sanitize injected headers: %q", got)
+	}
+
+	// Malicious Host header without X-Forwarded-Host must fall back to localhost.
+	badHostReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/rooms/ABC123/qr", nil)
+	badHostReq.Host = "evil.com/phish?x=1"
+	badHostReq.Header.Set("X-Forwarded-Proto", "data:text/html")
+	badHostReq.Header.Set("X-Forwarded-Prefix", "/quiz/%2e%2e/admin")
+	if got := JoinURL(badHostReq, "", "abc123"); got != "http://localhost/?room=ABC123" {
+		t.Fatalf("JoinURL malicious Host fallback = %q, want http://localhost/?room=ABC123", got)
 	}
 
 	// Valid reverse-proxy headers are preserved cleanly.
 	reqOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/rooms/XYZ999/qr", nil)
 	reqOK.Host = "127.0.0.1:8080"
-	reqOK.Header.Set("X-Forwarded-Proto", "https")
-	reqOK.Header.Set("X-Forwarded-Host", "play.example.com")
-	reqOK.Header.Set("X-Forwarded-Prefix", "/quiz")
+	reqOK.Header.Set("X-Forwarded-Proto", "https, http")
+	reqOK.Header.Set("X-Forwarded-Host", "play.example.com, internal.local")
+	reqOK.Header.Set("X-Forwarded-Prefix", "/quiz/, /other")
 
 	gotOK := JoinURL(reqOK, "", "XYZ999")
 	if gotOK != "https://play.example.com/quiz/?room=XYZ999" {
 		t.Fatalf("JoinURL valid proxy headers = %q, want https://play.example.com/quiz/?room=XYZ999", gotOK)
+	}
+}
+
+func TestJoinURLPublicBaseURLOverridesHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://internal:8080/api/rooms/ROOM42/qr", nil)
+	req.Host = "internal:8080"
+	req.Header.Set("X-Forwarded-Proto", "http")
+	req.Header.Set("X-Forwarded-Host", "spoofed.example.com")
+	req.Header.Set("X-Forwarded-Prefix", "/evil")
+
+	got := JoinURL(req, "https://public.sheetquiz.app/ ", "room42")
+	if got != "https://public.sheetquiz.app/?room=ROOM42" {
+		t.Fatalf("JoinURL with PUBLIC_BASE_URL = %q, want https://public.sheetquiz.app/?room=ROOM42", got)
+	}
+}
+
+func TestJoinURLForwardedPrefixCases(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		want   string
+	}{
+		{name: "root slash", prefix: "/", want: "https://quiz.example.com/?room=R1"},
+		{name: "single segment", prefix: "/quiz", want: "https://quiz.example.com/quiz/?room=R1"},
+		{name: "nested trailing slash", prefix: "/app/quiz/", want: "https://quiz.example.com/app/quiz/?room=R1"},
+		{name: "no leading slash rejected", prefix: "quiz", want: "https://quiz.example.com/?room=R1"},
+		{name: "double slash rejected", prefix: "//evil.com", want: "https://quiz.example.com/?room=R1"},
+		{name: "dotdot rejected", prefix: "/quiz/../admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "query char rejected", prefix: "/quiz?a=b", want: "https://quiz.example.com/?room=R1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/R1/qr", nil)
+			req.Host = "quiz.example.com"
+			req.Header.Set("X-Forwarded-Prefix", tc.prefix)
+			if got := JoinURL(req, "", "R1"); got != tc.want {
+				t.Fatalf("JoinURL(prefix=%q) = %q, want %q", tc.prefix, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandlerPNG404AndETagCaching(t *testing.T) {
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/rooms/{code}/qr", Handler(hub, ""))
+
+	// 1. Unknown room -> 404.
+	notFoundReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/NOPE99/qr", nil)
+	notFoundRec := httptest.NewRecorder()
+	mux.ServeHTTP(notFoundRec, notFoundReq)
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("unknown room status = %d, want 404", notFoundRec.Code)
+	}
+
+	// 2. Existing room -> 200 OK with PNG magic bytes, ETag, Cache-Control, and Vary.
+	req := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/"+room.Code+"/qr", nil)
+	req.Host = "quiz.example.com"
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid room status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("Content-Type = %q, want image/png", ct)
+	}
+	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	if !bytes.HasPrefix(rec.Body.Bytes(), pngMagic) {
+		t.Fatalf("response body does not start with PNG magic bytes")
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) {
+		t.Fatalf("unexpected ETag header: %q", etag)
+	}
+	if vary := rec.Header().Get("Vary"); !strings.Contains(vary, "X-Forwarded-Prefix") {
+		t.Fatalf("Vary header missing X-Forwarded-Prefix: %q", vary)
+	}
+
+	// 3. Matching If-None-Match -> 304 Not Modified with empty body.
+	for _, inm := range []string{etag, "W/" + etag, `"other", ` + etag, "*"} {
+		condReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/"+room.Code+"/qr", nil)
+		condReq.Host = "quiz.example.com"
+		condReq.Header.Set("If-None-Match", inm)
+		condRec := httptest.NewRecorder()
+		mux.ServeHTTP(condRec, condReq)
+		if condRec.Code != http.StatusNotModified {
+			t.Fatalf("If-None-Match=%q status = %d, want 304", inm, condRec.Code)
+		}
+		if condRec.Body.Len() != 0 {
+			t.Fatalf("If-None-Match=%q body len = %d, want 0", inm, condRec.Body.Len())
+		}
+		if condRec.Header().Get("ETag") != etag {
+			t.Fatalf("304 ETag = %q, want %q", condRec.Header().Get("ETag"), etag)
+		}
+	}
+
+	// 4. Different X-Forwarded-Prefix yields a different ETag and returns 200 OK even with old If-None-Match.
+	prefReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/"+room.Code+"/qr", nil)
+	prefReq.Host = "quiz.example.com"
+	prefReq.Header.Set("X-Forwarded-Prefix", "/sub")
+	prefReq.Header.Set("If-None-Match", etag)
+	prefRec := httptest.NewRecorder()
+	mux.ServeHTTP(prefRec, prefReq)
+	if prefRec.Code != http.StatusOK {
+		t.Fatalf("changed prefix with old ETag status = %d, want 200", prefRec.Code)
+	}
+	if prefRec.Header().Get("ETag") == etag {
+		t.Fatalf("expected different ETag when X-Forwarded-Prefix changes")
 	}
 }

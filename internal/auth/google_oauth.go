@@ -19,12 +19,14 @@ import (
 )
 
 const (
-	GoogleOAuthCookieName = "sq_google_oauth"
-	oauthStateCookieName  = "sq_oauth_state"
-	DefaultGoogleAuthURL  = "https://accounts.google.com/o/oauth2/v2/auth"
-	DefaultGoogleTokenURL = "https://oauth2.googleapis.com/token"
-	DefaultGoogleUserURL  = "https://openidconnect.googleapis.com/v1/userinfo"
-	GoogleSheetsScope     = "openid email https://www.googleapis.com/auth/spreadsheets.readonly"
+	GoogleOAuthCookieName  = "sq_google_oauth"
+	oauthStateCookieName   = "sq_oauth_state"
+	oauthStateTTL          = 10 * time.Minute
+	DefaultGoogleAuthURL   = "https://accounts.google.com/o/oauth2/v2/auth"
+	DefaultGoogleTokenURL  = "https://oauth2.googleapis.com/token"
+	DefaultGoogleUserURL   = "https://openidconnect.googleapis.com/v1/userinfo"
+	DefaultGoogleRevokeURL = "https://oauth2.googleapis.com/revoke"
+	GoogleSheetsScope      = "openid email https://www.googleapis.com/auth/spreadsheets.readonly"
 )
 
 // GoogleOAuthConfig configures OAuth 2.0 authorization code flow for reading a host's Google Sheets.
@@ -36,6 +38,7 @@ type GoogleOAuthConfig struct {
 	AuthURL       string
 	TokenURL      string
 	UserInfoURL   string
+	RevokeURL     string
 	CookieKey     []byte
 }
 
@@ -48,8 +51,10 @@ type GoogleOAuthSession struct {
 
 type oauthStatePayload struct {
 	State         string `json:"state"`
+	CodeVerifier  string `json:"code_verifier"`
 	ExpectedEmail string `json:"expected_email,omitempty"`
 	ReturnTo      string `json:"return_to"`
+	ExpiresAt     int64  `json:"expires_at"`
 }
 
 // GoogleOAuth handles per-host Google OAuth login and AES-GCM encrypted cookie storage.
@@ -57,6 +62,7 @@ type GoogleOAuth struct {
 	cfg        GoogleOAuthConfig
 	aead       cipher.AEAD
 	httpClient *http.Client
+	now        func() time.Time
 }
 
 // NewGoogleOAuth constructs a GoogleOAuth manager.
@@ -70,15 +76,19 @@ func NewGoogleOAuth(cfg GoogleOAuthConfig) (*GoogleOAuth, error) {
 	if strings.TrimSpace(cfg.UserInfoURL) == "" {
 		cfg.UserInfoURL = DefaultGoogleUserURL
 	}
-	var key [32]byte
+	if strings.TrimSpace(cfg.RevokeURL) == "" {
+		cfg.RevokeURL = DefaultGoogleRevokeURL
+	}
+	var key []byte
 	if len(cfg.CookieKey) > 0 {
-		key = sha256.Sum256(cfg.CookieKey)
+		key = DeriveSubkey(cfg.CookieKey, subkeyLabelOAuthAESGCM)
 	} else {
-		if _, err := rand.Read(key[:]); err != nil {
+		key = make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
 			return nil, fmt.Errorf("generate oauth cookie key: %w", err)
 		}
 	}
-	block, err := aes.NewCipher(key[:])
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +100,7 @@ func NewGoogleOAuth(cfg GoogleOAuthConfig) (*GoogleOAuth, error) {
 		cfg:        cfg,
 		aead:       aead,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
+		now:        time.Now,
 	}, nil
 }
 
@@ -108,7 +119,7 @@ func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
 	if err := g.openJSON(c.Value, &sess); err != nil {
 		return nil, false
 	}
-	if sess.AccessToken == "" || sess.ExpiresAt <= time.Now().UTC().Unix()+30 {
+	if sess.AccessToken == "" || sess.ExpiresAt <= g.now().UTC().Unix()+30 {
 		return nil, false
 	}
 	return &sess, true
@@ -154,11 +165,21 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 			http.Error(w, "failed to generate state", http.StatusInternalServerError)
 			return
 		}
+		codeVerifier, err := randomURLToken(32)
+		if err != nil {
+			http.Error(w, "failed to generate pkce verifier", http.StatusInternalServerError)
+			return
+		}
+		challengeSum := sha256.Sum256([]byte(codeVerifier))
+		codeChallenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
+
 		returnTo := sanitizeReturnTo(r.URL.Query().Get("return_to"))
 		sealedState, err := g.sealJSON(oauthStatePayload{
 			State:         stateTok,
+			CodeVerifier:  codeVerifier,
 			ExpectedEmail: expectedEmail,
 			ReturnTo:      returnTo,
+			ExpiresAt:     g.now().UTC().Add(oauthStateTTL).Unix(),
 		})
 		if err != nil {
 			http.Error(w, "failed to seal state", http.StatusInternalServerError)
@@ -169,7 +190,7 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 			Name:     oauthStateCookieName,
 			Value:    sealedState,
 			Path:     "/",
-			MaxAge:   600,
+			MaxAge:   int(oauthStateTTL.Seconds()),
 			HttpOnly: true,
 			SameSite: http.SameSiteLaxMode,
 			Secure:   IsHTTPS(r),
@@ -186,6 +207,8 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 		q.Set("response_type", "code")
 		q.Set("scope", GoogleSheetsScope)
 		q.Set("state", stateTok)
+		q.Set("code_challenge", codeChallenge)
+		q.Set("code_challenge_method", "S256")
 		q.Set("include_granted_scopes", "true")
 		if expectedEmail != "" {
 			q.Set("login_hint", expectedEmail)
@@ -225,6 +248,14 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			return
 		}
 		returnTo := sanitizeReturnTo(savedState.ReturnTo)
+		if savedState.ExpiresAt <= g.now().UTC().Unix() {
+			http.Redirect(w, r, returnTo+"?oauth_error=state_expired", http.StatusFound)
+			return
+		}
+		if strings.TrimSpace(savedState.CodeVerifier) == "" {
+			http.Redirect(w, r, returnTo+"?oauth_error=invalid_state", http.StatusFound)
+			return
+		}
 
 		if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
 			http.Redirect(w, r, returnTo+"?oauth_error="+url.QueryEscape(errParam), http.StatusFound)
@@ -261,7 +292,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			return
 		}
 
-		tok, err := g.exchangeCode(r.Context(), code, g.redirectURL(r))
+		tok, err := g.exchangeCode(r.Context(), code, g.redirectURL(r), savedState.CodeVerifier)
 		if err != nil {
 			http.Redirect(w, r, returnTo+"?oauth_error=token_exchange_failed", http.StatusFound)
 			return
@@ -284,7 +315,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 		if ttl <= 60 {
 			ttl = 3600
 		}
-		expiresAt := time.Now().UTC().Add(time.Duration(ttl) * time.Second).Unix()
+		expiresAt := g.now().UTC().Add(time.Duration(ttl) * time.Second).Unix()
 		sealedSess, err := g.sealJSON(GoogleOAuthSession{
 			Email:       email,
 			AccessToken: tok.AccessToken,
@@ -308,14 +339,49 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 	}
 }
 
-// HandleDisconnect clears the Google OAuth session cookie.
+// HandleDisconnect revokes the Google OAuth access token (best-effort) and clears the session cookie.
 func (g *GoogleOAuth) HandleDisconnect() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var accessToken string
+		if c, err := r.Cookie(GoogleOAuthCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+			var sess GoogleOAuthSession
+			if err := g.openJSON(c.Value, &sess); err == nil && strings.TrimSpace(sess.AccessToken) != "" {
+				accessToken = sess.AccessToken
+			}
+		}
 		g.ClearSession(w, r)
+		if accessToken != "" {
+			revokeCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			_ = g.revokeToken(revokeCtx, accessToken)
+			cancel()
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{"connected": false})
 	}
+}
+
+func (g *GoogleOAuth) revokeToken(ctx context.Context, token string) error {
+	if strings.TrimSpace(token) == "" || strings.TrimSpace(g.cfg.RevokeURL) == "" {
+		return nil
+	}
+	form := url.Values{}
+	form.Set("token", token)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.cfg.RevokeURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("oauth revoke status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 type tokenResponse struct {
@@ -324,13 +390,14 @@ type tokenResponse struct {
 	TokenType   string `json:"token_type"`
 }
 
-func (g *GoogleOAuth) exchangeCode(ctx context.Context, code, redirectURI string) (tokenResponse, error) {
+func (g *GoogleOAuth) exchangeCode(ctx context.Context, code, redirectURI, codeVerifier string) (tokenResponse, error) {
 	form := url.Values{}
 	form.Set("code", code)
 	form.Set("client_id", g.cfg.ClientID)
 	form.Set("client_secret", g.cfg.ClientSecret)
 	form.Set("redirect_uri", redirectURI)
 	form.Set("grant_type", "authorization_code")
+	form.Set("code_verifier", codeVerifier)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -374,10 +441,14 @@ func (g *GoogleOAuth) fetchUserEmail(ctx context.Context, accessToken string) (s
 		return "", fmt.Errorf("userinfo status %d", resp.StatusCode)
 	}
 	var info struct {
-		Email string `json:"email"`
+		Email         string `json:"email"`
+		EmailVerified bool   `json:"email_verified"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&info); err != nil {
 		return "", err
+	}
+	if !info.EmailVerified {
+		return "", errors.New("google account email is not verified")
 	}
 	return strings.ToLower(strings.TrimSpace(info.Email)), nil
 }
