@@ -985,8 +985,8 @@ html[data-season="christmas"] .edition-pill {
   }
 
   .icon-btn {
-    width: 32px;
-    height: 32px;
+    width: 44px;
+    height: 44px;
   }
 
   .chip-btn {
@@ -1038,7 +1038,6 @@ html[data-season="christmas"] .edition-pill {
   transform: scaleX(1);
   will-change: transform;
   background: linear-gradient(90deg, var(--accent), var(--gold), var(--primary));
-  transition: transform 0.1s linear;
 }
 
 .timer-fill.urgent {
