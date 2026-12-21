@@ -32,8 +32,8 @@
       <div class="iap-pill hidden" id="iap-admin-badge"></div>
 
       <div class="lang-switch" role="group" aria-label="Language">
-        <button type="button" class="chip-btn" id="lang-fr" data-lang="fr">FR</button>
-        <button type="button" class="chip-btn" id="lang-en" data-lang="en">EN</button>
+        <button type="button" class="chip-btn" id="lang-fr" data-lang="fr" aria-pressed="false">FR</button>
+        <button type="button" class="chip-btn" id="lang-en" data-lang="en" aria-pressed="false">EN</button>
       </div>
 
       <button type="button" class="icon-btn" id="sound-toggle" title="Toggle sound"></button>
@@ -120,24 +120,25 @@
     </section>
 
     <!-- HOST PROJECTOR VIEW -->
-    <section id="view-host" class="view hidden" aria-live="polite"></section>
+    <section id="view-host" class="view hidden"></section>
 
     <!-- PLAYER MOBILE CONTROLLER VIEW -->
-    <section id="view-player" class="view hidden" aria-live="polite"></section>
+    <section id="view-player" class="view hidden"></section>
+    <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   </main>
 
   <footer class="site-footer" role="contentinfo">
     <p>
       SheetQuiz — Open-Source Live Quiz Engine &middot;
       <a href="https://github.com/jpaquay/sheetquiz" target="_blank" rel="noopener noreferrer" class="footer-link">GitHub</a> &middot;
-      <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer" class="footer-link">CC BY-SA 4.0</a> &middot;
+      <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" rel="noopener noreferrer" class="footer-link">CC BY-NC-SA 4.0</a> &middot;
       <button type="button" id="privacy-open-btn" class="footer-consent-btn" data-i18n="privacy_btn">🔒 Privacy</button><span class="footer-consent-wrap hidden" id="footer-consent-wrap"> &middot; <button type="button" data-nd-consent class="footer-consent-btn" data-i18n="cookie_btn" aria-expanded="false">🍪 Cookies</button></span>
     </p>
   </footer>
 
   <dialog id="privacy-dialog" class="privacy-dialog" closedby="any" aria-labelledby="privacy-dialog-title">
     <div class="privacy-dialog-head">
-      <h1 id="privacy-dialog-title" class="privacy-dialog-title" data-i18n="privacy_title">Privacy &amp; Data — Zero Retention</h1>
+      <h2 id="privacy-dialog-title" class="privacy-dialog-title" data-i18n="privacy_title">Privacy &amp; Data — Zero Retention</h2>
       <form method="dialog">
         <button type="submit" class="icon-btn privacy-close-icon" id="privacy-close-x" aria-label="Close privacy note">✕</button>
       </form>

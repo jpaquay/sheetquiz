@@ -44,7 +44,7 @@
   const hostGuide = document.getElementById('host-guide');
   const hostCardTitle = document.getElementById('host-card-title');
 
-  const isHostRoute = window.location.pathname === '/host' || window.location.pathname === '/host/';
+  const isHostRoute = /(?:^|\/)host\/?$/.test(window.location.pathname);
   const hasRoomQuery = new URLSearchParams(window.location.search).has('room');
 
   let hostState = null;
@@ -553,8 +553,14 @@
       handleServerMessage(msg);
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (ev) => {
       if (ws !== socket || !roomCode) return;
+      if (ev && (ev.code === 4001 || ev.code === 4004 || ev.code === 1008)) {
+        wsConnState = 'offline';
+        roomCode = '';
+        if (hostState) renderHost();
+        return;
+      }
       wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
       if (hostState) renderHost();
       reconnectTimer = setTimeout(connectWS, reconnectDelay);
@@ -1432,7 +1438,7 @@
   });
 
   function reconnectHostIfNeeded() {
-    if (roomCode && (!ws || ws.readyState !== WebSocket.OPEN)) {
+    if (roomCode && (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING))) {
       reconnectDelay = 500;
       connectWS();
     }
