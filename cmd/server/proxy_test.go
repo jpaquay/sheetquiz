@@ -674,7 +674,7 @@ func TestAnalyticsInjectionAndCSP(t *testing.T) {
 		for _, want := range []string{
 			`<meta name="sq-ga-id" content="G-EXAMPLETAG1">`,
 			`<meta name="sq-ga-domain" content="example.com">`,
-			`<script defer src="./analytics.js"></script>`,
+			`<script defer src="./analytics.js?v=` + assetHashes["analytics.js"] + `"></script>`,
 			`data-nd-consent`,
 			`id="privacy-dialog"`,
 			`id="privacy-open-btn"`,
