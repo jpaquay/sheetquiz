@@ -147,7 +147,7 @@
 
   function resolvePageContext() {
     const p = window.location.pathname;
-    if (p === '/host' || p === '/host/') return 'host';
+    if (/(?:^|\/)host\/?$/.test(p)) return 'host';
     if (hasRoomParam) return 'player';
     return 'app';
   }
@@ -384,14 +384,14 @@
     syncTriggerAria(false);
 
     const stored = getCookie(CONSENT_COOKIE);
-    if (stored === 'denied') {
-      window[`ga-disable-${gaId}`] = true;
+    if (stored === 'granted') {
+      bootGtag();
       return;
     }
-    if (stored !== 'granted') {
-      setCookie(CONSENT_COOKIE, 'granted', CONSENT_DAYS);
+    window[`ga-disable-${gaId}`] = true;
+    if (stored !== 'denied') {
+      setCookie(CONSENT_COOKIE, 'denied', CONSENT_DAYS);
     }
-    bootGtag();
   }
 
   document.addEventListener('click', (e) => {

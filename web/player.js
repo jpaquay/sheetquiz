@@ -162,15 +162,32 @@
         }
         renderPlayer();
       } else if (msg.type === 'ANSWER_ACK') {
+        if (msg.accepted === false) {
+          localLockedRound = -1;
+          localLockedChoice = -1;
+          localLockedText = '';
+          const msgText = t('answer_rejected');
+          if (typeof SQ.toast === 'function') SQ.toast(msgText, true);
+          try { if (navigator.vibrate) navigator.vibrate([40, 30, 40]); } catch (_) {}
+          renderPlayer();
+          return;
+        }
         localLockedRound = msg.question_index;
         localLockedChoice = msg.choice;
         localLockedText = msg.text || '';
+        try { if (navigator.vibrate) navigator.vibrate(20); } catch (_) {}
         renderPlayer();
       }
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (ev) => {
       if (ws !== socket || !roomCode) return;
+      if (ev && (ev.code === 4001 || ev.code === 4004 || ev.code === 1008)) {
+        wsConnState = 'offline';
+        roomCode = '';
+        if (playerState) renderPlayer();
+        return;
+      }
       wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
       if (playerState) renderPlayer();
       reconnectTimer = setTimeout(connectWS, reconnectDelay);
@@ -484,7 +501,7 @@
   }
 
   function reconnectPlayerIfNeeded() {
-    if (roomCode && (!ws || ws.readyState !== WebSocket.OPEN)) {
+    if (roomCode && (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING))) {
       reconnectDelay = 500;
       connectWS();
     }
@@ -513,7 +530,17 @@
   window.addEventListener('sq:langchange', () => {
     renderPreview();
     if (!playerView.classList.contains('hidden')) {
+      const existingInput = document.getElementById('player-open-input');
+      const savedDraft = existingInput ? existingInput.value : '';
+      const hadFocus = existingInput && document.activeElement === existingInput;
       renderPlayer();
+      if (savedDraft) {
+        const nextInput = document.getElementById('player-open-input');
+        if (nextInput) {
+          nextInput.value = savedDraft;
+          if (hadFocus) nextInput.focus();
+        }
+      }
     }
   });
 

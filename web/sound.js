@@ -14,7 +14,7 @@
     if (!ctx) {
       ctx = new AudioCtx();
     }
-    if (ctx.state === 'suspended') {
+    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
       ctx.resume().catch(() => {});
     }
     return ctx;

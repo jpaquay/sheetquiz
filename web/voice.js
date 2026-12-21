@@ -48,8 +48,46 @@
   let activeTurnFallback = null;
   let utteranceEpoch = 0;
   let initPromise = null;
+  let emitThrottleTimer = 0;
+  let lastEmitTs = 0;
+  let turnStartTimer = 0;
+
+  function clearTurnStartTimer() {
+    if (turnStartTimer) {
+      clearTimeout(turnStartTimer);
+      turnStartTimer = 0;
+    }
+  }
+
+  function armTurnStartTimer() {
+    clearTurnStartTimer();
+    turnStartTimer = setTimeout(() => {
+      turnStartTimer = 0;
+      if (liveState === 'connecting' && activeSources.size === 0) {
+        liveState = 'idle';
+        emitState();
+      }
+    }, 12000);
+  }
+
+  function emitStateThrottled() {
+    const now = Date.now();
+    if (now - lastEmitTs >= 120) {
+      lastEmitTs = now;
+      emitState();
+      return;
+    }
+    if (!emitThrottleTimer) {
+      emitThrottleTimer = setTimeout(() => {
+        emitThrottleTimer = 0;
+        lastEmitTs = Date.now();
+        emitState();
+      }, 120);
+    }
+  }
 
   function emitState() {
+    lastEmitTs = Date.now();
     window.dispatchEvent(new CustomEvent('sq:voicestate', {
       detail: {
         enabled,
@@ -293,9 +331,10 @@
         if (ev.data instanceof ArrayBuffer) {
           if (!enabled || !acceptingAudio) return;
           receivedAudioForTurn = true;
+          clearTurnStartTimer();
           liveState = 'speaking';
           schedulePCM(ev.data);
-          emitState();
+          emitStateThrottled();
           return;
         }
         let msg;
@@ -311,9 +350,11 @@
             if (msg.state === 'connecting') {
               if (acceptingAudio || activeTurnFallback) {
                 liveState = 'connecting';
+                armTurnStartTimer();
                 emitState();
               }
             } else if (msg.state === 'idle' && activeSources.size === 0 && !activeTurnFallback && liveState !== 'error') {
+              clearTurnStartTimer();
               liveState = 'idle';
               emitState();
             }
