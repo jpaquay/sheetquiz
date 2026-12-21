@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -143,14 +149,31 @@ func loadConfig() config {
 			APIKey:   strings.TrimSpace(os.Getenv("GOOGLE_PICKER_API_KEY")),
 			AppID:    strings.TrimSpace(os.Getenv("GOOGLE_PICKER_APP_ID")),
 		},
-		gaMeasurementID:   parseGAMeasurementID(os.Getenv("GA_MEASUREMENT_ID")),
-		gaCookieDomain:    parseGACookieDomain(os.Getenv("GA_COOKIE_DOMAIN")),
-		voice:             voice.ConfigFromEnv(),
+		gaMeasurementID: parseGAMeasurementID(os.Getenv("GA_MEASUREMENT_ID")),
+		gaCookieDomain:  parseGACookieDomain(os.Getenv("GA_COOKIE_DOMAIN")),
+		voice:           voice.ConfigFromEnv(),
+	}
+}
+
+func warnIfEmptySessionSecret(secret string) {
+	if strings.TrimSpace(secret) == "" {
+		log.Printf("WARN: SESSION_SECRET is empty; using ephemeral random signing key (sessions and proxy auth will not persist across restarts or replicas)")
+	}
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 }
 
 func main() {
 	cfg := loadConfig()
+	warnIfEmptySessionSecret(cfg.sessionSecret)
 	signer, err := auth.NewSigner(cfg.sessionSecret)
 	if err != nil {
 		log.Fatalf("init signer: %v", err)
@@ -184,8 +207,7 @@ func main() {
 		if err != nil || targetURL.Scheme == "" || targetURL.Host == "" {
 			log.Fatalf("invalid HOST_PROXY_TARGET %q", cfg.hostProxyTarget)
 		}
-		mux.Handle("/", newHostProxyHandler(targetURL, iapVerifier, signer.KeyMaterial()))
-		handler = securityHeadersMiddleware(buildContentSecurityPolicy(cfg.gaMeasurementID != "", cfg.picker.Enabled()), mux)
+		handler = buildHostProxyHandler(mux, targetURL, iapVerifier, signer.KeyMaterial(), buildContentSecurityPolicy(cfg.gaMeasurementID != "", cfg.picker.Enabled()))
 	} else {
 		googleOAuth, err := auth.NewGoogleOAuth(auth.GoogleOAuthConfig{
 			ClientID:      cfg.googleClientID,
@@ -208,11 +230,7 @@ func main() {
 		handler = buildAppHandler(mux, hub, signer, iapVerifier, googleOAuth, voiceService, cfg.publicBaseURL, cfg.hostBaseURL, origins, cfg.gaMeasurementID, cfg.gaCookieDomain, cfg.picker)
 	}
 
-	srv := &http.Server{
-		Addr:              ":" + cfg.port,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := newHTTPServer(":"+cfg.port, handler)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -252,6 +270,10 @@ func buildAppHandler(
 	}
 	createLimiter := newIPRateLimiter(10, time.Minute)
 	joinLimiter := newIPRateLimiter(30, time.Minute)
+	roomInfoLimiter := newIPRateLimiter(60, time.Minute)
+	qrLimiter := newIPRateLimiter(30, time.Minute)
+	exportLimiter := newIPRateLimiter(20, time.Minute)
+	oauthLimiter := newIPRateLimiter(20, time.Minute)
 
 	cleanGAID := validGAMeasurementID(gaMeasurementID)
 	cleanGADomain := validGACookieDomain(gaCookieDomain)
@@ -259,27 +281,42 @@ func buildAppHandler(
 	mux.HandleFunc("GET /{$}", indexHandler)
 	mux.HandleFunc("GET /index.html", indexHandler)
 	mux.HandleFunc("GET /host", indexHandler)
-	mux.HandleFunc("GET /host/", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/host", http.StatusMovedPermanently)
-	})
+	mux.HandleFunc("GET /host/", handleHostTrailingSlashRedirect)
 	mux.HandleFunc("GET /api/auth/me", handleAuthMe(iapVerifier, googleOAuth, pickerCfg, hostBaseURL))
 	if googleOAuth != nil {
-		mux.HandleFunc("GET /api/oauth/google/start", googleOAuth.HandleStart(iapVerifier))
-		mux.HandleFunc("GET /api/oauth/google/callback", googleOAuth.HandleCallback(iapVerifier))
-		mux.Handle("POST /api/oauth/google/disconnect", csrfOriginGuard(wsOrigins, googleOAuth.HandleDisconnect()))
+		mux.Handle("GET /api/oauth/google/start", rateLimitMiddleware(oauthLimiter, googleOAuth.HandleStart(iapVerifier)))
+		mux.Handle("GET /api/oauth/google/callback", rateLimitMiddleware(oauthLimiter, googleOAuth.HandleCallback(iapVerifier)))
+		mux.Handle("POST /api/oauth/google/disconnect", csrfOriginGuard(wsOrigins, rateLimitMiddleware(oauthLimiter, googleOAuth.HandleDisconnect())))
 	}
 	if voiceService != nil {
 		mux.HandleFunc("GET /api/voice/status", voiceService.HandleStatus)
 		mux.HandleFunc("GET /ws/voice", voiceService.HandleWS(hub, signer))
 	}
 	mux.Handle("POST /api/rooms", csrfOriginGuard(wsOrigins, rateLimitMiddleware(createLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, pickerCfg, publicBaseURL))))
-	mux.HandleFunc("GET /api/rooms/{code}", handleGetRoom(hub))
-	mux.HandleFunc("GET /api/rooms/{code}/qr", qr.Handler(hub, publicBaseURL))
+	mux.Handle("GET /api/rooms/{code}", rateLimitMiddleware(roomInfoLimiter, handleGetRoom(hub)))
+	mux.Handle("GET /api/rooms/{code}/qr", rateLimitMiddleware(qrLimiter, qr.Handler(hub, publicBaseURL)))
+	mux.Handle("GET /api/rooms/{code}/export.csv", rateLimitMiddleware(exportLimiter, handleExportRoomCSV(hub, signer)))
 	mux.Handle("POST /api/rooms/{code}/join", rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer)))
 	mux.HandleFunc("GET /ws", handleWS(hub, signer, wsOrigins))
 	mux.Handle("GET /", http.FileServerFS(web.Assets))
 
 	return securityHeadersMiddleware(buildContentSecurityPolicy(cleanGAID != "", pickerCfg.Enabled()), cacheControlMiddleware(gzipMiddleware(mux)))
+}
+
+func handleHostTrailingSlashRedirect(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/host/")
+	up := 1 + strings.Count(rest, "/")
+	target := strings.Repeat("../", up) + "host"
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusMovedPermanently)
+}
+
+func buildHostProxyHandler(mux *http.ServeMux, targetURL *url.URL, iapVerifier *auth.IAPVerifier, proxySecret []byte, csp string) http.Handler {
+	mux.Handle("/", newHostProxyHandler(targetURL, iapVerifier, proxySecret))
+	return securityHeadersMiddleware(csp, mux)
 }
 
 func allowedOriginPatterns(publicBaseURL, hostBaseURL, extraOrigins string) []string {
@@ -326,32 +363,68 @@ func handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 const analyticsPlaceholder = "<!-- __SQ_ANALYTICS__ -->"
 
+var (
+	assetHashes      = computeAssetHashes(web.Assets)
+	localAssetAttrRe = regexp.MustCompile(`((?:src|href)="\./)([^"?#]+)(")`)
+)
+
+func computeAssetHashes(assets fs.FS) map[string]string {
+	hashes := make(map[string]string)
+	_ = fs.WalkDir(assets, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || name == "index.html" {
+			return nil
+		}
+		data, err := fs.ReadFile(assets, name)
+		if err != nil {
+			return nil
+		}
+		sum := sha256.Sum256(data)
+		hashes[name] = hex.EncodeToString(sum[:6])
+		return nil
+	})
+	return hashes
+}
+
+func rewriteAssetURLs(html string, hashes map[string]string) string {
+	return localAssetAttrRe.ReplaceAllStringFunc(html, func(match string) string {
+		parts := localAssetAttrRe.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return match
+		}
+		if h, ok := hashes[parts[2]]; ok && h != "" {
+			return parts[1] + parts[2] + "?v=" + h + parts[3]
+		}
+		return match
+	})
+}
+
 func renderIndexHTML(gaID, gaCookieDomain string) []byte {
 	raw, err := fs.ReadFile(web.Assets, "index.html")
 	if err != nil {
 		log.Fatalf("read embedded index.html: %v", err)
 	}
 	html := string(raw)
-	if !strings.Contains(html, analyticsPlaceholder) {
-		return raw
+	if strings.Contains(html, analyticsPlaceholder) {
+		cleanID := validGAMeasurementID(gaID)
+		if cleanID == "" {
+			html = strings.ReplaceAll(html, analyticsPlaceholder, "")
+		} else {
+			var snippet strings.Builder
+			snippet.WriteString(`<meta name="sq-ga-id" content="`)
+			snippet.WriteString(cleanID)
+			snippet.WriteString(`">`)
+			if cleanDomain := validGACookieDomain(gaCookieDomain); cleanDomain != "" {
+				snippet.WriteString("\n  ")
+				snippet.WriteString(`<meta name="sq-ga-domain" content="`)
+				snippet.WriteString(cleanDomain)
+				snippet.WriteString(`">`)
+			}
+			snippet.WriteString("\n  ")
+			snippet.WriteString(`<script defer src="./analytics.js"></script>`)
+			html = strings.ReplaceAll(html, analyticsPlaceholder, snippet.String())
+		}
 	}
-	cleanID := validGAMeasurementID(gaID)
-	if cleanID == "" {
-		return []byte(strings.ReplaceAll(html, analyticsPlaceholder, ""))
-	}
-	var snippet strings.Builder
-	snippet.WriteString(`<meta name="sq-ga-id" content="`)
-	snippet.WriteString(cleanID)
-	snippet.WriteString(`">`)
-	if cleanDomain := validGACookieDomain(gaCookieDomain); cleanDomain != "" {
-		snippet.WriteString("\n  ")
-		snippet.WriteString(`<meta name="sq-ga-domain" content="`)
-		snippet.WriteString(cleanDomain)
-		snippet.WriteString(`">`)
-	}
-	snippet.WriteString("\n  ")
-	snippet.WriteString(`<script defer src="./analytics.js"></script>`)
-	return []byte(strings.ReplaceAll(html, analyticsPlaceholder, snippet.String()))
+	return []byte(rewriteAssetURLs(html, assetHashes))
 }
 
 func handleIndexPage(indexHTML []byte) http.HandlerFunc {
@@ -503,6 +576,118 @@ func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker p
 	}
 }
 
+const maxCreateRoomBodyBytes = sheets.MaxCSVBytes + (256 << 10)
+
+type createRoomRequest struct {
+	SheetURL          string `json:"sheet_url"`
+	Demo              bool   `json:"demo"`
+	Lang              string `json:"lang"`
+	GoogleAccessToken string `json:"google_access_token"`
+	QuestionsCSV      string `json:"questions_csv"`
+	CSV               string `json:"csv"`
+	MetaCSV           string `json:"meta_csv"`
+	Title             string `json:"title"`
+	ScoringMode       string `json:"scoring_mode"`
+	DefaultTimeSec    int    `json:"default_time_sec"`
+}
+
+func parseCreateRoomMultipart(w http.ResponseWriter, r *http.Request) (createRoomRequest, int, error) {
+	var req createRoomRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxCreateRoomBodyBytes)
+	if err := r.ParseMultipartForm(sheets.MaxCSVBytes); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return req, http.StatusRequestEntityTooLarge, errors.New("uploaded CSV exceeds 2 MiB size limit")
+		}
+		return req, http.StatusBadRequest, errors.New("invalid multipart form body")
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	readPart := func(names ...string) (string, int, error) {
+		for _, name := range names {
+			f, _, err := r.FormFile(name)
+			if err == nil {
+				defer f.Close()
+				data, rerr := io.ReadAll(io.LimitReader(f, sheets.MaxCSVBytes+1))
+				if rerr != nil {
+					return "", http.StatusBadRequest, errors.New("failed to read uploaded CSV file")
+				}
+				if int64(len(data)) > sheets.MaxCSVBytes {
+					return "", http.StatusRequestEntityTooLarge, sheets.ErrCSVTooLarge
+				}
+				return string(data), 0, nil
+			}
+			if !errors.Is(err, http.ErrMissingFile) {
+				return "", http.StatusBadRequest, errors.New("invalid uploaded file field")
+			}
+		}
+		for _, name := range names {
+			if val := r.FormValue(name); strings.TrimSpace(val) != "" {
+				if int64(len(val)) > sheets.MaxCSVBytes {
+					return "", http.StatusRequestEntityTooLarge, sheets.ErrCSVTooLarge
+				}
+				return val, 0, nil
+			}
+		}
+		return "", 0, nil
+	}
+
+	qCSV, status, err := readPart("questions", "questions_csv", "file", "csv")
+	if err != nil {
+		return req, status, err
+	}
+	mCSV, status, err := readPart("meta", "meta_csv")
+	if err != nil {
+		return req, status, err
+	}
+
+	req.QuestionsCSV = qCSV
+	req.MetaCSV = mCSV
+	req.Title = strings.TrimSpace(r.FormValue("title"))
+	req.ScoringMode = strings.TrimSpace(r.FormValue("scoring_mode"))
+	if rawTime := strings.TrimSpace(r.FormValue("default_time_sec")); rawTime != "" {
+		v, err := strconv.Atoi(rawTime)
+		if err != nil {
+			return req, http.StatusUnprocessableEntity, fmt.Errorf("Meta default_time_sec %q must be an integer between 5 and 300", rawTime)
+		}
+		req.DefaultTimeSec = v
+	}
+	req.SheetURL = strings.TrimSpace(r.FormValue("sheet_url"))
+	req.Lang = strings.TrimSpace(r.FormValue("lang"))
+	req.GoogleAccessToken = strings.TrimSpace(r.FormValue("google_access_token"))
+	req.Demo, _ = strconv.ParseBool(strings.TrimSpace(r.FormValue("demo")))
+	return req, 0, nil
+}
+
+func synthesizeMetaCSV(title, scoringMode string, defaultTimeSec int) (string, error) {
+	if strings.TrimSpace(title) == "" && strings.TrimSpace(scoringMode) == "" && defaultTimeSec == 0 {
+		return "", nil
+	}
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	headers := []string{"title", "default_time_sec", "scoring_mode"}
+	timeStr := ""
+	if defaultTimeSec != 0 {
+		timeStr = strconv.Itoa(defaultTimeSec)
+	}
+	row := []string{strings.TrimSpace(title), timeStr, strings.TrimSpace(scoringMode)}
+	if err := w.Write(headers); err != nil {
+		return "", err
+	}
+	if err := w.Write(row); err != nil {
+		return "", err
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
 func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker pickerConfig, publicBaseURL string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if iap.Required() {
@@ -516,15 +701,28 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 			}
 		}
 
-		var req struct {
-			SheetURL          string `json:"sheet_url"`
-			Demo              bool   `json:"demo"`
-			Lang              string `json:"lang"`
-			GoogleAccessToken string `json:"google_access_token"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON request body")
-			return
+		var req createRoomRequest
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			parsed, status, err := parseCreateRoomMultipart(w, r)
+			if err != nil {
+				writeError(w, status, err.Error())
+				return
+			}
+			req = parsed
+		} else {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCreateRoomBodyBytes)).Decode(&req); err != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds size limit")
+					return
+				}
+				writeError(w, http.StatusBadRequest, "invalid JSON request body")
+				return
+			}
+			if req.QuestionsCSV == "" && req.CSV != "" {
+				req.QuestionsCSV = req.CSV
+			}
 		}
 
 		var (
@@ -533,9 +731,27 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 		)
 		if req.Demo {
 			spec = sheets.DemoQuizForLang(req.Lang)
+		} else if strings.TrimSpace(req.QuestionsCSV) != "" {
+			metaCSV := req.MetaCSV
+			if strings.TrimSpace(metaCSV) == "" {
+				metaCSV, err = synthesizeMetaCSV(req.Title, req.ScoringMode, req.DefaultTimeSec)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "failed to prepare quiz metadata")
+					return
+				}
+			}
+			spec, err = sheets.ParseCSV("local-csv", strings.NewReader(metaCSV), strings.NewReader(req.QuestionsCSV))
+			if err != nil {
+				status := http.StatusUnprocessableEntity
+				if errors.Is(err, sheets.ErrCSVTooLarge) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				writeError(w, status, err.Error())
+				return
+			}
 		} else {
 			if strings.TrimSpace(req.SheetURL) == "" {
-				writeError(w, http.StatusBadRequest, "sheet_url is required")
+				writeError(w, http.StatusBadRequest, "sheet_url or questions_csv is required")
 				return
 			}
 			if pickerTok := strings.TrimSpace(req.GoogleAccessToken); pickerTok != "" {
@@ -578,6 +794,11 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 
 		room, err := hub.CreateRoom(spec)
 		if err != nil {
+			if errors.Is(err, game.ErrTooManyRooms) {
+				w.Header().Set("Retry-After", "10")
+				writeError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "failed to create room")
 			return
 		}
@@ -613,6 +834,166 @@ func handleGetRoom(hub *game.Hub) http.HandlerFunc {
 	}
 }
 
+func authenticateHostRequest(r *http.Request, signer *auth.Signer, roomCode string) (int, bool) {
+	sawPlayer := false
+	checkToken := func(tok string) bool {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return false
+		}
+		role, _, ok := signer.Verify(tok, roomCode)
+		if !ok {
+			return false
+		}
+		if role == auth.RoleHost {
+			return true
+		}
+		sawPlayer = true
+		return false
+	}
+
+	if authz := strings.TrimSpace(r.Header.Get("Authorization")); len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+		if checkToken(authz[7:]) {
+			return http.StatusOK, true
+		}
+	}
+	if checkToken(r.URL.Query().Get("token")) {
+		return http.StatusOK, true
+	}
+	if c, err := r.Cookie(auth.HostCookieName); err == nil {
+		if checkToken(c.Value) {
+			return http.StatusOK, true
+		}
+	}
+	if c, err := r.Cookie(auth.PlayerCookieName); err == nil {
+		checkToken(c.Value)
+	}
+	if sawPlayer {
+		return http.StatusForbidden, false
+	}
+	return http.StatusUnauthorized, false
+}
+
+func snapshotRoomState(ctx context.Context, room *game.Room) (*game.StateSyncMsg, error) {
+	observer := &game.ClientConn{
+		IsHost: true,
+		Conn:   new(websocket.Conn),
+		SendCh: make(chan []byte, 4),
+	}
+	if !room.Register(observer) {
+		select {
+		case <-room.Done():
+			return nil, game.ErrRoomClosed
+		default:
+			return nil, errors.New("room busy")
+		}
+	}
+	defer room.Unregister(observer)
+
+	snapCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	for {
+		select {
+		case raw, open := <-observer.SendCh:
+			if !open {
+				return nil, game.ErrRoomClosed
+			}
+			var msg game.StateSyncMsg
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				continue
+			}
+			if msg.Type == "STATE_SYNC" {
+				return &msg, nil
+			}
+		case <-room.Done():
+			return nil, game.ErrRoomClosed
+		case <-snapCtx.Done():
+			return nil, snapCtx.Err()
+		}
+	}
+}
+
+func sanitizeCSVCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
+}
+
+func sanitizeFilenameCode(code string) string {
+	var b strings.Builder
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+		}
+	}
+	if b.Len() == 0 {
+		return "ROOM"
+	}
+	return b.String()
+}
+
+func handleExportRoomCSV(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+		if status, ok := authenticateHostRequest(r, signer, code); !ok {
+			msg := "host authentication required"
+			if status == http.StatusForbidden {
+				msg = "host role required"
+			}
+			writeError(w, status, msg)
+			return
+		}
+
+		room, ok := hub.GetRoom(code)
+		if !ok {
+			writeError(w, http.StatusNotFound, "room not found")
+			return
+		}
+
+		snap, err := snapshotRoomState(r.Context(), room)
+		if err != nil {
+			if errors.Is(err, game.ErrRoomClosed) {
+				writeError(w, http.StatusGone, "room unavailable")
+				return
+			}
+			writeError(w, http.StatusServiceUnavailable, "failed to snapshot room results")
+			return
+		}
+
+		var buf bytes.Buffer
+		cw := csv.NewWriter(&buf)
+		_ = cw.Write([]string{"rank", "name", "score", "streak", "connected"})
+		for i, p := range snap.Players {
+			_ = cw.Write([]string{
+				strconv.Itoa(i + 1),
+				sanitizeCSVCell(p.Name),
+				strconv.Itoa(p.Score),
+				strconv.Itoa(p.Streak),
+				strconv.FormatBool(p.Connected),
+			})
+		}
+		cw.Flush()
+		if err := cw.Error(); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate CSV")
+			return
+		}
+
+		filename := "sheetquiz-" + sanitizeFilenameCode(room.Code) + "-results.csv"
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf.Bytes())
+	}
+}
+
 func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
@@ -633,7 +1014,7 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 		player, err := room.JoinPlayer(r.Context(), req.Name)
 		if err != nil {
 			status := http.StatusBadRequest
-			if errors.Is(err, game.ErrRoomEnded) || errors.Is(err, game.ErrRoomClosed) {
+			if errors.Is(err, game.ErrRoomEnded) || errors.Is(err, game.ErrRoomClosed) || errors.Is(err, game.ErrRoomFull) || errors.Is(err, game.ErrRoomLocked) {
 				status = http.StatusConflict
 			}
 			writeError(w, status, err.Error())
@@ -651,6 +1032,16 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 		})
 	}
 }
+
+const (
+	wsReadLimitBytes      = 4096
+	defaultWSWriteTimeout = 5 * time.Second
+)
+
+var (
+	wsPingInterval = 30 * time.Second
+	wsPingTimeout  = 10 * time.Second
+)
 
 func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -674,6 +1065,7 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.
 		if err != nil {
 			return
 		}
+		conn.SetReadLimit(wsReadLimitBytes)
 
 		client := &game.ClientConn{
 			ID:     playerID,
@@ -682,34 +1074,63 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.
 			SendCh: make(chan []byte, 32),
 		}
 
-		select {
-		case room.RegisterCh <- client:
-		case <-room.Done():
-			_ = conn.Close(websocket.StatusGoingAway, "room closed")
-			return
-		case <-r.Context().Done():
-			_ = conn.Close(websocket.StatusGoingAway, "closing")
+		if !room.Register(client) {
+			reason := "room busy"
+			select {
+			case <-room.Done():
+				reason = "room closed"
+			default:
+			}
+			_ = conn.Close(websocket.StatusGoingAway, reason)
 			return
 		}
 
-		defer func() {
-			select {
-			case room.UnregisterCh <- client:
-			case <-room.Done():
-			}
-			_ = conn.Close(websocket.StatusNormalClosure, "")
-		}()
+		wsCtx, wsCancel := context.WithCancel(r.Context())
+		defer wsCancel()
 
-		// Dedicated outbound writer goroutine keeps room actor non-blocking.
+		pingInterval := wsPingInterval
+		pingTimeout := wsPingTimeout
+		if pingInterval <= 0 {
+			pingInterval = 30 * time.Second
+		}
+		if pingTimeout <= 0 {
+			pingTimeout = 10 * time.Second
+		}
+
+		// Dedicated outbound writer + ping keepalive goroutine keeps room actor non-blocking.
 		writeDone := make(chan struct{})
 		go func() {
 			defer close(writeDone)
-			for data := range client.SendCh {
-				writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				err := conn.Write(writeCtx, websocket.MessageText, data)
-				cancel()
-				if err != nil {
-					_ = conn.Close(websocket.StatusGoingAway, "write failed")
+			defer wsCancel()
+			ticker := time.NewTicker(pingInterval)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case data, open := <-client.SendCh:
+					if !open {
+						_ = conn.Close(websocket.StatusGoingAway, "disconnected")
+						return
+					}
+					writeCtx, cancel := context.WithTimeout(wsCtx, defaultWSWriteTimeout)
+					err := conn.Write(writeCtx, websocket.MessageText, data)
+					cancel()
+					if err != nil {
+						_ = conn.Close(websocket.StatusGoingAway, "write failed")
+						return
+					}
+				case <-ticker.C:
+					pingCtx, cancel := context.WithTimeout(wsCtx, pingTimeout)
+					err := conn.Ping(pingCtx)
+					cancel()
+					if err != nil {
+						_ = conn.Close(websocket.StatusGoingAway, "ping timeout")
+						return
+					}
+				case <-room.Done():
+					_ = conn.Close(websocket.StatusGoingAway, "room closed")
+					return
+				case <-wsCtx.Done():
 					return
 				}
 			}
@@ -717,7 +1138,7 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.
 
 	readLoop:
 		for {
-			_, data, err := conn.Read(r.Context())
+			_, data, err := conn.Read(wsCtx)
 			if err != nil {
 				break
 			}
@@ -727,16 +1148,19 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.
 			}
 			msg.IsHost = client.IsHost
 			msg.PlayerID = client.ID
-			select {
-			case room.InboundCh <- msg:
-			case <-room.Done():
-				break readLoop
-			case <-r.Context().Done():
-				break readLoop
+			if !room.SendInbound(msg) {
+				select {
+				case <-room.Done():
+					break readLoop
+				default:
+				}
 			}
 		}
 
+		wsCancel()
+		room.Unregister(client)
 		<-writeDone
+		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}
 }
 
@@ -845,18 +1269,78 @@ func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool) string {
 	return csp
 }
 
+type securityHeadersResponseWriter struct {
+	http.ResponseWriter
+	csp     string
+	isHTTPS bool
+	applied bool
+}
+
+func setHeaderOnce(h http.Header, key, fallback string) {
+	vals := h.Values(key)
+	if len(vals) == 0 {
+		if fallback != "" {
+			h.Set(key, fallback)
+		}
+		return
+	}
+	if len(vals) > 1 {
+		h.Set(key, vals[len(vals)-1])
+	}
+}
+
+func (sw *securityHeadersResponseWriter) applyHeaders() {
+	if sw.applied {
+		return
+	}
+	sw.applied = true
+	h := sw.ResponseWriter.Header()
+	setHeaderOnce(h, "X-Content-Type-Options", "nosniff")
+	setHeaderOnce(h, "X-Frame-Options", "DENY")
+	setHeaderOnce(h, "Referrer-Policy", "strict-origin-when-cross-origin")
+	setHeaderOnce(h, "Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	setHeaderOnce(h, "Content-Security-Policy", sw.csp)
+	if sw.isHTTPS {
+		setHeaderOnce(h, "Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	} else {
+		setHeaderOnce(h, "Strict-Transport-Security", "")
+	}
+}
+
+func (sw *securityHeadersResponseWriter) WriteHeader(status int) {
+	sw.applyHeaders()
+	sw.ResponseWriter.WriteHeader(status)
+}
+
+func (sw *securityHeadersResponseWriter) Write(p []byte) (int, error) {
+	sw.applyHeaders()
+	return sw.ResponseWriter.Write(p)
+}
+
+func (sw *securityHeadersResponseWriter) Flush() {
+	sw.applyHeaders()
+	if f, ok := sw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (sw *securityHeadersResponseWriter) Unwrap() http.ResponseWriter {
+	return sw.ResponseWriter
+}
+
 func securityHeadersMiddleware(csp string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("X-Frame-Options", "DENY")
-		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		h.Set("Content-Security-Policy", csp)
-		if auth.IsHTTPS(r) {
-			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		if isWebSocketRequest(r) {
+			next.ServeHTTP(w, r)
+			return
 		}
-		next.ServeHTTP(w, r)
+		sw := &securityHeadersResponseWriter{
+			ResponseWriter: w,
+			csp:            csp,
+			isHTTPS:        auth.IsHTTPS(r),
+		}
+		defer sw.applyHeaders()
+		next.ServeHTTP(sw, r)
 	})
 }
 
@@ -868,6 +1352,10 @@ func isWebSocketRequest(r *http.Request) bool {
 }
 
 func cacheControlMiddleware(next http.Handler) http.Handler {
+	return cacheControlMiddlewareWithHashes(assetHashes, next)
+}
+
+func cacheControlMiddlewareWithHashes(hashes map[string]string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isWebSocketRequest(r) {
 			next.ServeHTTP(w, r)
@@ -879,8 +1367,13 @@ func cacheControlMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 		default:
 			switch strings.ToLower(path.Ext(p)) {
-			case ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2":
-				w.Header().Set("Cache-Control", "public, max-age=300, stale-while-revalidate=600")
+			case ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2", ".webmanifest":
+				name := strings.TrimPrefix(path.Clean(p), "/")
+				if expected, ok := hashes[name]; ok && expected != "" && r.URL.Query().Get("v") == expected {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else {
+					w.Header().Set("Cache-Control", "public, max-age=300, stale-while-revalidate=600")
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -998,25 +1491,72 @@ func (g *gzipResponseWriter) close() {
 	}
 }
 
+const (
+	defaultMaxRateLimitBuckets = 4096
+	defaultRateLimitStaleTTL   = 10 * time.Minute
+)
+
 type tokenBucket struct {
+	ip       string
 	tokens   float64
 	lastSeen time.Time
+	elem     *list.Element
 }
 
 type ipRateLimiter struct {
-	mu       sync.Mutex
-	buckets  map[string]*tokenBucket
-	burst    float64
-	ratePerS float64
-	nowFn    func() time.Time
+	mu         sync.Mutex
+	buckets    map[string]*tokenBucket
+	lru        *list.List
+	maxBuckets int
+	staleTTL   time.Duration
+	burst      float64
+	ratePerS   float64
+	nowFn      func() time.Time
 }
 
 func newIPRateLimiter(burst int, window time.Duration) *ipRateLimiter {
+	return newIPRateLimiterWithCap(burst, window, defaultMaxRateLimitBuckets)
+}
+
+func newIPRateLimiterWithCap(burst int, window time.Duration, maxBuckets int) *ipRateLimiter {
+	if maxBuckets <= 0 {
+		maxBuckets = defaultMaxRateLimitBuckets
+	}
 	return &ipRateLimiter{
-		buckets:  make(map[string]*tokenBucket),
-		burst:    float64(burst),
-		ratePerS: float64(burst) / window.Seconds(),
-		nowFn:    time.Now,
+		buckets:    make(map[string]*tokenBucket),
+		lru:        list.New(),
+		maxBuckets: maxBuckets,
+		staleTTL:   defaultRateLimitStaleTTL,
+		burst:      float64(burst),
+		ratePerS:   float64(burst) / window.Seconds(),
+		nowFn:      time.Now,
+	}
+}
+
+func (l *ipRateLimiter) evictLocked(now time.Time) {
+	cutoff := now.Add(-l.staleTTL)
+	// Evict stale entries from the oldest tail in O(1) amortized time.
+	for pruned := 0; pruned < 64; pruned++ {
+		tail := l.lru.Back()
+		if tail == nil {
+			break
+		}
+		b := tail.Value.(*tokenBucket)
+		if !b.lastSeen.Before(cutoff) {
+			break
+		}
+		l.lru.Remove(tail)
+		delete(l.buckets, b.ip)
+	}
+	// Enforce hard memory cap by evicting the least-recently-seen entry.
+	for len(l.buckets) >= l.maxBuckets {
+		tail := l.lru.Back()
+		if tail == nil {
+			break
+		}
+		b := tail.Value.(*tokenBucket)
+		l.lru.Remove(tail)
+		delete(l.buckets, b.ip)
 	}
 }
 
@@ -1025,21 +1565,16 @@ func (l *ipRateLimiter) Allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if len(l.buckets) > 1000 {
-		cutoff := now.Add(-10 * time.Minute)
-		for k, b := range l.buckets {
-			if b.lastSeen.Before(cutoff) {
-				delete(l.buckets, k)
-			}
-		}
-	}
-
 	b, ok := l.buckets[ip]
 	if !ok {
-		l.buckets[ip] = &tokenBucket{
+		l.evictLocked(now)
+		b = &tokenBucket{
+			ip:       ip,
 			tokens:   l.burst - 1,
 			lastSeen: now,
 		}
+		b.elem = l.lru.PushFront(b)
+		l.buckets[ip] = b
 		return true
 	}
 
@@ -1051,6 +1586,7 @@ func (l *ipRateLimiter) Allow(ip string) bool {
 		}
 	}
 	b.lastSeen = now
+	l.lru.MoveToFront(b.elem)
 	if b.tokens < 1 {
 		return false
 	}
