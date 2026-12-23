@@ -1527,6 +1527,118 @@ func TestOpenAnswerUnicodeCfMinusAndCentralEuropean(t *testing.T) {
 	}
 }
 
+func TestQuestionImageURLDeliveredInStateSync(t *testing.T) {
+	const fileID = "1aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"
+	const directURL = "https://storage.googleapis.com/my-bucket/shelf.jpg"
+	const wantDriveURL = "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w1600"
+
+	metaCSV := "title,default_time_sec,scoring_mode\nImage Test,20,standard\n"
+	qCSV := strings.Join([]string{
+		"type,question,option_a,option_b,correct_option,correct_answer,tolerance,time_sec,image_url",
+		"number,How many comics?,,,,450,50,20,https://drive.google.com/file/d/" + fileID + "/view?usp=sharing",
+		"mcq,Direct photo?,Yes,No,A,,,15," + directURL,
+	}, "\n")
+
+	quiz, err := sheets.ParseCSV("img-test", strings.NewReader(metaCSV), strings.NewReader(qCSV))
+	if err != nil {
+		t.Fatalf("ParseCSV failed: %v", err)
+	}
+	if len(quiz.Questions) != 2 {
+		t.Fatalf("len(Questions) = %d, want 2", len(quiz.Questions))
+	}
+
+	ctx := context.Background()
+	hub := NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+
+	room, err := hub.CreateRoom(quiz)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	p1, err := room.JoinPlayer(ctx, "Alice")
+	if err != nil {
+		t.Fatalf("JoinPlayer: %v", err)
+	}
+
+	hostConn := &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 32)}
+	p1Conn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 32)}
+	room.RegisterCh <- hostConn
+	room.RegisterCh <- p1Conn
+
+	drainSync := func(ch chan []byte, wantPhase Phase, wantIdx int) StateSyncMsg {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case raw := <-ch:
+				var probe struct {
+					Type string `json:"type"`
+				}
+				if err := json.Unmarshal(raw, &probe); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if probe.Type != "STATE_SYNC" {
+					continue
+				}
+				var sync StateSyncMsg
+				if err := json.Unmarshal(raw, &sync); err != nil {
+					t.Fatalf("unmarshal sync: %v", err)
+				}
+				if sync.Phase == wantPhase && sync.QuestionIndex == wantIdx {
+					return sync
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for STATE_SYNC phase=%s idx=%d", wantPhase, wantIdx)
+			}
+		}
+	}
+
+	drainSync(hostConn.SendCh, PhaseLobby, 0)
+	drainSync(p1Conn.SendCh, PhaseLobby, 0)
+
+	// Q0: Drive share URL -> normalized thumbnail URL for both host and player in ACTIVE and REVEAL.
+	room.InboundCh <- InboundMsg{IsHost: true, Type: "HOST_NEXT"}
+	h0Active := drainSync(hostConn.SendCh, PhaseQuestionActive, 0)
+	p0Active := drainSync(p1Conn.SendCh, PhaseQuestionActive, 0)
+	if h0Active.Question == nil || h0Active.Question.ImageURL != wantDriveURL {
+		t.Fatalf("host Q0 active image_url = %+v, want %q", h0Active.Question, wantDriveURL)
+	}
+	if p0Active.Question == nil || p0Active.Question.ImageURL != wantDriveURL {
+		t.Fatalf("player Q0 active image_url = %+v, want %q", p0Active.Question, wantDriveURL)
+	}
+
+	room.InboundCh <- InboundMsg{IsHost: true, Type: "HOST_NEXT"}
+	h0Reveal := drainSync(hostConn.SendCh, PhaseQuestionReveal, 0)
+	p0Reveal := drainSync(p1Conn.SendCh, PhaseQuestionReveal, 0)
+	if h0Reveal.Question == nil || h0Reveal.Question.ImageURL != wantDriveURL {
+		t.Fatalf("host Q0 reveal image_url = %+v, want %q", h0Reveal.Question, wantDriveURL)
+	}
+	if p0Reveal.Question == nil || p0Reveal.Question.ImageURL != wantDriveURL {
+		t.Fatalf("player Q0 reveal image_url = %+v, want %q", p0Reveal.Question, wantDriveURL)
+	}
+
+	// Q1: Direct GCS URL -> delivered unchanged for both host and player.
+	room.InboundCh <- InboundMsg{IsHost: true, Type: "HOST_GOTO", QuestionIndex: 1}
+	h1Active := drainSync(hostConn.SendCh, PhaseQuestionActive, 1)
+	p1Active := drainSync(p1Conn.SendCh, PhaseQuestionActive, 1)
+	if h1Active.Question == nil || h1Active.Question.ImageURL != directURL {
+		t.Fatalf("host Q1 active image_url = %+v, want %q", h1Active.Question, directURL)
+	}
+	if p1Active.Question == nil || p1Active.Question.ImageURL != directURL {
+		t.Fatalf("player Q1 active image_url = %+v, want %q", p1Active.Question, directURL)
+	}
+
+	room.InboundCh <- InboundMsg{IsHost: true, Type: "HOST_NEXT"}
+	h1Reveal := drainSync(hostConn.SendCh, PhaseQuestionReveal, 1)
+	p1Reveal := drainSync(p1Conn.SendCh, PhaseQuestionReveal, 1)
+	if h1Reveal.Question == nil || h1Reveal.Question.ImageURL != directURL {
+		t.Fatalf("host Q1 reveal image_url = %+v, want %q", h1Reveal.Question, directURL)
+	}
+	if p1Reveal.Question == nil || p1Reveal.Question.ImageURL != directURL {
+		t.Fatalf("player Q1 reveal image_url = %+v, want %q", p1Reveal.Question, directURL)
+	}
+}
+
 func buildBenchQuiz() *sheets.QuizSpec {
 	questions := make([]sheets.QuestionSpec, 20)
 	for i := range questions {

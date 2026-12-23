@@ -35,8 +35,11 @@ const (
 )
 
 var (
-	sheetIDRegex = regexp.MustCompile(`/spreadsheets/d/([a-zA-Z0-9-_]+)`)
-	rawIDRegex   = regexp.MustCompile(`^[a-zA-Z0-9-_]{20,}$`)
+	sheetIDRegex       = regexp.MustCompile(`/spreadsheets/d/([a-zA-Z0-9-_]+)`)
+	rawIDRegex         = regexp.MustCompile(`^[a-zA-Z0-9-_]{20,}$`)
+	driveFilePathRegex = regexp.MustCompile(`^/file/(?:u/\d+/)?d/([a-zA-Z0-9_-]{10,})(?:/|$)`)
+	driveFileIDRegex   = regexp.MustCompile(`^[a-zA-Z0-9_-]{10,}$`)
+	imageFormulaRegex  = regexp.MustCompile(`(?is)^=\s*image\s*\(\s*("([^"]+)"|'([^']+)')\s*(?:,.*)?\)$`)
 
 	ErrOAuthTokenExpired   = errors.New("Google OAuth access token expired or revoked")
 	ErrSheetForbidden      = errors.New("logged-in Google account does not have read access to this spreadsheet")
@@ -360,7 +363,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			tSec = v
 		}
 
-		imgURL := cell(row, qHeaders, "image_url")
+		imgURL := NormalizeImageURL(cell(row, qHeaders, "image_url"))
 		if imgURL != "" {
 			if err := validateHTTPSURL(imgURL, true); err != nil {
 				return nil, fmt.Errorf("row %d: image_url: %w", i+2, err)
@@ -860,6 +863,108 @@ func isObfuscatedNumericHost(host string) bool {
 		}
 	}
 	return true
+}
+
+// NormalizeImageURL rewrites common cloud-share image URLs (Google Drive, GCS console,
+// gs://, Dropbox, =IMAGE("...")) into direct HTTPS image URLs while leaving signed
+// storage.googleapis.com URLs completely untouched byte-for-byte.
+func NormalizeImageURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) >= 2 {
+		if (s[0] == '<' && s[len(s)-1] == '>') ||
+			(s[0] == '"' && s[len(s)-1] == '"') ||
+			(s[0] == '\'' && s[len(s)-1] == '\'') {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+		}
+	}
+	if m := imageFormulaRegex.FindStringSubmatch(s); len(m) == 4 {
+		if m[2] != "" {
+			s = strings.TrimSpace(m[2])
+		} else if m[3] != "" {
+			s = strings.TrimSpace(m[3])
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(s), "gs://") {
+		rest := s[len("gs://"):]
+		slash := strings.IndexByte(rest, '/')
+		if slash > 0 && slash < len(rest)-1 {
+			bucket := rest[:slash]
+			object := rest[slash+1:]
+			return "https://storage.googleapis.com/" + bucket + "/" + object
+		}
+		return s
+	}
+
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return s
+	}
+	host := strings.ToLower(u.Hostname())
+
+	switch host {
+	case "storage.googleapis.com":
+		// Preserve public and V4/V2 signed GCS URLs byte-for-byte.
+		return s
+
+	case "storage.cloud.google.com":
+		q := u.Query()
+		if q.Has("X-Goog-Signature") || q.Has("Signature") {
+			return s
+		}
+		q.Del("authuser")
+		out := *u
+		out.Scheme = "https"
+		out.Host = "storage.googleapis.com"
+		out.RawQuery = q.Encode()
+		return out.String()
+
+	case "drive.google.com", "www.drive.google.com", "drive.usercontent.google.com":
+		var id string
+		if m := driveFilePathRegex.FindStringSubmatch(u.Path); len(m) == 2 {
+			id = m[1]
+		} else {
+			q := u.Query()
+			switch strings.ToLower(u.Path) {
+			case "/open", "/uc", "/download", "/thumbnail":
+				if cand := strings.TrimSpace(q.Get("id")); driveFileIDRegex.MatchString(cand) {
+					id = cand
+				}
+			}
+		}
+		if id == "" {
+			return s
+		}
+		srcQ := u.Query()
+		sz := "w1600"
+		if strings.EqualFold(u.Path, "/thumbnail") {
+			if existing := strings.TrimSpace(srcQ.Get("sz")); existing != "" {
+				sz = existing
+			}
+		}
+		outQ := url.Values{}
+		outQ.Set("id", id)
+		outQ.Set("sz", sz)
+		if rk := strings.TrimSpace(srcQ.Get("resourcekey")); rk != "" {
+			outQ.Set("resourcekey", rk)
+		}
+		return "https://drive.google.com/thumbnail?" + outQ.Encode()
+
+	case "dropbox.com", "www.dropbox.com":
+		if strings.HasPrefix(u.Path, "/s/") || strings.HasPrefix(u.Path, "/scl/fi/") {
+			q := u.Query()
+			q.Del("dl")
+			q.Set("raw", "1")
+			out := *u
+			out.Scheme = "https"
+			out.RawQuery = q.Encode()
+			return out.String()
+		}
+	}
+
+	return s
 }
 
 func validateHTTPSURL(raw string, requireHTTPS bool) error {

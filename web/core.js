@@ -22,14 +22,149 @@ window.SheetQuiz = (() => {
       .replace(/'/g, '&#39;');
   }
 
+  const DRIVE_FILE_PATH_RE = /^\/file\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]{10,})(?:\/|$)/;
+  const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,}$/;
+  const LH3_DRIVE_PATH_RE = /^\/d\/([a-zA-Z0-9_-]{10,})(?:=|$|\/)/;
+  const IMAGE_FORMULA_RE = /^=\s*image\s*\(\s*(?:"([^"]+)"|'([^']+)')\s*(?:,.*)?\)$/is;
+
+  function unwrapImageInput(raw) {
+    let s = String(raw ?? '').trim();
+    if (!s) return '';
+    if (s.length >= 2) {
+      const first = s[0];
+      const last = s[s.length - 1];
+      if ((first === '<' && last === '>') || (first === '"' && last === '"') || (first === "'" && last === "'")) {
+        s = s.slice(1, -1).trim();
+      }
+    }
+    const m = s.match(IMAGE_FORMULA_RE);
+    if (m) s = (m[1] || m[2] || '').trim();
+    if (/^gs:\/\//i.test(s)) {
+      const rest = s.slice(5);
+      const slash = rest.indexOf('/');
+      if (slash > 0 && slash < rest.length - 1) {
+        return `https://storage.googleapis.com/${rest.slice(0, slash)}/${rest.slice(slash + 1)}`;
+      }
+    }
+    return s;
+  }
+
   function safeImageUrl(raw) {
-    if (!raw) return '';
+    const cleaned = unwrapImageInput(raw);
+    if (!cleaned) return '';
     try {
-      const u = new URL(String(raw).trim(), window.location.href);
-      return u.protocol === 'https:' ? u.toString() : '';
+      const u = new URL(cleaned, window.location.href);
+      const isSameOrigin = (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === window.location.origin;
+      if (u.protocol !== 'https:' && !isSameOrigin) return '';
+      const host = u.hostname.toLowerCase();
+      if (host === 'storage.googleapis.com') {
+        return u.protocol === 'https:' || isSameOrigin ? cleaned : '';
+      }
+      if (host === 'storage.cloud.google.com') {
+        if (!u.searchParams.has('X-Goog-Signature') && !u.searchParams.has('Signature')) {
+          u.protocol = 'https:';
+          u.hostname = 'storage.googleapis.com';
+          u.searchParams.delete('authuser');
+          return u.toString();
+        }
+        return u.toString();
+      }
+      if (host === 'drive.google.com' || host === 'www.drive.google.com' || host === 'drive.usercontent.google.com') {
+        let id = '';
+        const pm = u.pathname.match(DRIVE_FILE_PATH_RE);
+        if (pm) {
+          id = pm[1];
+        } else {
+          const pLower = u.pathname.toLowerCase();
+          if (pLower === '/open' || pLower === '/uc' || pLower === '/download' || pLower === '/thumbnail') {
+            const cand = (u.searchParams.get('id') || '').trim();
+            if (DRIVE_FILE_ID_RE.test(cand)) id = cand;
+          }
+        }
+        if (id) {
+          const sz = u.pathname.toLowerCase() === '/thumbnail' ? ((u.searchParams.get('sz') || '').trim() || 'w1600') : 'w1600';
+          const out = new URL('https://drive.google.com/thumbnail');
+          out.searchParams.set('id', id);
+          out.searchParams.set('sz', sz);
+          const rk = (u.searchParams.get('resourcekey') || '').trim();
+          if (rk) out.searchParams.set('resourcekey', rk);
+          return out.toString();
+        }
+      }
+      if (host === 'dropbox.com' || host === 'www.dropbox.com') {
+        if (u.pathname.startsWith('/s/') || u.pathname.startsWith('/scl/fi/')) {
+          u.protocol = 'https:';
+          u.searchParams.delete('dl');
+          u.searchParams.set('raw', '1');
+          return u.toString();
+        }
+      }
+      return u.toString();
     } catch (_) {
       return '';
     }
+  }
+
+  function imageFallbackUrl(raw) {
+    if (!raw) return '';
+    try {
+      const u = new URL(String(raw).trim(), window.location.href);
+      const host = u.hostname.toLowerCase();
+      if (host === 'drive.google.com' && u.pathname.toLowerCase() === '/thumbnail') {
+        const id = (u.searchParams.get('id') || '').trim();
+        if (DRIVE_FILE_ID_RE.test(id)) {
+          const rk = (u.searchParams.get('resourcekey') || '').trim();
+          return `https://lh3.googleusercontent.com/d/${encodeURIComponent(id)}=w1600${rk ? `?resourcekey=${encodeURIComponent(rk)}` : ''}`;
+        }
+      }
+      if (host === 'lh3.googleusercontent.com') {
+        const m = u.pathname.match(LH3_DRIVE_PATH_RE);
+        if (m && DRIVE_FILE_ID_RE.test(m[1])) {
+          const out = new URL('https://drive.google.com/thumbnail');
+          out.searchParams.set('id', m[1]);
+          out.searchParams.set('sz', 'w1600');
+          const rk = (u.searchParams.get('resourcekey') || '').trim();
+          if (rk) out.searchParams.set('resourcekey', rk);
+          return out.toString();
+        }
+      }
+      return '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function wireQuestionImage(imgEl, fallbackEl) {
+    if (!imgEl) return;
+    const triggerEl = imgEl.closest('.question-img-btn') || imgEl;
+    const showFallback = () => {
+      triggerEl.classList.add('hidden');
+      if (fallbackEl) fallbackEl.classList.remove('hidden');
+    };
+    const handleError = () => {
+      if (imgEl.dataset.fallbackTried !== '1') {
+        const nextSrc = imageFallbackUrl(imgEl.currentSrc || imgEl.src);
+        if (nextSrc && nextSrc !== imgEl.src && nextSrc !== imgEl.currentSrc) {
+          imgEl.dataset.fallbackTried = '1';
+          imgEl.src = nextSrc;
+          return;
+        }
+      }
+      showFallback();
+    };
+    imgEl.addEventListener('error', handleError);
+    imgEl.addEventListener('load', () => {
+      triggerEl.classList.remove('hidden');
+      if (fallbackEl) fallbackEl.classList.add('hidden');
+    });
+    if (imgEl.complete && imgEl.naturalWidth === 0) {
+      handleError();
+    }
+    triggerEl.addEventListener('click', () => {
+      if (imgEl.naturalWidth === 0) return;
+      const zoomAlt = triggerEl.getAttribute('data-zoom-alt') || imgEl.alt || '';
+      openImageLightbox(imgEl.currentSrc || imgEl.src, zoomAlt, triggerEl);
+    });
   }
 
   function shapeSVG(idx) {
@@ -88,6 +223,7 @@ window.SheetQuiz = (() => {
     preloadedImages.add(safe);
     try {
       const img = new Image();
+      img.referrerPolicy = 'no-referrer';
       img.decoding = 'async';
       img.src = safe;
     } catch (_) {}
@@ -422,7 +558,10 @@ window.SheetQuiz = (() => {
     apiUrl,
     wsUrl,
     esc,
+    unwrapImageInput,
     safeImageUrl,
+    imageFallbackUrl,
+    wireQuestionImage,
     shapeSVG,
     optionLetter,
     saveSession,

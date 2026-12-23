@@ -120,7 +120,7 @@ Create a Google Sheet with two tabs (`Meta` and `Questions`):
   - `correct_answer`: Answer text (supports `|`-separated aliases) or number for `text`/`number`.
   - `tolerance`: Optional numeric tolerance (`±`) for `number` questions.
   - `time_sec`: Optional per-question timer override (`5`–`300`).
-  - `image_url`: Optional `http://` or `https://` image URL displayed with the question.
+  - `image_url`: Optional `https://` image URL displayed with the question (automatically normalizes Google Drive `/file/d/...`, `/open`, `/uc`, `/thumbnail`, and `drive.usercontent.google.com` links, GCS `gs://` & `storage.cloud.google.com` URLs while preserving signed `storage.googleapis.com` URLs, Dropbox `/s/` & `/scl/fi/` share links, and `=IMAGE(...)` formulas).
 
 Start from the [Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([view](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)), or import [`docs/sample-meta.csv`](./docs/sample-meta.csv) and [`docs/sample-questions.csv`](./docs/sample-questions.csv).
 

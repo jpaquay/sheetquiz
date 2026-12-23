@@ -1436,7 +1436,7 @@
       const safeImg = SQ.safeImageUrl(q.image_url);
       const imgAlt = q.image_alt || '';
       const imgHTML = safeImg
-        ? `<div class="question-media"><button type="button" class="question-img-btn" id="host-question-img-btn" data-zoom-src="${SQ.esc(safeImg)}" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="question-img" id="host-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="host-img-fallback">${SQ.esc(t('image_load_error'))}</p></div>`
+        ? `<div class="question-media"><button type="button" class="question-img-btn" id="host-question-img-btn" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="question-img" id="host-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" referrerpolicy="no-referrer" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="host-img-fallback">${SQ.esc(t('image_load_error'))}</p></div>`
         : '';
       const nextLabel = isReveal ? t('show_leaderboard_btn') : t('skip_reveal_btn');
       const multBadge = q.points_multiplier && q.points_multiplier !== 1
@@ -1639,20 +1639,8 @@
     }
 
     const qImg = document.getElementById('host-question-img');
-    const qImgBtn = document.getElementById('host-question-img-btn');
     const qImgFallback = document.getElementById('host-img-fallback');
-    if (qImg) {
-      qImg.addEventListener('error', () => {
-        if (qImgBtn) qImgBtn.classList.add('hidden');
-        qImg.classList.add('hidden');
-        if (qImgFallback) qImgFallback.classList.remove('hidden');
-      });
-    }
-    if (qImgBtn) {
-      qImgBtn.addEventListener('click', () => {
-        SQ.openImageLightbox(qImgBtn.getAttribute('data-zoom-src'), qImgBtn.getAttribute('data-zoom-alt'), qImgBtn);
-      });
-    }
+    SQ.wireQuestionImage(qImg, qImgFallback);
 
     const copyBtn = document.getElementById('copy-join-link-btn');
     if (copyBtn) {

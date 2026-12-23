@@ -118,7 +118,7 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(player.includes('syncPlayerConnUI('), 'player.js must update WS status without destroying active input');
     assert.ok(player.includes('reconnectDelayWithJitter('), 'player.js must use jittered WS reconnect backoff');
     assert.ok(player.includes('s.paused'), 'player.js must handle paused timers');
-    assert.ok(player.includes('openImageLightbox('), 'player.js must open image lightbox on tap');
+    assert.ok(player.includes('wireQuestionImage('), 'player.js must wire question image fallback and lightbox on tap');
     assert.ok(player.includes('rankDeltaBadgeHTML('), 'player.js must display rank_delta');
     assert.ok(player.includes('q.explanation'), 'player.js must display q.explanation on reveal');
     assert.ok(player.includes('loading="eager"'), 'player.js must eagerly load active question images');
@@ -179,6 +179,51 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.equal(SQ.safeImageUrl('http://example.com/a.png'), '');
     assert.equal(SQ.safeImageUrl('javascript:alert(1)'), '');
     assert.equal(SQ.safeImageUrl('data:image/png;base64,AAA'), '');
+
+    // Q5 Drive / GCS / Dropbox / =IMAGE(...) normalization & fallback
+    assert.equal(
+      SQ.safeImageUrl('https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123/view?usp=sharing'),
+      'https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz123&sz=w1600'
+    );
+    assert.equal(
+      SQ.safeImageUrl('https://drive.google.com/file/u/1/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123/view?resourcekey=0-abc'),
+      'https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz123&sz=w1600&resourcekey=0-abc'
+    );
+    assert.equal(
+      SQ.safeImageUrl('https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWxYz123&export=view'),
+      'https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz123&sz=w1600'
+    );
+    assert.equal(
+      SQ.safeImageUrl('=IMAGE("https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWxYz123")'),
+      'https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz123&sz=w1600'
+    );
+    assert.equal(
+      SQ.safeImageUrl('gs://my-bucket/folder/pic.png'),
+      'https://storage.googleapis.com/my-bucket/folder/pic.png'
+    );
+    assert.equal(
+      SQ.safeImageUrl('https://storage.cloud.google.com/my-bucket/pic.png?authuser=1'),
+      'https://storage.googleapis.com/my-bucket/pic.png'
+    );
+    const signedGcs = 'https://storage.googleapis.com/my-bucket/pic.png?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=deadbeef';
+    assert.equal(SQ.safeImageUrl(signedGcs), signedGcs);
+    assert.equal(
+      SQ.safeImageUrl('https://www.dropbox.com/s/abcdef12345/photo.jpg?dl=0'),
+      'https://www.dropbox.com/s/abcdef12345/photo.jpg?raw=1'
+    );
+    assert.equal(
+      SQ.imageFallbackUrl('https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz123&sz=w1600&resourcekey=0-abc'),
+      'https://lh3.googleusercontent.com/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123=w1600?resourcekey=0-abc'
+    );
+    assert.equal(
+      SQ.imageFallbackUrl('https://lh3.googleusercontent.com/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123=w1600'),
+      'https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz123&sz=w1600'
+    );
+
+    const html = readWeb('index.html');
+    assert.ok(html.includes('referrerpolicy="no-referrer"'), 'lightbox img must use referrerpolicy="no-referrer"');
+    assert.ok(readWeb('host.js').includes('referrerpolicy="no-referrer"') && readWeb('host.js').includes('wireQuestionImage('));
+    assert.ok(readWeb('player.js').includes('referrerpolicy="no-referrer"') && readWeb('player.js').includes('wireQuestionImage('));
 
     const d = SQ.reconnectDelayWithJitter(1000, 10000);
     assert.ok(d.waitMs >= 750 && d.waitMs <= 1250, `Expected jittered waitMs in [750, 1250], got ${d.waitMs}`);

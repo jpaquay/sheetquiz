@@ -605,3 +605,104 @@ func TestSSRFExtendedIPv6SIITZonesAndRedirectChecks(t *testing.T) {
 		t.Fatalf("unexpected anyMatrixToStrings formatting: %+v", rows)
 	}
 }
+
+func TestNormalizeImageURL(t *testing.T) {
+	const fileID = "1aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"
+	const signedGCS = "https://storage.googleapis.com/my-bucket/photo.jpg?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%40proj.iam.gserviceaccount.com%2F20261222%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261222T060000Z&X-Goog-Expires=3600&X-Goog-SignedHeaders=host&X-Goog-Signature=deadbeef"
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "drive file view sharing",
+			in:   "https://drive.google.com/file/d/" + fileID + "/view?usp=sharing",
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w1600",
+		},
+		{
+			name: "drive file view with resourcekey",
+			in:   "https://drive.google.com/file/d/" + fileID + "/view?usp=drive_link&resourcekey=0-abc",
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&resourcekey=0-abc&sz=w1600",
+		},
+		{
+			name: "drive file multi-account preview",
+			in:   "https://drive.google.com/file/u/1/d/" + fileID + "/preview",
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w1600",
+		},
+		{
+			name: "drive open link",
+			in:   "https://drive.google.com/open?id=" + fileID,
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w1600",
+		},
+		{
+			name: "drive uc export view",
+			in:   "https://drive.google.com/uc?export=view&id=" + fileID,
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w1600",
+		},
+		{
+			name: "drive usercontent download",
+			in:   "https://drive.usercontent.google.com/download?id=" + fileID + "&export=view",
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w1600",
+		},
+		{
+			name: "drive thumbnail adds default sz",
+			in:   "https://drive.google.com/thumbnail?id=" + fileID,
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w1600",
+		},
+		{
+			name: "drive thumbnail preserves custom sz",
+			in:   "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w800",
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w800",
+		},
+		{
+			name: "lh3 googleusercontent unchanged",
+			in:   "https://lh3.googleusercontent.com/d/" + fileID + "=w1600",
+			want: "https://lh3.googleusercontent.com/d/" + fileID + "=w1600",
+		},
+		{
+			name: "gcs public url unchanged",
+			in:   "https://storage.googleapis.com/my-bucket/folder/photo.jpg",
+			want: "https://storage.googleapis.com/my-bucket/folder/photo.jpg",
+		},
+		{
+			name: "gcs v4 signed url preserved byte-for-byte",
+			in:   signedGCS,
+			want: signedGCS,
+		},
+		{
+			name: "gcs console url rewritten",
+			in:   "https://storage.cloud.google.com/my-bucket/photo.jpg?authuser=0",
+			want: "https://storage.googleapis.com/my-bucket/photo.jpg",
+		},
+		{
+			name: "gs uri rewritten",
+			in:   "gs://my-bucket/folder/photo.jpg",
+			want: "https://storage.googleapis.com/my-bucket/folder/photo.jpg",
+		},
+		{
+			name: "dropbox share scl fi rewritten preserving rlkey",
+			in:   "https://www.dropbox.com/scl/fi/xyz123/photo.jpg?rlkey=abc&dl=0",
+			want: "https://www.dropbox.com/scl/fi/xyz123/photo.jpg?raw=1&rlkey=abc",
+		},
+		{
+			name: "sheets IMAGE formula unwrapped",
+			in:   `=IMAGE("https://example.com/pic.jpg")`,
+			want: "https://example.com/pic.jpg",
+		},
+		{
+			name: "sheets IMAGE formula with mode and drive url",
+			in:   `=IMAGE('https://drive.google.com/file/d/` + fileID + `/view?usp=sharing', 1)`,
+			want: "https://drive.google.com/thumbnail?id=" + fileID + "&sz=w1600",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NormalizeImageURL(tc.in)
+			if got != tc.want {
+				t.Fatalf("NormalizeImageURL(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
