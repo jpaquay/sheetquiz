@@ -22,6 +22,8 @@ const (
 	GoogleOAuthCookieName  = "sq_google_oauth"
 	oauthStateCookieName   = "sq_oauth_state"
 	oauthStateTTL          = 10 * time.Minute
+	oauthAADState          = "sq_oauth_state"
+	oauthAADSession        = "sq_google_oauth"
 	DefaultGoogleAuthURL   = "https://accounts.google.com/o/oauth2/v2/auth"
 	DefaultGoogleTokenURL  = "https://oauth2.googleapis.com/token"
 	DefaultGoogleUserURL   = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -51,6 +53,7 @@ type GoogleOAuthSession struct {
 
 type oauthStatePayload struct {
 	State         string `json:"state"`
+	Nonce         string `json:"nonce,omitempty"`
 	CodeVerifier  string `json:"code_verifier"`
 	ExpectedEmail string `json:"expected_email,omitempty"`
 	ReturnTo      string `json:"return_to"`
@@ -116,7 +119,7 @@ func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
 		return nil, false
 	}
 	var sess GoogleOAuthSession
-	if err := g.openJSON(c.Value, &sess); err != nil {
+	if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err != nil {
 		return nil, false
 	}
 	if sess.AccessToken == "" || sess.ExpiresAt <= g.now().UTC().Unix()+30 {
@@ -165,6 +168,11 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 			http.Error(w, "failed to generate state", http.StatusInternalServerError)
 			return
 		}
+		nonceTok, err := randomURLToken(24)
+		if err != nil {
+			http.Error(w, "failed to generate nonce", http.StatusInternalServerError)
+			return
+		}
 		codeVerifier, err := randomURLToken(32)
 		if err != nil {
 			http.Error(w, "failed to generate pkce verifier", http.StatusInternalServerError)
@@ -174,13 +182,14 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 		codeChallenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
 
 		returnTo := sanitizeReturnTo(r.URL.Query().Get("return_to"))
-		sealedState, err := g.sealJSON(oauthStatePayload{
+		sealedState, err := g.sealJSONWithAAD(oauthStatePayload{
 			State:         stateTok,
+			Nonce:         nonceTok,
 			CodeVerifier:  codeVerifier,
 			ExpectedEmail: expectedEmail,
 			ReturnTo:      returnTo,
 			ExpiresAt:     g.now().UTC().Add(oauthStateTTL).Unix(),
-		})
+		}, oauthAADState)
 		if err != nil {
 			http.Error(w, "failed to seal state", http.StatusInternalServerError)
 			return
@@ -207,6 +216,7 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 		q.Set("response_type", "code")
 		q.Set("scope", GoogleSheetsScope)
 		q.Set("state", stateTok)
+		q.Set("nonce", nonceTok)
 		q.Set("code_challenge", codeChallenge)
 		q.Set("code_challenge_method", "S256")
 		q.Set("include_granted_scopes", "true")
@@ -243,7 +253,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			return
 		}
 		var savedState oauthStatePayload
-		if err := g.openJSON(stateCookie.Value, &savedState); err != nil {
+		if err := g.openJSONWithAAD(stateCookie.Value, &savedState, oauthAADState); err != nil {
 			http.Redirect(w, r, "/?oauth_error=invalid_state", http.StatusFound)
 			return
 		}
@@ -258,7 +268,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 		}
 
 		if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
-			http.Redirect(w, r, returnTo+"?oauth_error="+url.QueryEscape(errParam), http.StatusFound)
+			http.Redirect(w, r, returnTo+"?oauth_error="+url.QueryEscape(sanitizeOAuthError(errParam)), http.StatusFound)
 			return
 		}
 
@@ -316,11 +326,11 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			ttl = 3600
 		}
 		expiresAt := g.now().UTC().Add(time.Duration(ttl) * time.Second).Unix()
-		sealedSess, err := g.sealJSON(GoogleOAuthSession{
+		sealedSess, err := g.sealJSONWithAAD(GoogleOAuthSession{
 			Email:       email,
 			AccessToken: tok.AccessToken,
 			ExpiresAt:   expiresAt,
-		})
+		}, oauthAADSession)
 		if err != nil {
 			http.Redirect(w, r, returnTo+"?oauth_error=session_encrypt_failed", http.StatusFound)
 			return
@@ -345,7 +355,7 @@ func (g *GoogleOAuth) HandleDisconnect() http.HandlerFunc {
 		var accessToken string
 		if c, err := r.Cookie(GoogleOAuthCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 			var sess GoogleOAuthSession
-			if err := g.openJSON(c.Value, &sess); err == nil && strings.TrimSpace(sess.AccessToken) != "" {
+			if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err == nil && strings.TrimSpace(sess.AccessToken) != "" {
 				accessToken = sess.AccessToken
 			}
 		}
@@ -489,6 +499,20 @@ func (g *GoogleOAuth) redirectURL(r *http.Request) string {
 	return scheme + "://" + host + "/api/oauth/google/callback"
 }
 
+func sanitizeOAuthError(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 64 {
+		return "oauth_error"
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+			return "oauth_error"
+		}
+	}
+	return trimmed
+}
+
 func sanitizeReturnTo(raw string) string {
 	clean := strings.TrimSpace(raw)
 	if clean == "/host" {
@@ -506,6 +530,10 @@ func randomURLToken(n int) (string, error) {
 }
 
 func (g *GoogleOAuth) sealJSON(v any) (string, error) {
+	return g.sealJSONWithAAD(v, "")
+}
+
+func (g *GoogleOAuth) sealJSONWithAAD(v any, aad string) (string, error) {
 	plain, err := json.Marshal(v)
 	if err != nil {
 		return "", err
@@ -514,11 +542,19 @@ func (g *GoogleOAuth) sealJSON(v any) (string, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	sealed := g.aead.Seal(nonce, nonce, plain, nil)
+	var aadBytes []byte
+	if aad != "" {
+		aadBytes = []byte(aad)
+	}
+	sealed := g.aead.Seal(nonce, nonce, plain, aadBytes)
 	return base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
 func (g *GoogleOAuth) openJSON(encoded string, dst any) error {
+	return g.openJSONWithAAD(encoded, dst, "")
+}
+
+func (g *GoogleOAuth) openJSONWithAAD(encoded string, dst any, aad string) error {
 	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
 		return err
@@ -527,7 +563,11 @@ func (g *GoogleOAuth) openJSON(encoded string, dst any) error {
 	if len(raw) <= ns {
 		return errors.New("ciphertext too short")
 	}
-	plain, err := g.aead.Open(nil, raw[:ns], raw[ns:], nil)
+	var aadBytes []byte
+	if aad != "" {
+		aadBytes = []byte(aad)
+	}
+	plain, err := g.aead.Open(nil, raw[:ns], raw[ns:], aadBytes)
 	if err != nil {
 		return err
 	}

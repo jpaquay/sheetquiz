@@ -434,3 +434,88 @@ func TestIAPVerifierJWKCooldownAndSingleflight(t *testing.T) {
 		t.Fatalf("JWK fetch count after cooldown = %d, want 2", got)
 	}
 }
+
+func TestIAPVerifierNbfMissingIatAndEmptyJWKPreservation(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	xBytes, yBytes := make([]byte, 32), make([]byte, 32)
+	priv.PublicKey.X.FillBytes(xBytes)
+	priv.PublicKey.Y.FillBytes(yBytes)
+
+	var returnEmptyKeys atomic.Bool
+	jwkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if returnEmptyKeys.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{{
+				"kid": "k1",
+				"kty": "EC",
+				"crv": "P-256",
+				"x":   base64.RawURLEncoding.EncodeToString(xBytes),
+				"y":   base64.RawURLEncoding.EncodeToString(yBytes),
+			}},
+		})
+	}))
+	defer jwkSrv.Close()
+
+	cur := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	verifier := NewIAPVerifier(IAPConfig{
+		Required:    true,
+		Audience:    "/projects/1/apps/sq",
+		AdminEmails: ParseAdminEmails("admin@example.com"),
+		JWKURL:      jwkSrv.URL,
+	})
+	verifier.now = func() time.Time { return cur }
+
+	// 1. Future nbf (> +30s) must be rejected.
+	futureNbf := signTestIAPJWT(t, priv, "k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"iat":   cur.Unix() - 5,
+		"nbf":   cur.Unix() + 60,
+		"exp":   cur.Unix() + 300,
+	})
+	if _, err := verifier.VerifyToken(context.Background(), futureNbf, cur); !errors.Is(err, ErrIAPInvalidToken) {
+		t.Fatalf("expected future nbf to fail with ErrIAPInvalidToken, got %v", err)
+	}
+
+	// 2. Missing iat (0) must be rejected.
+	missingIat := signTestIAPJWT(t, priv, "k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"exp":   cur.Unix() + 300,
+	})
+	if _, err := verifier.VerifyToken(context.Background(), missingIat, cur); !errors.Is(err, ErrIAPInvalidToken) {
+		t.Fatalf("expected missing iat to fail with ErrIAPInvalidToken, got %v", err)
+	}
+
+	// 3. Valid token succeeds and populates cache, then an empty JWK refresh preserves cached keys.
+	validJWT := signTestIAPJWT(t, priv, "k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"iat":   cur.Unix() - 5,
+		"nbf":   cur.Unix() - 5,
+		"exp":   cur.Unix() + 7200,
+	})
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.Header.Set(IAPAssertionHeader, validJWT)
+	if _, err := verifier.VerifyRequest(context.Background(), req); err != nil {
+		t.Fatalf("valid token VerifyRequest failed: %v", err)
+	}
+
+	returnEmptyKeys.Store(true)
+	cur = cur.Add(2 * time.Hour)
+	if _, err := verifier.VerifyRequest(context.Background(), req); err != nil {
+		t.Fatalf("expected empty JWK refresh to fall back to preserved cached key, got %v", err)
+	}
+}

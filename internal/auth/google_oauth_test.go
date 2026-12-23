@@ -314,3 +314,47 @@ func TestGoogleOAuthStateExpiryAndUnverifiedEmail(t *testing.T) {
 		t.Fatalf("expired state redirect = %q, want /host?oauth_error=state_expired", got)
 	}
 }
+
+func TestGoogleOAuthAADDomainSeparationAndErrorSanitization(t *testing.T) {
+	goAuth, err := NewGoogleOAuth(GoogleOAuthConfig{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		CookieKey:    []byte("test-cookie-key"),
+	})
+	if err != nil {
+		t.Fatalf("NewGoogleOAuth: %v", err)
+	}
+
+	startReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/start", nil)
+	startRec := httptest.NewRecorder()
+	goAuth.HandleStart(nil).ServeHTTP(startRec, startReq)
+	loc, _ := url.Parse(startRec.Header().Get("Location"))
+	if loc.Query().Get("nonce") == "" {
+		t.Fatal("expected OIDC nonce parameter in auth URL")
+	}
+	var stateCookie *http.Cookie
+	for _, c := range startRec.Result().Cookies() {
+		if c.Name == oauthStateCookieName {
+			stateCookie = c
+		}
+	}
+	if stateCookie == nil {
+		t.Fatal("missing state cookie")
+	}
+
+	// State ciphertext must not decrypt as an OAuth session cookie due to AAD domain separation.
+	readReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	readReq.AddCookie(&http.Cookie{Name: GoogleOAuthCookieName, Value: stateCookie.Value})
+	if _, ok := goAuth.ReadSession(readReq); ok {
+		t.Fatal("state ciphertext must not be accepted as session ciphertext")
+	}
+
+	// Untrusted error query parameter is sanitized before redirect.
+	cbReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?error="+url.QueryEscape("access_denied <script>alert(1)</script>"), nil)
+	cbReq.AddCookie(stateCookie)
+	cbRec := httptest.NewRecorder()
+	goAuth.HandleCallback(nil).ServeHTTP(cbRec, cbReq)
+	if got := cbRec.Header().Get("Location"); strings.Contains(got, "script") || strings.Contains(got, "%3C") {
+		t.Fatalf("unsanitized error reflected in redirect: %q", got)
+	}
+}

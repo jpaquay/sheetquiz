@@ -310,14 +310,14 @@ func TestSSRFURLValidationAndSafeDial(t *testing.T) {
 
 func TestIsBlockedIPExtendedRanges(t *testing.T) {
 	blocked := []string{
-		"2002:c0a8:0101::1",        // 6to4 (2002::/16)
-		"64:ff9b::7f00:1",          // NAT64 (64:ff9b::/96)
-		"2001:0000:4136:e378::1",   // Teredo (2001::/32)
-		"198.18.0.1",               // Benchmarking (198.18.0.0/15)
-		"198.19.255.254",           // Benchmarking upper bound
-		"100.64.0.1",               // CGNAT
-		"169.254.169.254",          // Link-local / cloud metadata
-		"::ffff:127.0.0.1",         // IPv4-mapped loopback
+		"2002:c0a8:0101::1",      // 6to4 (2002::/16)
+		"64:ff9b::7f00:1",        // NAT64 (64:ff9b::/96)
+		"2001:0000:4136:e378::1", // Teredo (2001::/32)
+		"198.18.0.1",             // Benchmarking (198.18.0.0/15)
+		"198.19.255.254",         // Benchmarking upper bound
+		"100.64.0.1",             // CGNAT
+		"169.254.169.254",        // Link-local / cloud metadata
+		"::ffff:127.0.0.1",       // IPv4-mapped loopback
 	}
 	for _, raw := range blocked {
 		ip := net.ParseIP(raw)
@@ -559,5 +559,49 @@ func TestParseCSVValidationHardening(t *testing.T) {
 	defer bigSrv.Close()
 	if _, err := LoadFromURLWithBase(context.Background(), "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms", bigSrv.URL); !errors.Is(err, ErrCSVTooLarge) {
 		t.Fatalf("expected LoadFromURLWithBase ErrCSVTooLarge, got %v", err)
+	}
+}
+
+func TestSSRFExtendedIPv6SIITZonesAndRedirectChecks(t *testing.T) {
+	for _, raw := range []string{
+		"::ffff:0:127.0.0.1",
+		"::ffff:0:169.254.169.254",
+		"fec0::1",
+		"100::1",
+		"64:ff9b:1::127.0.0.1",
+		"192.0.2.1",
+		"2001:db8::1",
+	} {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			t.Fatalf("invalid IP %q", raw)
+		}
+		if !IsBlockedIP(ip) {
+			t.Fatalf("expected IsBlockedIP(%q) == true", raw)
+		}
+	}
+
+	if err := validateHTTPSURL("https://[fe80::1%25eth0]/pic.png", true); err == nil {
+		t.Fatal("expected IPv6 zone ID URL to be rejected")
+	}
+
+	client := NewSafeHTTPClient(5 * time.Second)
+	if client.CheckRedirect == nil {
+		t.Fatal("expected NewSafeHTTPClient to set CheckRedirect")
+	}
+	httpsReq, _ := http.NewRequest(http.MethodGet, "https://example.com/start", nil)
+	httpTarget, _ := http.NewRequest(http.MethodGet, "http://example.com/downgrade", nil)
+	if err := client.CheckRedirect(httpTarget, []*http.Request{httpsReq}); err == nil {
+		t.Fatal("expected http:// redirect downgrade to be blocked")
+	}
+	privateTarget, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1/secret", nil)
+	if err := client.CheckRedirect(privateTarget, []*http.Request{httpsReq}); err == nil {
+		t.Fatal("expected private IP redirect target to be blocked")
+	}
+
+	// anyMatrixToStrings preserves integer formatting for float64 cells.
+	rows := anyMatrixToStrings([][]any{{"title", 1234567.0, true, nil}})
+	if rows[0][1] != "1234567" || rows[0][2] != "true" || rows[0][3] != "" {
+		t.Fatalf("unexpected anyMatrixToStrings formatting: %+v", rows)
 	}
 }

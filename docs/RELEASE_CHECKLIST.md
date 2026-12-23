@@ -1,6 +1,6 @@
 # SheetQuiz Release Checklist
 
-Use this checklist before and after deploying **SheetQuiz** (`sheetquiz` and `sheetquiz-host`) to Cloud Run.
+Use this checklist before and after deploying **SheetQuiz** (`sheetquiz-public` for open public demos such as `https://quiz.netdev.be`, or `sheetquiz` + `sheetquiz-host` for IAP-restricted deployments) to Cloud Run.
 
 ---
 
@@ -20,8 +20,8 @@ go test -count=1 -race ./...
 go test -fuzz=FuzzSanitizeNickname -fuzztime=5s ./internal/game
 go test -fuzz=FuzzParseCSV -fuzztime=5s ./internal/sheets
 
-# 4. Frontend JS syntax & Node unit tests (including live smoke auditor tests)
-for f in web/*.js; do [ -f "$f" ] && node --check "$f"; done
+# 4. Frontend JS/MJS syntax & Node 22 unit tests (including live smoke auditor tests)
+for f in web/*.js web/tests/*.mjs scripts/*.mjs; do [ -f "$f" ] && node --check "$f"; done
 node --test web/tests/frontend.test.mjs scripts/audit_live_site.test.mjs
 
 # 5. Secret scan (must exit 0 with zero findings)
@@ -32,24 +32,24 @@ trivy fs --scanners secret --exit-code 1 .
 - [ ] All Go tests pass with `-race` (zero data races, zero anti-spoiler violations).
 - [ ] All Node tests pass (`web/tests/frontend.test.mjs` and `scripts/audit_live_site.test.mjs`).
 - [ ] `trivy fs --scanners secret --exit-code 1 .` reports zero leaked credentials or keys.
-- [ ] No unintended `.env` or scratch files are included in the release commit/image.
+- [ ] No unintended `.env` or scratch files are included in the release commit/image (`.dockerignore` excludes `.env`, `.env.*`, `.github`, `scripts`).
 
 ---
 
 ## 2. Cloud Run Configuration Invariants
 
-SheetQuiz stores active quiz rooms and WebSocket connections in-memory inside single-goroutine room actors (`internal/game/room.go`). Verify these manifest settings in `deploy/gcp/cloudrun-sheetquiz.yaml` and `deploy/gcp/cloudrun-sheetquiz-host.yaml` before deploying:
+SheetQuiz stores active quiz rooms and WebSocket connections in-memory inside single-goroutine room actors (`internal/game/room.go`). Verify these manifest and live Cloud Run settings before and after deploying:
 
-- [ ] **`autoscaling.knative.dev/maxScale: "1"`** on `sheetquiz` (and `sheetquiz-host`) so all players and the host connect to the same in-memory room hub.
+- [ ] **`autoscaling.knative.dev/maxScale: "1"`** on the service (NEVER `> 1`, which splits active rooms and WebSockets across instances).
+- [ ] **`containerConcurrency: 250`** (supports `DefaultMaxPlayers = 200` + host/HTTP traffic on the single instance without premature queuing).
 - [ ] **`run.googleapis.com/sessionAffinity: "true"`** enabled to keep HTTP and WebSocket upgrades pinned consistently.
 - [ ] **`run.googleapis.com/cpu-throttling: "false"`** so room timers, ping keepalives, and WebSocket writers are not throttled between HTTP requests.
+- [ ] **`run.googleapis.com/startup-cpu-boost: "true"`** (`--cpu-boost`) for fast cold starts.
 - [ ] **`timeoutSeconds: 3600`** to allow long-lived WebSocket connections (up to 60 minutes).
-- [ ] **`SESSION_SECRET`** injected from Google Secret Manager (shared identically between `sheetquiz` and `sheetquiz-host` so signed host cookies and proxy IAP assertions validate cleanly; never leave empty in production).
-- [ ] **IAP & Host Auth**:
-  - `IAP_REQUIRED="true"` on both `sheetquiz` and `sheetquiz-host`.
-  - `IAP_AUDIENCE` matches `/projects/<PROJECT_NUMBER>/locations/<REGION>/services/sheetquiz-host`.
-  - `IAP_ADMIN_EMAILS` lists only authorized quiz hosts.
-  - `ALLOWED_ORIGINS`, `PUBLIC_BASE_URL`, and `HOST_BASE_URL` match the production custom domains (`quiz.netdev.be` / `host.quiz.netdev.be`).
+- [ ] **`SESSION_SECRET`** injected from Google Secret Manager (e.g. `sheetquiz-public-session-secret` for `sheetquiz-public`, or shared `sheetquiz-session-secret` between `sheetquiz` and `sheetquiz-host`; never leave empty in production).
+- [ ] **Mode-Specific Auth & Origin Settings**:
+  - **Open Public (`sheetquiz-public` at `https://quiz.netdev.be`)**: `IAP_REQUIRED="false"`, `PUBLIC_BASE_URL="https://quiz.netdev.be"`, `ALLOWED_ORIGINS="quiz.netdev.be"`, `GOOGLE_OAUTH_CLIENT_SECRET` unset (Google Drive Picker `drive.file` only).
+  - **IAP-Restricted (`sheetquiz` + `sheetquiz-host`)**: `IAP_REQUIRED="true"` on both services, `IAP_AUDIENCE` matches `/projects/<PROJECT_NUMBER>/locations/<REGION>/services/sheetquiz-host`, `IAP_ADMIN_EMAILS` lists only authorized quiz hosts, and `ALLOWED_ORIGINS` / `PUBLIC_BASE_URL` / `HOST_BASE_URL` match the production custom domains.
 
 ---
 
@@ -64,18 +64,18 @@ Confirm that production responses on `GET /` enforce all required headers from `
 | `X-Frame-Options` | `DENY` |
 | `Referrer-Policy` | `strict-origin-when-cross-origin` |
 | `Permissions-Policy` | `camera=(), microphone=(), geolocation=()` |
-| `Content-Security-Policy` | `script-src` MUST NOT contain `'unsafe-inline'` or `'unsafe-eval'`; `object-src 'none'`; `frame-ancestors 'none'` |
+| `Content-Security-Policy` | `script-src` MUST NOT contain `'unsafe-inline'` or `'unsafe-eval'`; `object-src 'none'`; `base-uri 'self'`; `form-action 'self'`; `frame-ancestors 'none'` |
 
-- [ ] If Google Analytics (`GA_MEASUREMENT_ID`) or Google Drive Picker (`GOOGLE_PICKER_APP_ID`) is enabled, verify the matching env vars are configured on **both** `sheetquiz` and `sheetquiz-host` so the proxy CSP allows the required Google script/frame origins without relaxing `script-src` to `'unsafe-inline'`.
+- [ ] If Google Analytics (`GA_MEASUREMENT_ID`) or Google Drive Picker (`GOOGLE_PICKER_APP_ID`) is enabled, verify the matching env vars are configured on all serving services (`sheetquiz` and `sheetquiz-host` when using the IAP proxy) so the CSP allows the required Google script/frame origins without relaxing `script-src` to `'unsafe-inline'`.
 
 ---
 
 ## 4. Post-Deploy Smoke Audit
 
-Run the zero-dependency read-only live smoke auditor against the deployed public URL immediately after traffic shifts to the new revision:
+Run the zero-dependency read-only live smoke auditor against the deployed public URL immediately after traffic shifts to the new revision (note: external `/healthz` returns Google Frontend 404 on Cloud Run custom domains, so `audit_live_site.mjs` defaults to `/api/healthz`):
 
 ```bash
-# Human-readable terminal summary (includes WebSocket untrusted-origin probe)
+# Auto-detects IAP_REQUIRED via GET /api/auth/me (safe & read-only, zero orphan rooms)
 node scripts/audit_live_site.mjs --base-url https://quiz.netdev.be --check-ws-origin
 
 # Markdown report (for release notes / PR comments)
@@ -86,16 +86,19 @@ node scripts/audit_live_site.mjs --base-url https://quiz.netdev.be --check-ws-or
 ```
 
 ### What the Smoke Auditor Verifies
-1. **`GET /healthz`** returns `HTTP 200` with `application/json` (`{"status":"ok"}`).
-2. **`GET /`** serves HSTS (`max-age >= 31536000`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, and a strict `Content-Security-Policy` with **no `'unsafe-inline'` or `'unsafe-eval'` in `script-src`**.
-3. **Anonymous `POST /api/rooms`** returns `HTTP 401` or `HTTP 403` when `IAP_REQUIRED=true` (fails immediately on `200`/`201`).
-4. **WebSocket origin check (`--check-ws-origin`)** confirms an untrusted `Origin` header is rejected (never upgraded to `HTTP 101`).
+1. **`GET /api/healthz`** (override via `--health-path`) returns `HTTP 200` with `application/json` (`{"status":"ok"}`).
+2. **`GET /`** serves HSTS (`max-age >= 31536000`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store`, `Content-Encoding: gzip` + `Vary: Accept-Encoding`, and a strict `Content-Security-Policy` (`script-src` free of `'unsafe-inline'`/`'unsafe-eval'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, `frame-ancestors 'none'`). Hashed assets (`?v=...`) are checked for `Cache-Control: ... immutable`.
+3. **`GET /api/auth/me`** and **`GET /api/voice/status`** return `HTTP 200` JSON with `Cache-Control: no-store`.
+4. **Room creation guard (`POST /api/rooms`)**:
+   - When `iap_required=true` (`--mode iap`): anonymous same-origin `POST /api/rooms` returns `HTTP 401` or `HTTP 403`.
+   - When `iap_required=false` (`--mode public`): cross-origin `POST /api/rooms` (`Origin: https://evil-origin.invalid`) returns `HTTP 403` (`csrfOriginGuard`) with **zero orphan rooms created**.
+5. **WebSocket origin check (`--check-ws-origin`)** confirms an untrusted `Origin` header is rejected before room lookup with `HTTP 403` (or `HTTP 401` behind IAP) — never `101` or `404`.
 
 ### Post-Deploy Sign-Off
 - [ ] `audit_live_site.mjs` exits `0` with all checks `PASS`.
-- [ ] Authenticated host on `https://host.quiz.netdev.be` can create a demo room, display QR code, and advance through `LOBBY -> QUESTION_ACTIVE -> QUESTION_REVEAL -> LEADERBOARD -> PODIUM`.
+- [ ] Host can launch a demo room, display QR code, and advance through `LOBBY -> QUESTION_ACTIVE -> QUESTION_REVEAL -> LEADERBOARD -> PODIUM` (with pause/extend/lock/kick/override controls working cleanly).
 - [ ] Player on mobile can join via `https://quiz.netdev.be`, submit MCQ and open-ended answers, and reconnect cleanly without losing score.
-- [ ] Cloud Run logs show zero unhandled panics, zero `SESSION_SECRET is empty` warnings, and expected `iap_required=true` startup line.
+- [ ] Cloud Run logs show zero unhandled panics and zero `SESSION_SECRET is empty` warnings.
 
 ---
 
@@ -105,9 +108,10 @@ If any post-deploy check fails:
 
 1. Immediately route 100% of traffic back to the previous known-good Cloud Run revision:
    ```bash
-   gcloud run services update-traffic sheetquiz \
+   gcloud run services update-traffic <SERVICE_NAME> \
+     --project <RUN_PROJECT> \
      --region <REGION> \
      --to-revisions <PREVIOUS_REVISION>=100
    ```
-2. Re-run `node scripts/audit_live_site.mjs --base-url https://quiz.netdev.be --check-ws-origin` to confirm recovery.
+2. Re-run `node scripts/audit_live_site.mjs --base-url <PUBLIC_BASE_URL> --check-ws-origin` to confirm recovery.
 3. Capture failing revision logs before deleting or superseding the bad revision.

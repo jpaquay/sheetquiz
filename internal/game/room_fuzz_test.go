@@ -63,6 +63,7 @@ func FuzzRoomJoinAndAnswer(f *testing.F) {
 	f.Add("=HYPERLINK(\"http://evil\")", 2, 99, strings.Repeat("x", 200))
 	f.Add("", -5, 0, "   ")
 	f.Add("🎯Player\x00Name", 1, 0, "Éléphant\u0301 Œuvre")
+	f.Add("Alice", 71, 99, strings.Repeat("x", 200))
 
 	f.Fuzz(func(t *testing.T, rawName string, qIdx int, choice int, answerText string) {
 		quiz := &sheets.QuizSpec{
@@ -314,15 +315,6 @@ func TestRoomConcurrentStressAndAntiSpoiler(t *testing.T) {
 		t.Fatalf("failed to register host")
 	}
 
-	// Drain host frames in the background so host connection is never evicted.
-	var hostWg sync.WaitGroup
-	hostWg.Add(1)
-	go func() {
-		defer hostWg.Done()
-		for range hostConn.SendCh {
-		}
-	}()
-
 	const numPlayers = 32
 	var (
 		secretIDsMu sync.RWMutex
@@ -332,6 +324,28 @@ func TestRoomConcurrentStressAndAntiSpoiler(t *testing.T) {
 		spoilerErrs atomic.Int32
 		activeSeen  atomic.Int64
 	)
+
+	// Drain host frames in the background so host connection is never evicted,
+	// and assert anti-spoiler invariants on host active frames as well.
+	var hostWg sync.WaitGroup
+	hostWg.Add(1)
+	go func() {
+		defer hostWg.Done()
+		for raw := range hostConn.SendCh {
+			var syncMsg StateSyncMsg
+			if err := json.Unmarshal(raw, &syncMsg); err == nil && syncMsg.Type == "STATE_SYNC" && syncMsg.Phase == PhaseQuestionActive {
+				activeSeen.Add(1)
+				if syncMsg.Question != nil && (syncMsg.Question.CorrectIndex != nil || syncMsg.Question.CorrectAnswer != "" || syncMsg.Question.Explanation != "") {
+					spoilerErrs.Add(1)
+					t.Errorf("SPOILER in host active STATE_SYNC question: %+v", syncMsg.Question)
+				}
+				if syncMsg.QuestionStats != nil || syncMsg.PodiumStats != nil {
+					spoilerErrs.Add(1)
+					t.Errorf("SPOILER in host active STATE_SYNC stats: q=%+v p=%+v", syncMsg.QuestionStats, syncMsg.PodiumStats)
+				}
+			}
+		}
+	}()
 
 	// Phase 1: Concurrent player joins (including duplicate & dirty nicknames).
 	var joinWg sync.WaitGroup
@@ -401,12 +415,15 @@ func TestRoomConcurrentStressAndAntiSpoiler(t *testing.T) {
 	}
 
 	// Player worker goroutines.
+	var registeredWg sync.WaitGroup
+	registeredWg.Add(len(joined))
 	for i, p := range joined {
 		stressWg.Add(1)
 		go func(idx int, pl PlayerState) {
 			defer stressWg.Done()
 			conn := &ClientConn{ID: pl.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
 			room.Register(conn)
+			registeredWg.Done()
 
 			readerDone := make(chan struct{})
 			go func(ch chan []byte) {
@@ -501,6 +518,7 @@ func TestRoomConcurrentStressAndAntiSpoiler(t *testing.T) {
 	stressWg.Add(1)
 	go func() {
 		defer stressWg.Done()
+		registeredWg.Wait()
 		lockTrue := true
 		lockFalse := false
 		for q := 0; q < len(quiz.Questions); q++ {

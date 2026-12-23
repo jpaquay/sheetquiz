@@ -17,7 +17,7 @@ func sanitizeHost(raw string) string {
 	if idx := strings.Index(clean, ","); idx != -1 {
 		clean = strings.TrimSpace(clean[:idx])
 	}
-	if clean == "" || strings.ContainsAny(clean, " \t\r\n/@\\?#") {
+	if clean == "" || len(clean) > 253 || strings.ContainsAny(clean, " \t\r\n/@\\?#") {
 		return ""
 	}
 	for i := 0; i < len(clean); i++ {
@@ -38,7 +38,7 @@ func sanitizePrefix(raw string) string {
 		clean = strings.TrimSpace(clean[:idx])
 	}
 	clean = strings.TrimRight(clean, "/")
-	if clean == "" {
+	if clean == "" || len(clean) > 128 {
 		return ""
 	}
 	for i := 0; i < len(clean); i++ {
@@ -129,6 +129,11 @@ func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 
 		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 

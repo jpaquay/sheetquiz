@@ -21,11 +21,15 @@ const DefaultMaxRooms = 200
 
 var ErrTooManyRooms = errors.New("too many active rooms")
 
+// DefaultEmptyRoomTTL bounds how long an abandoned room with zero connected clients is retained.
+const DefaultEmptyRoomTTL = 5 * time.Minute
+
 // Hub manages active quiz rooms and cleans up idle rooms after ttl.
 type Hub struct {
 	mu       sync.RWMutex
 	rooms    map[string]*Room
 	ttl      time.Duration
+	emptyTTL time.Duration
 	maxRooms int
 	ctx      context.Context
 	stop     context.CancelFunc
@@ -47,10 +51,15 @@ func NewHubWithMaxRooms(ttl, gcInterval time.Duration, maxRooms int) *Hub {
 	if maxRooms <= 0 {
 		maxRooms = DefaultMaxRooms
 	}
+	emptyTTL := ttl
+	if DefaultEmptyRoomTTL < emptyTTL {
+		emptyTTL = DefaultEmptyRoomTTL
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &Hub{
 		rooms:    make(map[string]*Room),
 		ttl:      ttl,
+		emptyTTL: emptyTTL,
 		maxRooms: maxRooms,
 		ctx:      ctx,
 		stop:     cancel,
@@ -70,6 +79,10 @@ func (h *Hub) CreateRoom(quiz *sheets.QuizSpec) (*Room, error) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	if h.ctx.Err() != nil {
+		return nil, ErrRoomClosed
+	}
 
 	if len(h.rooms) >= h.maxRooms {
 		expired = h.collectExpiredLocked(time.Now().UTC())
@@ -135,7 +148,8 @@ func (h *Hub) gcLoop(interval time.Duration) {
 func (h *Hub) collectExpiredLocked(now time.Time) []*Room {
 	var expired []*Room
 	for code, r := range h.rooms {
-		if now.Sub(r.LastActivity()) > h.ttl {
+		idle := now.Sub(r.LastActivity())
+		if idle > h.ttl || (r.ConnectedCount() == 0 && idle > h.emptyTTL) {
 			delete(h.rooms, code)
 			expired = append(expired, r)
 		}

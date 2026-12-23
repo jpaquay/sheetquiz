@@ -195,11 +195,15 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealth)
+	mux.HandleFunc("GET /api/healthz", handleHealth)
 	mux.HandleFunc("GET /readyz", handleHealth)
+
+	allowInsecureWS := isLocalHTTPMode(cfg.publicBaseURL, cfg.hostBaseURL)
 
 	var (
 		googleConfigured bool
 		hub              *game.Hub
+		voiceService     *voice.Service
 		handler          http.Handler
 	)
 	if cfg.hostProxyTarget != "" {
@@ -207,7 +211,7 @@ func main() {
 		if err != nil || targetURL.Scheme == "" || targetURL.Host == "" {
 			log.Fatalf("invalid HOST_PROXY_TARGET %q", cfg.hostProxyTarget)
 		}
-		handler = buildHostProxyHandler(mux, targetURL, iapVerifier, signer.KeyMaterial(), buildContentSecurityPolicy(cfg.gaMeasurementID != "", cfg.picker.Enabled()))
+		handler = buildHostProxyHandler(mux, targetURL, iapVerifier, signer.KeyMaterial(), buildContentSecurityPolicy(cfg.gaMeasurementID != "", cfg.picker.Enabled(), allowInsecureWS))
 	} else {
 		googleOAuth, err := auth.NewGoogleOAuth(auth.GoogleOAuthConfig{
 			ClientID:      cfg.googleClientID,
@@ -222,7 +226,7 @@ func main() {
 		googleConfigured = googleOAuth.Configured()
 		origins := allowedOriginPatterns(cfg.publicBaseURL, cfg.hostBaseURL, cfg.allowedOrigins)
 		cfg.voice.AllowedOriginPatterns = origins
-		voiceService := voice.NewService(cfg.voice)
+		voiceService = voice.NewService(cfg.voice)
 
 		hub = game.NewHub(cfg.roomTTL, time.Minute)
 		defer hub.Close()
@@ -230,10 +234,11 @@ func main() {
 		handler = buildAppHandler(mux, hub, signer, iapVerifier, googleOAuth, voiceService, cfg.publicBaseURL, cfg.hostBaseURL, origins, cfg.gaMeasurementID, cfg.gaCookieDomain, cfg.picker)
 	}
 
-	srv := newHTTPServer(":"+cfg.port, handler)
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	srv := newHTTPServer(":"+cfg.port, handler)
+	srv.BaseContext = func(net.Listener) context.Context { return ctx }
 
 	go func() {
 		log.Printf("sheetquiz listening on :%s (proxy_mode=%v, iap_required=%v, google_oauth=%v, google_picker=%v, gemini_live=%v, voice_model=%s, ga_enabled=%v)",
@@ -245,9 +250,25 @@ func main() {
 
 	<-ctx.Done()
 	log.Printf("shutting down gracefully...")
+	if voiceService != nil {
+		voiceService.Close()
+	}
+	if hub != nil {
+		hub.Close()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+func isLocalHTTPMode(publicBaseURL, hostBaseURL string) bool {
+	for _, raw := range []string{publicBaseURL, hostBaseURL} {
+		trimmed := strings.ToLower(strings.TrimSpace(raw))
+		if strings.HasPrefix(trimmed, "https://") {
+			return false
+		}
+	}
+	return true
 }
 
 func buildAppHandler(
@@ -269,11 +290,15 @@ func buildAppHandler(
 		pickerCfg = picker[0]
 	}
 	createLimiter := newIPRateLimiter(10, time.Minute)
-	joinLimiter := newIPRateLimiter(30, time.Minute)
-	roomInfoLimiter := newIPRateLimiter(60, time.Minute)
-	qrLimiter := newIPRateLimiter(30, time.Minute)
+	globalCreateLimiter := newIPRateLimiter(60, time.Minute)
+	joinLimiter := newIPRateLimiter(120, time.Minute)
+	roomInfoLimiter := newIPRateLimiter(240, time.Minute)
+	qrLimiter := newIPRateLimiter(60, time.Minute)
 	exportLimiter := newIPRateLimiter(20, time.Minute)
+	globalExportLimiter := newIPRateLimiter(60, time.Minute)
 	oauthLimiter := newIPRateLimiter(20, time.Minute)
+	wsLimiter := newIPRateLimiter(120, time.Minute)
+	authMeLimiter := newIPRateLimiter(120, time.Minute)
 
 	cleanGAID := validGAMeasurementID(gaMeasurementID)
 	cleanGADomain := validGACookieDomain(gaCookieDomain)
@@ -282,25 +307,26 @@ func buildAppHandler(
 	mux.HandleFunc("GET /index.html", indexHandler)
 	mux.HandleFunc("GET /host", indexHandler)
 	mux.HandleFunc("GET /host/", handleHostTrailingSlashRedirect)
-	mux.HandleFunc("GET /api/auth/me", handleAuthMe(iapVerifier, googleOAuth, pickerCfg, hostBaseURL))
+	mux.Handle("GET /api/auth/me", rateLimitMiddleware(authMeLimiter, handleAuthMe(iapVerifier, googleOAuth, pickerCfg, hostBaseURL)))
 	if googleOAuth != nil {
 		mux.Handle("GET /api/oauth/google/start", rateLimitMiddleware(oauthLimiter, googleOAuth.HandleStart(iapVerifier)))
 		mux.Handle("GET /api/oauth/google/callback", rateLimitMiddleware(oauthLimiter, googleOAuth.HandleCallback(iapVerifier)))
 		mux.Handle("POST /api/oauth/google/disconnect", csrfOriginGuard(wsOrigins, rateLimitMiddleware(oauthLimiter, googleOAuth.HandleDisconnect())))
 	}
 	if voiceService != nil {
-		mux.HandleFunc("GET /api/voice/status", voiceService.HandleStatus)
-		mux.HandleFunc("GET /ws/voice", voiceService.HandleWS(hub, signer))
+		mux.Handle("GET /api/voice/status", rateLimitMiddleware(authMeLimiter, http.HandlerFunc(voiceService.HandleStatus)))
+		mux.Handle("GET /ws/voice", rateLimitMiddleware(wsLimiter, voiceService.HandleWS(hub, signer)))
 	}
-	mux.Handle("POST /api/rooms", csrfOriginGuard(wsOrigins, rateLimitMiddleware(createLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, pickerCfg, publicBaseURL))))
+	mux.Handle("POST /api/rooms", csrfOriginGuard(wsOrigins, rateLimitMiddleware(createLimiter, globalRateLimitMiddleware(globalCreateLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, pickerCfg, publicBaseURL)))))
 	mux.Handle("GET /api/rooms/{code}", rateLimitMiddleware(roomInfoLimiter, handleGetRoom(hub)))
 	mux.Handle("GET /api/rooms/{code}/qr", rateLimitMiddleware(qrLimiter, qr.Handler(hub, publicBaseURL)))
-	mux.Handle("GET /api/rooms/{code}/export.csv", rateLimitMiddleware(exportLimiter, handleExportRoomCSV(hub, signer)))
-	mux.Handle("POST /api/rooms/{code}/join", rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer)))
-	mux.HandleFunc("GET /ws", handleWS(hub, signer, wsOrigins))
+	mux.Handle("GET /api/rooms/{code}/export.csv", rateLimitMiddleware(exportLimiter, globalRateLimitMiddleware(globalExportLimiter, handleExportRoomCSV(hub, signer))))
+	mux.Handle("POST /api/rooms/{code}/join", csrfOriginGuard(wsOrigins, rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer))))
+	mux.Handle("GET /ws", rateLimitMiddleware(wsLimiter, handleWS(hub, signer, wsOrigins)))
 	mux.Handle("GET /", http.FileServerFS(web.Assets))
 
-	return securityHeadersMiddleware(buildContentSecurityPolicy(cleanGAID != "", pickerCfg.Enabled()), cacheControlMiddleware(gzipMiddleware(mux)))
+	allowInsecureWS := isLocalHTTPMode(publicBaseURL, hostBaseURL)
+	return securityHeadersMiddleware(buildContentSecurityPolicy(cleanGAID != "", pickerCfg.Enabled(), allowInsecureWS), cacheControlMiddleware(gzipMiddleware(mux)))
 }
 
 func handleHostTrailingSlashRedirect(w http.ResponseWriter, r *http.Request) {
@@ -461,6 +487,7 @@ func newHostProxyHandlerWithTransport(target *url.URL, iap *auth.IAPVerifier, pr
 		Transport: tr,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			origHost := pr.In.Host
+			pr.SetXForwarded()
 			pr.SetURL(target)
 			pr.Out.Host = target.Host
 			proto := "http"
@@ -701,6 +728,9 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 			}
 		}
 
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+
 		var req createRoomRequest
 		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 		if strings.HasPrefix(ct, "multipart/form-data") {
@@ -724,6 +754,7 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 				req.QuestionsCSV = req.CSV
 			}
 		}
+		_ = rc.SetReadDeadline(time.Time{})
 
 		var (
 			spec *sheets.QuizSpec
@@ -874,53 +905,20 @@ func authenticateHostRequest(r *http.Request, signer *auth.Signer, roomCode stri
 	return http.StatusUnauthorized, false
 }
 
-func snapshotRoomState(ctx context.Context, room *game.Room) (*game.StateSyncMsg, error) {
-	observer := &game.ClientConn{
-		IsHost: true,
-		Conn:   new(websocket.Conn),
-		SendCh: make(chan []byte, 4),
-	}
-	if !room.Register(observer) {
-		select {
-		case <-room.Done():
-			return nil, game.ErrRoomClosed
-		default:
-			return nil, errors.New("room busy")
-		}
-	}
-	defer room.Unregister(observer)
-
-	snapCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	for {
-		select {
-		case raw, open := <-observer.SendCh:
-			if !open {
-				return nil, game.ErrRoomClosed
-			}
-			var msg game.StateSyncMsg
-			if err := json.Unmarshal(raw, &msg); err != nil {
-				continue
-			}
-			if msg.Type == "STATE_SYNC" {
-				return &msg, nil
-			}
-		case <-room.Done():
-			return nil, game.ErrRoomClosed
-		case <-snapCtx.Done():
-			return nil, snapCtx.Err()
-		}
-	}
-}
-
 func sanitizeCSVCell(s string) string {
 	if s == "" {
 		return s
 	}
 	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	case '=', '+', '-', '@', '\t', '\r', '\n':
 		return "'" + s
+	}
+	trimmed := strings.TrimLeft(s, " \t\r\n\v\f")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
 	}
 	return s
 }
@@ -957,7 +955,7 @@ func handleExportRoomCSV(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 			return
 		}
 
-		snap, err := snapshotRoomState(r.Context(), room)
+		standings, err := room.Standings(r.Context())
 		if err != nil {
 			if errors.Is(err, game.ErrRoomClosed) {
 				writeError(w, http.StatusGone, "room unavailable")
@@ -970,7 +968,7 @@ func handleExportRoomCSV(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 		var buf bytes.Buffer
 		cw := csv.NewWriter(&buf)
 		_ = cw.Write([]string{"rank", "name", "score", "streak", "connected"})
-		for i, p := range snap.Players {
+		for i, p := range standings {
 			_ = cw.Write([]string{
 				strconv.Itoa(i + 1),
 				sanitizeCSVCell(p.Name),
@@ -1003,6 +1001,8 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 			return
 		}
 
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 		var req struct {
 			Name string `json:"name"`
 		}
@@ -1010,6 +1010,7 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid JSON request body")
 			return
 		}
+		_ = rc.SetReadDeadline(time.Time{})
 
 		player, err := room.JoinPlayer(r.Context(), req.Name)
 		if err != nil {
@@ -1043,8 +1044,79 @@ var (
 	wsPingTimeout  = 10 * time.Second
 )
 
+func isAllowedWSOrigin(r *http.Request, originPatterns []string) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	originHost := strings.ToLower(u.Host)
+	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
+		return true
+	}
+	for _, p := range originPatterns {
+		pattern := strings.ToLower(strings.TrimSpace(p))
+		if pattern == "" {
+			continue
+		}
+		if originHost == pattern {
+			return true
+		}
+		if ok, err := path.Match(pattern, originHost); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+type wsMsgRateLimiter struct {
+	burst    float64
+	ratePerS float64
+	tokens   float64
+	lastSeen time.Time
+}
+
+func newWSMsgRateLimiter(isHost bool) *wsMsgRateLimiter {
+	burst := 30.0
+	rate := 15.0
+	if isHost {
+		burst = 120.0
+		rate = 60.0
+	}
+	return &wsMsgRateLimiter{
+		burst:    burst,
+		ratePerS: rate,
+		tokens:   burst,
+		lastSeen: time.Now(),
+	}
+}
+
+func (l *wsMsgRateLimiter) allow() bool {
+	now := time.Now()
+	if elapsed := now.Sub(l.lastSeen).Seconds(); elapsed > 0 {
+		l.tokens += elapsed * l.ratePerS
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+	}
+	l.lastSeen = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens -= 1
+	return true
+}
+
 func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedWSOrigin(r, originPatterns) {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
+			return
+		}
+
 		code := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("room")))
 		room, ok := hub.GetRoom(code)
 		if !ok {
@@ -1067,11 +1139,15 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.
 		}
 		conn.SetReadLimit(wsReadLimitBytes)
 
+		sendBufSize := 64
+		if role == auth.RoleHost {
+			sendBufSize = 128
+		}
 		client := &game.ClientConn{
 			ID:     playerID,
 			IsHost: role == auth.RoleHost,
 			Conn:   conn,
-			SendCh: make(chan []byte, 32),
+			SendCh: make(chan []byte, sendBufSize),
 		}
 
 		if !room.Register(client) {
@@ -1136,11 +1212,15 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.
 			}
 		}()
 
+		inLimiter := newWSMsgRateLimiter(client.IsHost)
 	readLoop:
 		for {
 			_, data, err := conn.Read(wsCtx)
 			if err != nil {
 				break
+			}
+			if !inLimiter.allow() {
+				continue
 			}
 			var msg game.InboundMsg
 			if err := json.Unmarshal(data, &msg); err != nil {
@@ -1220,12 +1300,11 @@ func isTrustedOriginHost(r *http.Request, origin string, allowedHosts []string) 
 	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
 		return true
 	}
-	if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
-		if idx := strings.Index(fwdHost, ","); idx != -1 {
-			fwdHost = strings.TrimSpace(fwdHost[:idx])
-		}
-		if fwdHost != "" && originHost == strings.ToLower(fwdHost) {
-			return true
+	if isTrustedProxyAddr(r.RemoteAddr) {
+		if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" && !strings.Contains(fwdHost, ",") {
+			if originHost == strings.ToLower(fwdHost) {
+				return true
+			}
 		}
 	}
 	for _, allowed := range allowedHosts {
@@ -1236,7 +1315,12 @@ func isTrustedOriginHost(r *http.Request, origin string, allowedHosts []string) 
 	return false
 }
 
-func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool) string {
+func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool, allowInsecureWS ...bool) string {
+	insecureWS := false
+	if len(allowInsecureWS) > 0 {
+		insecureWS = allowInsecureWS[0]
+	}
+
 	scriptSrc := "'self'"
 	if analyticsEnabled {
 		scriptSrc += " https://www.googletagmanager.com https://*.googletagmanager.com"
@@ -1245,12 +1329,20 @@ func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool) string {
 		scriptSrc += " https://apis.google.com https://accounts.google.com"
 	}
 
-	styleSrc := "'self' 'unsafe-inline'"
+	styleSrc := "'self'"
 	if pickerEnabled {
-		styleSrc += " https://accounts.google.com"
+		styleSrc += " 'unsafe-inline' https://accounts.google.com"
 	}
 
-	connectSrc := "'self' wss: ws:"
+	imgSrc := "'self' https:"
+	if pickerEnabled {
+		imgSrc += " data:"
+	}
+
+	connectSrc := "'self' wss:"
+	if insecureWS {
+		connectSrc += " ws:"
+	}
 	if analyticsEnabled {
 		connectSrc += " https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com"
 	}
@@ -1260,12 +1352,13 @@ func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool) string {
 
 	csp := "default-src 'self'; script-src " + scriptSrc +
 		"; style-src " + styleSrc +
-		"; img-src 'self' https: data:; media-src 'self' blob:; connect-src " + connectSrc +
+		"; img-src " + imgSrc +
+		"; media-src 'self' blob:; connect-src " + connectSrc +
 		"; font-src 'self' data:"
 	if pickerEnabled {
 		csp += "; frame-src 'self' https://docs.google.com https://accounts.google.com"
 	}
-	csp += "; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+	csp += "; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 	return csp
 }
 
@@ -1355,6 +1448,35 @@ func cacheControlMiddleware(next http.Handler) http.Handler {
 	return cacheControlMiddlewareWithHashes(assetHashes, next)
 }
 
+type cacheStatusWriter struct {
+	http.ResponseWriter
+	publicVal string
+	applied   bool
+}
+
+func (cw *cacheStatusWriter) WriteHeader(status int) {
+	if !cw.applied {
+		cw.applied = true
+		if status >= 400 {
+			cw.ResponseWriter.Header().Set("Cache-Control", "no-store")
+		} else if cw.ResponseWriter.Header().Get("Cache-Control") == "" {
+			cw.ResponseWriter.Header().Set("Cache-Control", cw.publicVal)
+		}
+	}
+	cw.ResponseWriter.WriteHeader(status)
+}
+
+func (cw *cacheStatusWriter) Write(p []byte) (int, error) {
+	if !cw.applied {
+		cw.WriteHeader(http.StatusOK)
+	}
+	return cw.ResponseWriter.Write(p)
+}
+
+func (cw *cacheStatusWriter) Unwrap() http.ResponseWriter {
+	return cw.ResponseWriter
+}
+
 func cacheControlMiddlewareWithHashes(hashes map[string]string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isWebSocketRequest(r) {
@@ -1369,11 +1491,13 @@ func cacheControlMiddlewareWithHashes(hashes map[string]string, next http.Handle
 			switch strings.ToLower(path.Ext(p)) {
 			case ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2", ".webmanifest":
 				name := strings.TrimPrefix(path.Clean(p), "/")
+				publicVal := "public, max-age=300, stale-while-revalidate=600"
 				if expected, ok := hashes[name]; ok && expected != "" && r.URL.Query().Get("v") == expected {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				} else {
-					w.Header().Set("Cache-Control", "public, max-age=300, stale-while-revalidate=600")
+					publicVal = "public, max-age=31536000, immutable"
 				}
+				cw := &cacheStatusWriter{ResponseWriter: w, publicVal: publicVal}
+				next.ServeHTTP(cw, r)
+				return
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -1386,6 +1510,32 @@ var gzipWriterPool = sync.Pool{
 	},
 }
 
+func acceptsGzip(headerVal string) bool {
+	if headerVal == "" {
+		return false
+	}
+	for _, item := range strings.Split(strings.ToLower(headerVal), ",") {
+		parts := strings.Split(strings.TrimSpace(item), ";")
+		enc := strings.TrimSpace(parts[0])
+		if enc != "gzip" {
+			continue
+		}
+		zeroQ := false
+		for _, p := range parts[1:] {
+			kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
+			if len(kv) == 2 && strings.TrimSpace(kv[0]) == "q" {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil && q == 0 {
+					zeroQ = true
+				}
+			}
+		}
+		if !zeroQ {
+			return true
+		}
+	}
+	return false
+}
+
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Never wrap WebSocket upgrade routes so http.Hijacker remains directly available.
@@ -1393,7 +1543,12 @@ func gzipMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
+		if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		switch r.URL.Path {
+		case "/healthz", "/api/healthz", "/readyz":
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -1605,33 +1760,85 @@ func rateLimitMiddleware(limiter *ipRateLimiter, next http.Handler) http.Handler
 	})
 }
 
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		var fallback string
-		for i := len(parts) - 1; i >= 0; i-- {
-			raw := strings.TrimSpace(parts[i])
-			ip := net.ParseIP(raw)
-			if ip == nil {
-				continue
-			}
-			if fallback == "" {
-				fallback = ip.String()
-			}
-			if !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
-				return ip.String()
-			}
+func globalRateLimitMiddleware(limiter *ipRateLimiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !limiter.Allow("_global") {
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusTooManyRequests, "service busy, please retry shortly")
+			return
 		}
-		if fallback != "" {
-			return fallback
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isTrustedProxyAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+func normalizeRateLimitIP(ip net.IP) string {
+	if ip == nil {
+		return "unknown"
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String()
+}
+
+var _, cgnatCIDR, _ = net.ParseCIDR("100.64.0.0/10")
+
+func isInternalProxyIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() ||
+		cgnatCIDR.Contains(ip)
+}
+
+func clientIP(r *http.Request) string {
+	if isTrustedProxyAddr(r.RemoteAddr) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				raw := strings.TrimSpace(parts[i])
+				ip := net.ParseIP(raw)
+				if ip == nil {
+					continue
+				}
+				if !isInternalProxyIP(ip) {
+					return normalizeRateLimitIP(ip)
+				}
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err == nil && host != "" {
+		if ip := net.ParseIP(host); ip != nil {
+			return normalizeRateLimitIP(ip)
+		}
 		return host
 	}
 	if r.RemoteAddr != "" {
-		return strings.TrimSpace(r.RemoteAddr)
+		trimmed := strings.TrimSpace(r.RemoteAddr)
+		if ip := net.ParseIP(trimmed); ip != nil {
+			return normalizeRateLimitIP(ip)
+		}
+		return trimmed
 	}
 	return "unknown"
 }

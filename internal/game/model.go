@@ -48,6 +48,7 @@ type RoundAnswer struct {
 	Text       string    `json:"-"`
 	Correct    bool      `json:"-"`
 	Points     int       `json:"-"`
+	ResponseMs int64     `json:"-"`
 	AnsweredAt time.Time `json:"-"`
 }
 
@@ -59,6 +60,46 @@ type QuestionNavItem struct {
 	Status        QuestionStatus `json:"status"`
 	AnsweredCount int            `json:"answered_count"`
 	OptionCount   int            `json:"option_count,omitempty"`
+	ImageURL      string         `json:"image_url,omitempty"`
+	ImageAlt      string         `json:"image_alt,omitempty"`
+}
+
+// FastestResponder summarizes the fastest correct player for a revealed question.
+type FastestResponder struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	ResponseMs int64  `json:"response_ms"`
+}
+
+// QuestionStats summarizes per-round accuracy and response speed on QUESTION_REVEAL.
+type QuestionStats struct {
+	AnsweredCount  int               `json:"answered_count"`
+	CorrectCount   int               `json:"correct_count"`
+	AccuracyPct    int               `json:"accuracy_pct"`
+	AvgResponseMs  int64             `json:"avg_response_ms"`
+	FastestCorrect *FastestResponder `json:"fastest_correct,omitempty"`
+}
+
+// FastestPlayerStat identifies the player with the lowest average response time on PODIUM.
+type FastestPlayerStat struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	AvgResponseMs int64  `json:"avg_response_ms"`
+}
+
+// StreakPlayerStat identifies the player with the longest correct streak on PODIUM.
+type StreakPlayerStat struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Streak int    `json:"streak"`
+}
+
+// PodiumStats summarizes overall quiz accuracy and standout awards on PODIUM.
+type PodiumStats struct {
+	TotalQuestionsPlayed int                `json:"total_questions_played"`
+	AvgAccuracyPct       int                `json:"avg_accuracy_pct"`
+	FastestPlayer        *FastestPlayerStat `json:"fastest_player,omitempty"`
+	LongestStreakPlayer  *StreakPlayerStat  `json:"longest_streak_player,omitempty"`
 }
 
 // QuestionSnapshot provides an actor-synchronized view of a question for the voice service.
@@ -159,6 +200,8 @@ type StateSyncMsg struct {
 	Answered        int               `json:"answered"`
 	TotalConnected  int               `json:"total_connected"`
 	Self            *PlayerSelfView   `json:"self,omitempty"`
+	QuestionStats   *QuestionStats    `json:"question_stats,omitempty"`
+	PodiumStats     *PodiumStats      `json:"podium_stats,omitempty"`
 }
 
 // LobbyUpdateMsg notifies connected clients of roster/connection changes.
@@ -183,6 +226,7 @@ type RevealMsg struct {
 	Counts        []int             `json:"counts,omitempty"`
 	OpenAnswers   []OpenAnswerEntry `json:"open_answers,omitempty"`
 	Leaderboard   []PlayerState     `json:"leaderboard"`
+	QuestionStats *QuestionStats    `json:"question_stats,omitempty"`
 }
 
 // AnswerAckMsg confirms receipt (or rejection) of a player's answer for the active question.
@@ -235,16 +279,21 @@ func IsOpenAnswerCorrect(q sheets.QuestionSpec, raw string) bool {
 	}
 
 	if q.Type == sheets.QuestionTypeNumber {
-		guess, err := sheets.ParseFlexibleFloat(trimmed)
+		numInput := strings.ReplaceAll(trimmed, "\u2212", "-")
+		guess, err := sheets.ParseFlexibleFloat(numInput)
 		if err != nil {
 			return false
 		}
+		tol := q.Tolerance
+		if math.IsNaN(tol) || tol < 0 {
+			tol = 0
+		}
 		for _, ans := range q.AcceptedAnswers {
-			target, err := sheets.ParseFlexibleFloat(ans)
+			target, err := sheets.ParseFlexibleFloat(strings.ReplaceAll(ans, "\u2212", "-"))
 			if err != nil {
 				continue
 			}
-			if math.Abs(guess-target) <= q.Tolerance+1e-9 {
+			if math.Abs(guess-target) <= tol+1e-9 {
 				return true
 			}
 		}
@@ -270,8 +319,8 @@ func normalizeAnswerText(s string) string {
 	var b strings.Builder
 	prevSpace := true
 	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if unicode.Is(unicode.Mn, r) {
-			// Skip NFD combining diacritical marks without introducing a space.
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Cf, r) {
+			// Skip NFD combining diacritical marks and invisible format characters without introducing a space.
 			continue
 		}
 		switch r {
@@ -302,22 +351,36 @@ func normalizeAnswerText(s string) string {
 
 func foldAccent(r rune) rune {
 	switch r {
-	case 'à', 'á', 'â', 'ä', 'ã', 'å':
+	case 'à', 'á', 'â', 'ä', 'ã', 'å', 'ā', 'ă', 'ą':
 		return 'a'
-	case 'ç':
+	case 'ç', 'ć', 'ĉ', 'ċ', 'č':
 		return 'c'
-	case 'è', 'é', 'ê', 'ë':
+	case 'ď', 'đ':
+		return 'd'
+	case 'è', 'é', 'ê', 'ë', 'ē', 'ĕ', 'ė', 'ę', 'ě':
 		return 'e'
-	case 'ì', 'í', 'î', 'ï':
+	case 'ğ', 'ĝ', 'ġ', 'ģ':
+		return 'g'
+	case 'ì', 'í', 'î', 'ï', 'ĩ', 'ī', 'ĭ', 'į', 'ı':
 		return 'i'
-	case 'ñ':
+	case 'ł':
+		return 'l'
+	case 'ñ', 'ń', 'ņ', 'ň':
 		return 'n'
-	case 'ò', 'ó', 'ô', 'ö', 'õ':
+	case 'ò', 'ó', 'ô', 'ö', 'õ', 'ø', 'ō', 'ŏ', 'ő':
 		return 'o'
-	case 'ù', 'ú', 'û', 'ü':
+	case 'ŕ', 'ŗ', 'ř':
+		return 'r'
+	case 'ś', 'ŝ', 'ş', 'š':
+		return 's'
+	case 'ţ', 'ť', 'ŧ':
+		return 't'
+	case 'ù', 'ú', 'û', 'ü', 'ũ', 'ū', 'ŭ', 'ů', 'ű', 'ų':
 		return 'u'
-	case 'ý', 'ÿ':
+	case 'ý', 'ÿ', 'ŷ':
 		return 'y'
+	case 'ź', 'ż', 'ž':
+		return 'z'
 	default:
 		return r
 	}

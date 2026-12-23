@@ -195,6 +195,10 @@ func anyMatrixToStrings(in [][]any) [][]string {
 				srow[j] = ""
 			case string:
 				srow[j] = v
+			case float64:
+				srow[j] = strconv.FormatFloat(v, 'f', -1, 64)
+			case bool:
+				srow[j] = strconv.FormatBool(v)
 			default:
 				srow[j] = fmt.Sprint(v)
 			}
@@ -703,8 +707,12 @@ func fetchTabCSVBytes(ctx context.Context, client *http.Client, baseURL, sheetID
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	trimmed := strings.ToLower(strings.TrimSpace(string(data)))
-	if strings.Contains(ct, "text/html") || strings.HasPrefix(trimmed, "<!doctype html") || strings.HasPrefix(trimmed, "<html") {
+	prefix := data
+	if len(prefix) > 512 {
+		prefix = prefix[:512]
+	}
+	trimmed := bytes.ToLower(bytes.TrimSpace(prefix))
+	if strings.Contains(ct, "text/html") || bytes.HasPrefix(trimmed, []byte("<!doctype html")) || bytes.HasPrefix(trimmed, []byte("<html")) {
 		return nil, ErrPublicSheetAuthGate
 	}
 	return data, nil
@@ -714,29 +722,45 @@ var (
 	_, cgnatNet, _      = net.ParseCIDR("100.64.0.0/10")
 	_, thisNet, _       = net.ParseCIDR("0.0.0.0/8")
 	_, linkLocal4, _    = net.ParseCIDR("169.254.0.0/16")
+	_, ietfProto4, _    = net.ParseCIDR("192.0.0.0/24")
+	_, testNet1, _      = net.ParseCIDR("192.0.2.0/24")
 	_, benchmark4Net, _ = net.ParseCIDR("198.18.0.0/15")
+	_, testNet2, _      = net.ParseCIDR("198.51.100.0/24")
+	_, testNet3, _      = net.ParseCIDR("203.0.113.0/24")
 	_, reserved4Net, _  = net.ParseCIDR("240.0.0.0/4")
 	_, ula6Net, _       = net.ParseCIDR("fc00::/7")
+	_, siteLocal6Net, _ = net.ParseCIDR("fec0::/10")
 	_, nat64Net, _      = net.ParseCIDR("64:ff9b::/96")
+	_, nat64LocalNet, _ = net.ParseCIDR("64:ff9b:1::/48")
+	_, siitNet, _       = net.ParseCIDR("::ffff:0:0:0/96")
+	_, discard6Net, _   = net.ParseCIDR("100::/64")
+	_, doc6Net, _       = net.ParseCIDR("2001:db8::/32")
+	_, bmwg6Net, _      = net.ParseCIDR("2001:2::/48")
 	_, sixToFourNet, _  = net.ParseCIDR("2002::/16")
 	_, teredoNet, _     = net.ParseCIDR("2001::/32")
 )
 
 // IsBlockedIP reports whether ip belongs to loopback, private (RFC1918 / fc00::/7),
-// link-local (169.254.0.0/16 / fe80::/10), CGNAT, NAT64, 6to4, Teredo, benchmark, reserved, multicast, or unspecified ranges.
+// link-local (169.254.0.0/16 / fe80::/10), CGNAT, NAT64, SIIT, 6to4, Teredo, benchmark, reserved, test-net, multicast, or unspecified ranges.
 func IsBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
 		ip = ip4
+	} else if ip16 := ip.To16(); ip16 != nil && siitNet.Contains(ip16) {
+		// Check embedded IPv4 inside ::ffff:0:0:0/96 (SIIT IPv4-translated).
+		return IsBlockedIP(net.IP(ip16[12:16]))
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
 	if linkLocal4.Contains(ip) || cgnatNet.Contains(ip) || thisNet.Contains(ip) ||
+		ietfProto4.Contains(ip) || testNet1.Contains(ip) || testNet2.Contains(ip) || testNet3.Contains(ip) ||
 		benchmark4Net.Contains(ip) || reserved4Net.Contains(ip) ||
-		ula6Net.Contains(ip) || nat64Net.Contains(ip) ||
+		ula6Net.Contains(ip) || siteLocal6Net.Contains(ip) ||
+		nat64Net.Contains(ip) || nat64LocalNet.Contains(ip) ||
+		discard6Net.Contains(ip) || doc6Net.Contains(ip) || bmwg6Net.Contains(ip) ||
 		sixToFourNet.Contains(ip) || teredoNet.Contains(ip) {
 		return true
 	}
@@ -789,13 +813,23 @@ func safeDialWithDeps(
 	return nil, lastErr
 }
 
-// NewSafeHTTPClient returns an HTTP client whose transport blocks SSRF destinations on dial.
+// NewSafeHTTPClient returns an HTTP client whose transport blocks SSRF destinations on dial
+// and restricts redirects to safe https:// destinations.
 func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = SafeDialContext
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("stopped after 5 redirects")
+			}
+			if err := validateHTTPSURL(req.URL.String(), true); err != nil {
+				return fmt.Errorf("blocked redirect destination: %w", err)
+			}
+			return nil
+		},
 	}
 }
 
@@ -843,7 +877,7 @@ func validateHTTPSURL(raw string, requireHTTPS bool) error {
 	}
 
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if isBlockedHostname(host) {
+	if strings.Contains(host, "%") || isBlockedHostname(host) {
 		return errors.New("internal or localhost URLs are not allowed")
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -859,9 +893,13 @@ func validateHTTPSURL(raw string, requireHTTPS bool) error {
 }
 
 func indexHeaders(row []string) map[string]int {
-	m := make(map[string]int, len(row))
-	for i, h := range row {
-		clean := strings.TrimPrefix(strings.TrimSpace(h), "\ufeff")
+	limit := len(row)
+	if limit > 256 {
+		limit = 256
+	}
+	m := make(map[string]int, limit)
+	for i := 0; i < limit; i++ {
+		clean := strings.TrimPrefix(strings.TrimSpace(row[i]), "\ufeff")
 		m[strings.ToLower(clean)] = i
 	}
 	return m

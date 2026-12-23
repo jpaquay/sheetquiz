@@ -1,5 +1,5 @@
 # Cloud Build configuration for SheetQuiz
-# Runs Go vet + unit tests before building and pushing the production scratch image.
+# Runs formatting, Go vet, race-enabled Go tests, and Node 22 tests before building and pushing the production scratch image.
 substitutions:
   _REGION: "europe-west1"
   _GAR_REPO: "sheetquiz"
@@ -11,16 +11,33 @@ options:
 
 steps:
   - name: "docker.io/library/golang:1.24"
-    id: "test-sheetquiz"
+    id: "test-sheetquiz-go"
     env:
       - "CGO_ENABLED=1"
     entrypoint: "sh"
     args:
       - "-ceu"
       - |
+        UNFORMATTED="$$(gofmt -l cmd internal)"
+        if [ -n "$$UNFORMATTED" ]; then
+          echo "Unformatted Go files:"
+          echo "$$UNFORMATTED"
+          exit 1
+        fi
         go mod verify
         go vet ./...
         go test -count=1 -race -v ./...
+
+  - name: "docker.io/library/node:22-alpine"
+    id: "test-sheetquiz-node"
+    entrypoint: "sh"
+    args:
+      - "-ceu"
+      - |
+        for f in web/*.js web/tests/*.mjs scripts/*.mjs; do
+          [ -f "$$f" ] && node --check "$$f"
+        done
+        node --test web/tests/frontend.test.mjs scripts/audit_live_site.test.mjs
 
   - name: "gcr.io/cloud-builders/docker"
     id: "build-and-push-sheetquiz"

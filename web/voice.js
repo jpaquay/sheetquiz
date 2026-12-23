@@ -138,6 +138,7 @@
   }
 
   function handleUserGestureUnlock() {
+    if (!roomCode || !hostToken) return;
     if (audioCtx && audioCtx.state === 'running') return;
     if (enabled) {
       ensureAudioCtx();
@@ -161,6 +162,7 @@
       nextPlayTime = now + 0.02;
       setTimeout(() => {
         for (const src of oldSources) {
+          try { src.onended = null; } catch (_) {}
           try { src.stop(); } catch (_) {}
           try { src.disconnect(); } catch (_) {}
         }
@@ -170,6 +172,7 @@
     }
 
     for (const src of oldSources) {
+      try { src.onended = null; } catch (_) {}
       try { src.stop(); } catch (_) {}
       try { src.disconnect(); } catch (_) {}
     }
@@ -184,6 +187,9 @@
   function schedulePCM(arrayBuffer) {
     const ctx = ensureAudioCtx();
     if (!ctx) return;
+    if (ctx.state !== 'running' && (activeSources.size >= 12 || nextPlayTime - ctx.currentTime > 15)) {
+      return;
+    }
     if (!masterGain) masterGain = createMasterGain(ctx);
 
     let bytes = new Uint8Array(arrayBuffer);
@@ -363,6 +369,7 @@
             if (msg.request_id != null && msg.request_id !== utteranceEpoch) {
               return;
             }
+            clearTurnStartTimer();
             flushAudioQueue();
             acceptingAudio = true;
             receivedAudioForTurn = false;
@@ -381,6 +388,7 @@
             break;
           case 'INTERRUPTED':
             if (!acceptingAudio) return;
+            clearTurnStartTimer();
             acceptingAudio = false;
             activeTurnFallback = null;
             turnDone = true;
@@ -390,6 +398,7 @@
             break;
           case 'TURN_COMPLETE':
             if (!acceptingAudio) return;
+            clearTurnStartTimer();
             acceptingAudio = false;
             activeTurnFallback = null;
             turnDone = true;
@@ -399,6 +408,7 @@
             }
             break;
           case 'ERROR':
+            clearTurnStartTimer();
             if (triggerFallbackIfEligible(msg.error || 'Voice error')) {
               return;
             }
@@ -415,6 +425,7 @@
 
       socket.addEventListener('close', () => {
         clearTimeout(timeoutId);
+        clearTurnStartTimer();
         if (ws === socket) {
           ws = null;
           connectPromise = null;
@@ -641,6 +652,7 @@
 
   function stop() {
     utteranceEpoch++;
+    clearTurnStartTimer();
     acceptingAudio = false;
     receivedAudioForTurn = false;
     activeTurnFallback = null;

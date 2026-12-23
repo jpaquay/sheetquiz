@@ -293,8 +293,8 @@ func TestIPRateLimiterCapEvictionAndRoutes(t *testing.T) {
 		}
 	}
 
-	assertRateLimited("GET /api/rooms/{code}", "/api/rooms/"+room.Code, "203.0.113.10", 65)
-	assertRateLimited("GET /api/rooms/{code}/qr", "/api/rooms/"+room.Code+"/qr", "203.0.113.11", 35)
+	assertRateLimited("GET /api/rooms/{code}", "/api/rooms/"+room.Code, "203.0.113.10", 245)
+	assertRateLimited("GET /api/rooms/{code}/qr", "/api/rooms/"+room.Code+"/qr", "203.0.113.11", 65)
 	assertRateLimited("GET /api/oauth/google/start", "/api/oauth/google/start", "203.0.113.12", 25)
 }
 
@@ -697,5 +697,107 @@ func TestWSTTLExpiryNonDeadlockReadLimitAndKeepalive(t *testing.T) {
 	case <-srvDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("httptest.Server.Close() hung — leaked or deadlocked handleWS goroutine")
+	}
+}
+
+func TestAPIHealthzWSOriginBeforeRoomCSPAndClientIPHardening(t *testing.T) {
+	signer, err := auth.NewSigner("hardening-test-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	iap := auth.NewIAPVerifier(auth.IAPConfig{Required: false})
+	origins := allowedOriginPatterns("https://quiz.example.com", "", "")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", handleHealth)
+	mux.HandleFunc("GET /api/healthz", handleHealth)
+	srv := httptest.NewServer(buildAppHandler(mux, hub, signer, iap, nil, nil, "https://quiz.example.com", "", origins, "", ""))
+	defer srv.Close()
+
+	// 1. GET /api/healthz returns 200 JSON {"status":"ok"} and skips gzip for tiny body.
+	rawClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	hReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/healthz", nil)
+	hReq.Header.Set("Accept-Encoding", "gzip")
+	hResp, err := rawClient.Do(hReq)
+	if err != nil {
+		t.Fatalf("GET /api/healthz: %v", err)
+	}
+	hBody, _ := io.ReadAll(hResp.Body)
+	_ = hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK || !strings.Contains(string(hBody), `"status":"ok"`) {
+		t.Fatalf("GET /api/healthz status=%d body=%q", hResp.StatusCode, string(hBody))
+	}
+	if hResp.Header.Get("Content-Encoding") == "gzip" {
+		t.Fatal("GET /api/healthz tiny response should not be gzipped")
+	}
+
+	// 2. CSP omits ws: and style-src 'unsafe-inline' on HTTPS without Picker, and includes form-action 'self'.
+	csp := hResp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "form-action 'self'") {
+		t.Fatalf("CSP missing form-action 'self': %q", csp)
+	}
+	if strings.Contains(csp, " ws:") {
+		t.Fatalf("HTTPS CSP should not allow insecure ws:: %q", csp)
+	}
+	if strings.Contains(csp, "style-src 'self' 'unsafe-inline'") {
+		t.Fatalf("non-picker CSP should not include style-src 'unsafe-inline': %q", csp)
+	}
+	if localCSP := buildContentSecurityPolicy(false, false, true); !strings.Contains(localCSP, "connect-src 'self' wss: ws:") {
+		t.Fatalf("local HTTP CSP missing ws:: %q", localCSP)
+	}
+
+	// 3. /ws checks Origin BEFORE hub.GetRoom(code) -> 403 even on nonexistent room AUDIT0.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?room=AUDIT0"
+	_, wsResp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"https://evil-origin.invalid"}},
+	})
+	if err == nil || wsResp == nil || wsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for untrusted Origin on nonexistent room, err=%v resp=%v", err, wsResp)
+	}
+
+	// 4. POST /api/rooms/{code}/join blocks cross-origin CSRF.
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	joinReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/rooms/"+room.Code+"/join", strings.NewReader(`{"name":"Alice"}`))
+	joinReq.Header.Set("Content-Type", "application/json")
+	joinReq.Header.Set("Origin", "https://evil-origin.invalid")
+	joinResp, err := http.DefaultClient.Do(joinReq)
+	if err != nil {
+		t.Fatalf("cross-origin join: %v", err)
+	}
+	_ = joinResp.Body.Close()
+	if joinResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin join status = %d, want 403", joinResp.StatusCode)
+	}
+
+	// 5. sanitizeCSVCell neutralizes leading whitespace & newline formula injection.
+	for _, raw := range []string{"=CMD()", " =CMD()", "\n=CMD()", "\t+1", "\r-1", " @SUM(1,2)"} {
+		if got := sanitizeCSVCell(raw); !strings.HasPrefix(got, "'") {
+			t.Fatalf("sanitizeCSVCell(%q) = %q, expected leading apostrophe", raw, got)
+		}
+	}
+
+	// 6. clientIP ignores XFF from untrusted public RemoteAddr and buckets IPv6 by /64.
+	untrustedReq, _ := http.NewRequest(http.MethodGet, "/", nil)
+	untrustedReq.RemoteAddr = "198.51.100.44:12345"
+	untrustedReq.Header.Set("X-Forwarded-For", "203.0.113.99")
+	if got := clientIP(untrustedReq); got != "198.51.100.44" {
+		t.Fatalf("clientIP with public RemoteAddr = %q, want 198.51.100.44", got)
+	}
+
+	v6Req1, _ := http.NewRequest(http.MethodGet, "/", nil)
+	v6Req1.RemoteAddr = "127.0.0.1:5000"
+	v6Req1.Header.Set("X-Forwarded-For", "2606:4700:4700:1111::1")
+	v6Req2, _ := http.NewRequest(http.MethodGet, "/", nil)
+	v6Req2.RemoteAddr = "127.0.0.1:5001"
+	v6Req2.Header.Set("X-Forwarded-For", "2606:4700:4700:1111:dead:beef::99")
+	if ip1, ip2 := clientIP(v6Req1), clientIP(v6Req2); ip1 != ip2 || ip1 != "2606:4700:4700:1111::" {
+		t.Fatalf("expected IPv6 /64 normalization: ip1=%q ip2=%q", ip1, ip2)
 	}
 }

@@ -2,6 +2,7 @@ package game
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,7 +13,7 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,6 +91,10 @@ type infoReq struct {
 	respCh chan RoomInfo
 }
 
+type standingsReq struct {
+	respCh chan []PlayerState
+}
+
 type qSnapReq struct {
 	index  int
 	respCh chan qSnapResp
@@ -132,20 +137,28 @@ type Room struct {
 	nextPublicID     int
 	webhookSent      bool
 
-	Players map[string]*PlayerState
-	Clients map[*websocket.Conn]*ClientConn
+	Players         map[string]*PlayerState
+	Clients         map[*websocket.Conn]*ClientConn
+	clientsByPlayer map[string]map[*websocket.Conn]*ClientConn
+	hostClients     map[*websocket.Conn]*ClientConn
+	kickedIDs       map[string]struct{}
 
-	RegisterCh   chan *ClientConn
-	UnregisterCh chan *ClientConn
-	InboundCh    chan InboundMsg
-	eventCh      chan roomEvent
+	RegisterCh      chan *ClientConn
+	UnregisterCh    chan *ClientConn
+	InboundCh       chan InboundMsg
+	lifecycleCh     chan roomEvent
+	hostInboundCh   chan InboundMsg
+	playerInboundCh chan InboundMsg
 
-	joinCh  chan joinReq
-	infoCh  chan infoReq
-	qSnapCh chan qSnapReq
+	joinCh      chan joinReq
+	infoCh      chan infoReq
+	standingsCh chan standingsReq
+	qSnapCh     chan qSnapReq
 
 	lastActivityUnixNano atomic.Int64
 	maxPlayers           atomic.Int32
+	connectedClients     atomic.Int32
+	started              atomic.Bool
 	cancel               context.CancelFunc
 	doneCh               chan struct{}
 }
@@ -164,12 +177,18 @@ func NewRoom(code string, quiz *sheets.QuizSpec) *Room {
 		prevRanks:        make(map[string]int),
 		Players:          make(map[string]*PlayerState),
 		Clients:          make(map[*websocket.Conn]*ClientConn),
+		clientsByPlayer:  make(map[string]map[*websocket.Conn]*ClientConn),
+		hostClients:      make(map[*websocket.Conn]*ClientConn),
+		kickedIDs:        make(map[string]struct{}),
 		RegisterCh:       make(chan *ClientConn, 32),
 		UnregisterCh:     make(chan *ClientConn, 32),
 		InboundCh:        make(chan InboundMsg, 64),
-		eventCh:          make(chan roomEvent, 128),
+		lifecycleCh:      make(chan roomEvent, 256),
+		hostInboundCh:    make(chan InboundMsg, 64),
+		playerInboundCh:  make(chan InboundMsg, 1024),
 		joinCh:           make(chan joinReq, 32),
 		infoCh:           make(chan infoReq, 16),
+		standingsCh:      make(chan standingsReq, 16),
 		qSnapCh:          make(chan qSnapReq, 16),
 		doneCh:           make(chan struct{}),
 	}
@@ -193,8 +212,16 @@ func (r *Room) maxPlayersLimit() int {
 	return n
 }
 
+// ConnectedCount returns the current number of active WebSocket connections in this room.
+func (r *Room) ConnectedCount() int {
+	return int(r.connectedClients.Load())
+}
+
 // Start launches the room actor goroutine bound to parentCtx.
 func (r *Room) Start(parentCtx context.Context) {
+	if !r.started.CompareAndSwap(false, true) {
+		return
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	r.cancel = cancel
 	go r.Run(ctx)
@@ -202,6 +229,9 @@ func (r *Room) Start(parentCtx context.Context) {
 
 // Stop terminates the room actor loop.
 func (r *Room) Stop() {
+	if !r.started.Load() {
+		return
+	}
 	if r.cancel != nil {
 		r.cancel()
 	}
@@ -213,38 +243,79 @@ func (r *Room) Done() <-chan struct{} {
 	return r.doneCh
 }
 
-func (r *Room) enqueueEvent(ev roomEvent) bool {
+func (r *Room) enqueueLifecycle(ev roomEvent) bool {
 	select {
 	case <-r.doneCh:
 		return false
 	default:
 	}
+	if !r.started.Load() {
+		select {
+		case r.lifecycleCh <- ev:
+			return true
+		default:
+			return false
+		}
+	}
 	select {
-	case r.eventCh <- ev:
+	case r.lifecycleCh <- ev:
+		return true
+	case <-r.doneCh:
+		return false
+	}
+}
+
+// Register enqueues a client registration without being starved by player inbound traffic.
+// Returns false if the room has stopped.
+func (r *Room) Register(c *ClientConn) bool {
+	if c == nil {
+		return false
+	}
+	return r.enqueueLifecycle(roomEvent{kind: roomEventRegister, client: c})
+}
+
+// Unregister enqueues a client unregistration reliably while the room is running.
+// Returns false if the room has stopped.
+func (r *Room) Unregister(c *ClientConn) bool {
+	if c == nil {
+		return false
+	}
+	return r.enqueueLifecycle(roomEvent{kind: roomEventUnregister, client: c})
+}
+
+// SendInbound enqueues an inbound WebSocket command.
+// Host commands are routed to a dedicated priority channel so player bursts never drop them.
+// Player commands use a bounded buffer and return false if the room has stopped or the buffer is full.
+func (r *Room) SendInbound(msg InboundMsg) bool {
+	select {
+	case <-r.doneCh:
+		return false
+	default:
+	}
+	if msg.IsHost {
+		if !r.started.Load() {
+			select {
+			case r.hostInboundCh <- msg:
+				return true
+			default:
+				return false
+			}
+		}
+		select {
+		case r.hostInboundCh <- msg:
+			return true
+		case <-r.doneCh:
+			return false
+		}
+	}
+	select {
+	case r.playerInboundCh <- msg:
 		return true
 	case <-r.doneCh:
 		return false
 	default:
 		return false
 	}
-}
-
-// Register attempts to enqueue a client registration without blocking.
-// Returns false if the room has stopped or the event buffer is full.
-func (r *Room) Register(c *ClientConn) bool {
-	return r.enqueueEvent(roomEvent{kind: roomEventRegister, client: c})
-}
-
-// Unregister attempts to enqueue a client unregistration without blocking.
-// Returns false if the room has stopped or the event buffer is full.
-func (r *Room) Unregister(c *ClientConn) bool {
-	return r.enqueueEvent(roomEvent{kind: roomEventUnregister, client: c})
-}
-
-// SendInbound attempts to enqueue an inbound WebSocket command without blocking.
-// Returns false if the room has stopped or the event buffer is full.
-func (r *Room) SendInbound(msg InboundMsg) bool {
-	return r.enqueueEvent(roomEvent{kind: roomEventInbound, msg: msg})
 }
 
 // LastActivity returns the timestamp of the last room event.
@@ -301,6 +372,28 @@ func (r *Room) Info(ctx context.Context) (RoomInfo, error) {
 	}
 }
 
+// Standings queries a consistent, peer-redacted snapshot of ranked player standings
+// without registering an observer WebSocket client or updating room TTL activity.
+func (r *Room) Standings(ctx context.Context) ([]PlayerState, error) {
+	req := standingsReq{respCh: make(chan []PlayerState, 1)}
+	select {
+	case r.standingsCh <- req:
+	case <-r.doneCh:
+		return nil, ErrRoomClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	select {
+	case standings := <-req.respCh:
+		return standings, nil
+	case <-r.doneCh:
+		return nil, ErrRoomClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // QuestionSnapshot retrieves a race-free snapshot of a question and its reveal state.
 func (r *Room) QuestionSnapshot(ctx context.Context, index int) (QuestionSnapshot, error) {
 	req := qSnapReq{
@@ -339,13 +432,36 @@ func (r *Room) Run(ctx context.Context) {
 	defer timer.Stop()
 
 	for {
+		// Prioritize shutdown, connection lifecycle, and host control ahead of player traffic.
 		select {
 		case <-ctx.Done():
-			for _, c := range r.Clients {
-				c.closeSend()
-			}
-			r.Clients = make(map[*websocket.Conn]*ClientConn)
+			r.shutdown()
 			return
+		case ev := <-r.lifecycleCh:
+			r.handleLifecycleEvent(ev, timer)
+			continue
+		case msg := <-r.hostInboundCh:
+			r.touch()
+			r.handleInbound(msg, timer)
+			continue
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			r.shutdown()
+			return
+
+		case ev := <-r.lifecycleCh:
+			r.handleLifecycleEvent(ev, timer)
+
+		case msg := <-r.hostInboundCh:
+			r.touch()
+			r.handleInbound(msg, timer)
+
+		case msg := <-r.playerInboundCh:
+			r.touch()
+			r.handleInbound(msg, timer)
 
 		case req := <-r.joinCh:
 			r.touch()
@@ -363,20 +479,12 @@ func (r *Room) Run(ctx context.Context) {
 				Locked:        r.Locked,
 			}
 
+		case req := <-r.standingsCh:
+			req.respCh <- r.publicLeaderboard(r.sortedLeaderboardRaw())
+
 		case req := <-r.qSnapCh:
 			snap, err := r.buildQuestionSnapshot(req.index)
 			req.respCh <- qSnapResp{snap: snap, err: err}
-
-		case ev := <-r.eventCh:
-			switch ev.kind {
-			case roomEventRegister:
-				r.handleRegister(ev.client)
-			case roomEventUnregister:
-				r.handleUnregister(ev.client, timer)
-			case roomEventInbound:
-				r.touch()
-				r.handleInbound(ev.msg, timer)
-			}
 
 		case c := <-r.RegisterCh:
 			r.handleRegister(c)
@@ -397,6 +505,74 @@ func (r *Room) Run(ctx context.Context) {
 	}
 }
 
+func (r *Room) handleLifecycleEvent(ev roomEvent, timer *time.Timer) {
+	switch ev.kind {
+	case roomEventRegister:
+		r.handleRegister(ev.client)
+	case roomEventUnregister:
+		r.handleUnregister(ev.client, timer)
+	}
+}
+
+func (r *Room) shutdown() {
+	for _, c := range r.Clients {
+		c.closeSend()
+	}
+	for {
+		select {
+		case ev := <-r.lifecycleCh:
+			if ev.client != nil {
+				ev.client.closeSend()
+			}
+		case c := <-r.RegisterCh:
+			if c != nil {
+				c.closeSend()
+			}
+		default:
+			r.Clients = make(map[*websocket.Conn]*ClientConn)
+			r.clientsByPlayer = make(map[string]map[*websocket.Conn]*ClientConn)
+			r.hostClients = make(map[*websocket.Conn]*ClientConn)
+			r.connectedClients.Store(0)
+			return
+		}
+	}
+}
+
+func (r *Room) addClient(c *ClientConn) {
+	if old, exists := r.Clients[c.Conn]; exists && old != c {
+		r.removeClient(old)
+		old.closeSend()
+	}
+	r.Clients[c.Conn] = c
+	if c.IsHost {
+		r.hostClients[c.Conn] = c
+	} else {
+		conns := r.clientsByPlayer[c.ID]
+		if conns == nil {
+			conns = make(map[*websocket.Conn]*ClientConn)
+			r.clientsByPlayer[c.ID] = conns
+		}
+		conns[c.Conn] = c
+	}
+	r.connectedClients.Store(int32(len(r.Clients)))
+}
+
+func (r *Room) removeClient(c *ClientConn) {
+	if c == nil || c.Conn == nil {
+		return
+	}
+	delete(r.Clients, c.Conn)
+	if c.IsHost {
+		delete(r.hostClients, c.Conn)
+	} else if conns := r.clientsByPlayer[c.ID]; conns != nil {
+		delete(conns, c.Conn)
+		if len(conns) == 0 {
+			delete(r.clientsByPlayer, c.ID)
+		}
+	}
+	r.connectedClients.Store(int32(len(r.Clients)))
+}
+
 func (r *Room) handleRegister(c *ClientConn) {
 	r.touch()
 	if c == nil || c.Conn == nil {
@@ -405,22 +581,38 @@ func (r *Room) handleRegister(c *ClientConn) {
 		}
 		return
 	}
+	if !c.IsHost {
+		if _, kicked := r.kickedIDs[c.ID]; kicked {
+			r.sendKickedAndClose(c)
+			return
+		}
+		if _, exists := r.Players[c.ID]; !exists {
+			c.closeSend()
+			return
+		}
+	}
 	maxClients := r.maxPlayersLimit()*2 + 16
 	if !c.IsHost && len(r.Clients) >= maxClients {
 		c.closeSend()
 		return
 	}
-	if old, exists := r.Clients[c.Conn]; exists && old != c {
-		old.closeSend()
-	}
-	r.Clients[c.Conn] = c
+	r.addClient(c)
 	if !c.IsHost {
-		if p, ok := r.Players[c.ID]; ok {
+		if p, ok := r.Players[c.ID]; ok && !p.Connected {
 			p.Connected = true
 			r.broadcastLobby()
 		}
 	}
 	r.sendStateSync(c)
+}
+
+func (r *Room) sendKickedAndClose(c *ClientConn) {
+	kickedFrame, _ := json.Marshal(struct {
+		Type   string `json:"type"`
+		Reason string `json:"reason,omitempty"`
+	}{Type: "KICKED", Reason: "host_kick"})
+	c.Enqueue(kickedFrame)
+	c.closeSend()
 }
 
 func (r *Room) handleUnregister(c *ClientConn, timer *time.Timer) {
@@ -429,7 +621,7 @@ func (r *Room) handleUnregister(c *ClientConn, timer *time.Timer) {
 		return
 	}
 	if existing, ok := r.Clients[c.Conn]; ok {
-		delete(r.Clients, c.Conn)
+		r.removeClient(existing)
 		existing.closeSend()
 		if !existing.IsHost && !r.hasOtherConn(existing.ID) {
 			if p, ok := r.Players[existing.ID]; ok {
@@ -448,12 +640,7 @@ func (r *Room) handleUnregister(c *ClientConn, timer *time.Timer) {
 }
 
 func (r *Room) hasOtherConn(playerID string) bool {
-	for _, c := range r.Clients {
-		if !c.IsHost && c.ID == playerID {
-			return true
-		}
-	}
-	return false
+	return len(r.clientsByPlayer[playerID]) > 0
 }
 
 func (r *Room) handleJoin(rawName string) (PlayerState, error) {
@@ -650,19 +837,24 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		if p == nil {
 			return
 		}
+		r.kickedIDs[p.ID] = struct{}{}
 		delete(r.Players, p.ID)
 		delete(r.prevRanks, p.ID)
 		kickedFrame, _ := json.Marshal(struct {
-			Type string `json:"type"`
-		}{Type: "KICKED"})
-		for conn, c := range r.Clients {
-			if !c.IsHost && c.ID == p.ID {
+			Type   string `json:"type"`
+			Reason string `json:"reason,omitempty"`
+		}{Type: "KICKED", Reason: "host_kick"})
+		if conns := r.clientsByPlayer[p.ID]; conns != nil {
+			toDisconnect := make([]*ClientConn, 0, len(conns))
+			for _, c := range conns {
+				toDisconnect = append(toDisconnect, c)
+			}
+			for _, c := range toDisconnect {
 				c.Enqueue(kickedFrame)
-				delete(r.Clients, conn)
+				r.removeClient(c)
 				c.closeSend()
 			}
 		}
-		r.broadcastLobby()
 		if r.Phase == PhaseQuestionActive {
 			r.broadcastAnswerCount()
 			if !r.Paused && r.allConnectedAnswered() {
@@ -752,20 +944,8 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			return
 		}
 		ans.Correct = *msg.Correct
-		if ans.Correct {
-			q := r.Quiz.Questions[qIdx]
-			dur := time.Duration(q.TimeSec) * time.Second
-			var elapsed time.Duration
-			if qIdx == r.QIndex && !ans.AnsweredAt.IsZero() && !r.QStart.IsZero() {
-				elapsed = ans.AnsweredAt.Sub(r.QStart)
-			}
-			streakBefore := r.streakBeforeQuestion(p, qIdx)
-			pts := CalculateScore(r.Quiz.ScoringMode, elapsed, dur, streakBefore+1)
-			ans.Points = applyPointsMultiplier(pts, q.PointsMultiplier)
-		} else {
-			ans.Points = 0
-		}
 		p.Answers[qIdx] = ans
+		r.recomputePlayerCompletedPoints(p)
 		r.recomputeAllStats()
 		r.broadcastStateSync()
 
@@ -810,14 +990,10 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		var ackText string
 
 		if qType == sheets.QuestionTypeText || qType == sheets.QuestionTypeNumber {
-			text := strings.TrimSpace(msg.Text)
+			text := clampAnswerText(msg.Text)
 			if text == "" {
 				r.sendPlayerAck(p.ID, false, msg.QuestionIndex, -1, "", "empty_answer")
 				return
-			}
-			if utf8.RuneCountInString(text) > 120 {
-				runes := []rune(text)
-				text = strings.TrimSpace(string(runes[:120]))
 			}
 			isCorrect = IsOpenAnswerCorrect(q, text)
 			ackText = text
@@ -830,13 +1006,21 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			ackChoice = msg.Choice
 		}
 
+		elapsed := now.Sub(r.QStart)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		timeSec := q.TimeSec
+		if timeSec <= 0 {
+			timeSec = 15
+		}
 		pts := 0
 		if isCorrect {
 			newStreak := r.currentStreak(p) + 1
 			pts = CalculateScore(
 				r.Quiz.ScoringMode,
-				now.Sub(r.QStart),
-				time.Duration(q.TimeSec)*time.Second,
+				elapsed,
+				time.Duration(timeSec)*time.Second,
 				newStreak,
 			)
 			pts = applyPointsMultiplier(pts, q.PointsMultiplier)
@@ -846,6 +1030,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			Text:       ackText,
 			Correct:    isCorrect,
 			Points:     pts,
+			ResponseMs: elapsed.Milliseconds(),
 			AnsweredAt: now,
 		}
 		r.recomputePlayerStats(p)
@@ -950,29 +1135,40 @@ func (r *Room) currentStreak(p *PlayerState) int {
 	return streak
 }
 
-// streakBeforeQuestion computes the player's consecutive correct answers immediately
-// preceding qIdx in CompletedOrder (used when overriding an answer on a revealed question).
-func (r *Room) streakBeforeQuestion(p *PlayerState, targetQIdx int) int {
-	pos := -1
-	for i, qIdx := range r.CompletedOrder {
-		if qIdx == targetQIdx {
-			pos = i
-			break
-		}
-	}
-	if pos < 0 {
-		return r.currentStreak(p)
-	}
+// recomputePlayerCompletedPoints walks CompletedOrder in chronological reveal order so
+// streak bonuses and speed points stay exact for all downstream rounds after HOST_OVERRIDE_ANSWER.
+func (r *Room) recomputePlayerCompletedPoints(p *PlayerState) {
 	streak := 0
-	for i := pos - 1; i >= 0; i-- {
-		qIdx := r.CompletedOrder[i]
+	for _, qIdx := range r.CompletedOrder {
+		if qIdx < 0 || qIdx >= len(r.Quiz.Questions) {
+			continue
+		}
 		ans, ok := p.Answers[qIdx]
-		if !ok || !ans.Correct {
-			break
+		if !ok {
+			streak = 0
+			continue
+		}
+		if !ans.Correct {
+			streak = 0
+			ans.Points = 0
+			p.Answers[qIdx] = ans
+			continue
 		}
 		streak++
+		q := r.Quiz.Questions[qIdx]
+		timeSec := q.TimeSec
+		if timeSec <= 0 {
+			timeSec = 15
+		}
+		dur := time.Duration(timeSec) * time.Second
+		elapsed := time.Duration(ans.ResponseMs) * time.Millisecond
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		pts := CalculateScore(r.Quiz.ScoringMode, elapsed, dur, streak)
+		ans.Points = applyPointsMultiplier(pts, q.PointsMultiplier)
+		p.Answers[qIdx] = ans
 	}
-	return streak
 }
 
 func (r *Room) recomputeAllStats() {
@@ -982,28 +1178,26 @@ func (r *Room) recomputeAllStats() {
 }
 
 func (r *Room) recomputePlayerStats(p *PlayerState) {
-	hideActive := r.Phase == PhaseQuestionActive
-
 	total := 0
 	for qIdx, ans := range p.Answers {
-		if hideActive && qIdx == r.QIndex {
-			continue
+		if qIdx >= 0 && qIdx < len(r.QuestionStatuses) && r.QuestionStatuses[qIdx] == QuestionRevealed {
+			total += ans.Points
 		}
-		total += ans.Points
 	}
 	p.Score = total
 	p.Streak = r.currentStreak(p)
 
 	if r.QIndex >= 0 && r.QIndex < len(r.QuestionStatuses) {
+		revealedCurrent := r.Phase != PhaseQuestionActive && r.QuestionStatuses[r.QIndex] == QuestionRevealed
 		if ans, ok := p.Answers[r.QIndex]; ok {
 			p.AnsweredRound = r.QIndex
 			p.LastChoice = ans.Choice
 			p.LastText = ans.Text
 			p.LastCorrect = ans.Correct
-			if hideActive {
-				p.LastDelta = 0
-			} else {
+			if revealedCurrent {
 				p.LastDelta = ans.Points
+			} else {
+				p.LastDelta = 0
 			}
 		} else {
 			p.AnsweredRound = -1
@@ -1091,40 +1285,24 @@ func (r *Room) transitionToReveal() {
 	r.recomputeAllStats()
 
 	q := r.Quiz.Questions[r.QIndex]
-	var counts []int
-	var openAnswers []OpenAnswerEntry
-	if q.Type == sheets.QuestionTypeText || q.Type == sheets.QuestionTypeNumber {
-		openAnswers = r.openAnswerEntries()
-	} else {
-		counts = r.optionCounts()
-	}
-	lb := r.publicLeaderboard(r.sortedLeaderboardRaw())
+	snap := r.buildStateSyncSnapshot()
 
 	r.broadcastJSON(RevealMsg{
 		Type:          "REVEAL",
 		CorrectIndex:  q.CorrectIndex,
 		CorrectAnswer: q.CorrectAnswer,
 		Explanation:   q.Explanation,
-		Counts:        counts,
-		OpenAnswers:   openAnswers,
-		Leaderboard:   lb,
+		Counts:        snap.counts,
+		OpenAnswers:   snap.openAnswers,
+		Leaderboard:   snap.lb,
+		QuestionStats: snap.questionStats,
 	})
-	r.broadcastStateSync()
+	r.broadcastStateSyncWithSnapshot(&snap)
 }
 
-func (r *Room) questionAnswerCount(qIdx int) int {
-	count := 0
-	for _, p := range r.Players {
-		if _, ok := p.Answers[qIdx]; ok {
-			count++
-		}
-	}
-	return count
-}
-
-func (r *Room) openAnswerEntries() []OpenAnswerEntry {
+func (r *Room) openAnswerEntriesFrom(rawLB []PlayerState) []OpenAnswerEntry {
 	var out []OpenAnswerEntry
-	for _, p := range r.sortedLeaderboardRaw() {
+	for _, p := range rawLB {
 		if ans, ok := p.Answers[r.QIndex]; ok && ans.Text != "" {
 			out = append(out, OpenAnswerEntry{
 				PlayerID:   p.PublicID,
@@ -1135,6 +1313,16 @@ func (r *Room) openAnswerEntries() []OpenAnswerEntry {
 		}
 	}
 	return out
+}
+
+func (r *Room) questionAnswerCount(qIdx int) int {
+	count := 0
+	for _, p := range r.Players {
+		if _, ok := p.Answers[qIdx]; ok {
+			count++
+		}
+	}
+	return count
 }
 
 func (r *Room) optionCounts() []int {
@@ -1149,6 +1337,125 @@ func (r *Room) optionCounts() []int {
 		}
 	}
 	return counts
+}
+
+func (r *Room) computeQuestionStats(qIdx int) *QuestionStats {
+	if qIdx < 0 || qIdx >= len(r.QuestionStatuses) || r.QuestionStatuses[qIdx] != QuestionRevealed {
+		return nil
+	}
+	stats := &QuestionStats{}
+	var totalRespMs int64
+	var fastest *FastestResponder
+	fastestScore := -1
+	for _, p := range r.Players {
+		ans, ok := p.Answers[qIdx]
+		if !ok {
+			continue
+		}
+		stats.AnsweredCount++
+		respMs := ans.ResponseMs
+		if respMs < 0 {
+			respMs = 0
+		}
+		totalRespMs += respMs
+		if ans.Correct {
+			stats.CorrectCount++
+			if fastest == nil || respMs < fastest.ResponseMs ||
+				(respMs == fastest.ResponseMs && (p.Score > fastestScore || (p.Score == fastestScore && p.Name < fastest.Name))) {
+				fastest = &FastestResponder{
+					ID:         p.PublicID,
+					Name:       p.Name,
+					ResponseMs: respMs,
+				}
+				fastestScore = p.Score
+			}
+		}
+	}
+	if stats.AnsweredCount > 0 {
+		stats.AccuracyPct = int(math.Round(float64(stats.CorrectCount) * 100.0 / float64(stats.AnsweredCount)))
+		stats.AvgResponseMs = totalRespMs / int64(stats.AnsweredCount)
+	}
+	stats.FastestCorrect = fastest
+	return stats
+}
+
+func (r *Room) computePodiumStats() *PodiumStats {
+	stats := &PodiumStats{
+		TotalQuestionsPlayed: len(r.CompletedOrder),
+	}
+	if len(r.CompletedOrder) == 0 || len(r.Players) == 0 {
+		return stats
+	}
+
+	var totalAnswered int
+	var totalCorrect int
+	var fastest *FastestPlayerStat
+	fastestCorrectCnt := 0
+	fastestScore := -1
+	var longest *StreakPlayerStat
+	longestScore := -1
+
+	for _, p := range r.Players {
+		var pCorrect int
+		var pCorrectRespMs int64
+		var curStreak int
+		var maxStreak int
+
+		for _, qIdx := range r.CompletedOrder {
+			ans, ok := p.Answers[qIdx]
+			if !ok {
+				curStreak = 0
+				continue
+			}
+			totalAnswered++
+			if ans.Correct {
+				totalCorrect++
+				pCorrect++
+				if ans.ResponseMs > 0 {
+					pCorrectRespMs += ans.ResponseMs
+				}
+				curStreak++
+				if curStreak > maxStreak {
+					maxStreak = curStreak
+				}
+			} else {
+				curStreak = 0
+			}
+		}
+
+		if pCorrect > 0 {
+			avgMs := pCorrectRespMs / int64(pCorrect)
+			if fastest == nil || avgMs < fastest.AvgResponseMs ||
+				(avgMs == fastest.AvgResponseMs && (pCorrect > fastestCorrectCnt || (pCorrect == fastestCorrectCnt && (p.Score > fastestScore || (p.Score == fastestScore && p.Name < fastest.Name))))) {
+				fastest = &FastestPlayerStat{
+					ID:            p.PublicID,
+					Name:          p.Name,
+					AvgResponseMs: avgMs,
+				}
+				fastestCorrectCnt = pCorrect
+				fastestScore = p.Score
+			}
+		}
+
+		if maxStreak > 0 {
+			if longest == nil || maxStreak > longest.Streak ||
+				(maxStreak == longest.Streak && (p.Score > longestScore || (p.Score == longestScore && p.Name < longest.Name))) {
+				longest = &StreakPlayerStat{
+					ID:     p.PublicID,
+					Name:   p.Name,
+					Streak: maxStreak,
+				}
+				longestScore = p.Score
+			}
+		}
+	}
+
+	if totalAnswered > 0 {
+		stats.AvgAccuracyPct = int(math.Round(float64(totalCorrect) * 100.0 / float64(totalAnswered)))
+	}
+	stats.FastestPlayer = fastest
+	stats.LongestStreakPlayer = longest
+	return stats
 }
 
 func (r *Room) answerCounts() (answered, totalConnected int) {
@@ -1185,11 +1492,11 @@ func (r *Room) sortedLeaderboardRaw() []PlayerState {
 	for _, p := range r.Players {
 		list = append(list, *p)
 	}
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].Score == list[j].Score {
-			return list[i].Name < list[j].Name
+	slices.SortFunc(list, func(a, b PlayerState) int {
+		if a.Score != b.Score {
+			return cmp.Compare(b.Score, a.Score)
 		}
-		return list[i].Score > list[j].Score
+		return cmp.Compare(a.Name, b.Name)
 	})
 	if r.Phase != PhaseQuestionActive && len(r.prevRanks) > 0 {
 		for i := range list {
@@ -1221,7 +1528,7 @@ func (r *Room) sendToClient(c *ClientConn, data []byte) (playerDisconnected bool
 		return false
 	}
 	// Evict slow/stalled client so its SendCh is closed cleanly without stalling room actor.
-	delete(r.Clients, c.Conn)
+	r.removeClient(c)
 	c.closeSend()
 	if !c.IsHost && !r.hasOtherConn(c.ID) {
 		if p, ok := r.Players[c.ID]; ok && p.Connected {
@@ -1257,32 +1564,52 @@ func (r *Room) broadcastLobby() {
 }
 
 func (r *Room) broadcastAnswerCount() {
+	if len(r.hostClients) == 0 {
+		return
+	}
 	answered, total := r.answerCounts()
-	r.broadcastJSON(AnswerCountMsg{
+	data, err := json.Marshal(AnswerCountMsg{
 		Type:     "ANSWER_COUNT",
 		Answered: answered,
 		Total:    total,
 	})
+	if err != nil {
+		return
+	}
+	for _, c := range r.hostClients {
+		r.sendToClient(c, data)
+	}
+}
+
+func clampAnswerText(raw string) string {
+	text := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(text) > 120 {
+		runes := []rune(text)
+		text = strings.TrimSpace(string(runes[:120]))
+	}
+	return text
 }
 
 func (r *Room) sendPlayerAck(playerID string, accepted bool, qIndex, choice int, text, reason string) {
+	conns := r.clientsByPlayer[playerID]
+	if len(conns) == 0 {
+		return
+	}
 	data, err := json.Marshal(AnswerAckMsg{
 		Type:          "ANSWER_ACK",
 		Accepted:      accepted,
 		QuestionIndex: qIndex,
 		Choice:        choice,
-		Text:          text,
+		Text:          clampAnswerText(text),
 		Reason:        reason,
 	})
 	if err != nil {
 		return
 	}
 	lobbyDirty := false
-	for _, c := range r.Clients {
-		if !c.IsHost && c.ID == playerID {
-			if r.sendToClient(c, data) {
-				lobbyDirty = true
-			}
+	for _, c := range conns {
+		if r.sendToClient(c, data) {
+			lobbyDirty = true
 		}
 	}
 	if lobbyDirty {
@@ -1291,18 +1618,59 @@ func (r *Room) sendPlayerAck(playerID string, accepted bool, qIndex, choice int,
 }
 
 type stateSyncSnapshot struct {
-	nowMs          int64
-	lb             []PlayerState
-	rankByID       map[string]int
-	rankDeltaByID  map[string]int
-	answered       int
-	totalConnected int
-	qStatus        QuestionStatus
-	completed      int
-	question       *PublicQuestion
-	counts         []int
-	openAnswers    []OpenAnswerEntry
-	leaderboard    []PlayerState
+	nowMs             int64
+	lb                []PlayerState
+	rankByID          map[string]int
+	rankDeltaByID     map[string]int
+	answered          int
+	totalConnected    int
+	qStatus           QuestionStatus
+	completed         int
+	question          *PublicQuestion
+	counts            []int
+	openAnswers       []OpenAnswerEntry
+	leaderboard       []PlayerState
+	questionStats     *QuestionStats
+	podiumStats       *PodiumStats
+	playersJSON       json.RawMessage
+	leaderboardJSON   json.RawMessage
+	questionJSON      json.RawMessage
+	countsJSON        json.RawMessage
+	openAnswersJSON   json.RawMessage
+	questionStatsJSON json.RawMessage
+	podiumStatsJSON   json.RawMessage
+	hostNavBuilt      bool
+	hostNav           []QuestionNavItem
+	hostDoneCount     int
+}
+
+type stateSyncWire struct {
+	Type            string            `json:"type"`
+	RoomCode        string            `json:"room_code"`
+	QuizTitle       string            `json:"quiz_title"`
+	ScoringMode     string            `json:"scoring_mode"`
+	Phase           Phase             `json:"phase"`
+	IsHost          bool              `json:"is_host"`
+	Locked          bool              `json:"locked,omitempty"`
+	Paused          bool              `json:"paused,omitempty"`
+	RemainingMs     int64             `json:"remaining_ms,omitempty"`
+	QuestionIndex   int               `json:"question_index"`
+	TotalQuestions  int               `json:"total_questions"`
+	CompletedCount  int               `json:"completed_count"`
+	QuestionStatus  QuestionStatus    `json:"question_status,omitempty"`
+	Questions       []QuestionNavItem `json:"questions,omitempty"`
+	ServerNowUnixMs int64             `json:"server_now_unix_ms"`
+	EndsAtUnixMs    int64             `json:"ends_at_unix_ms,omitempty"`
+	Players         json.RawMessage   `json:"players"`
+	Leaderboard     json.RawMessage   `json:"leaderboard,omitempty"`
+	Question        json.RawMessage   `json:"question,omitempty"`
+	Counts          json.RawMessage   `json:"counts,omitempty"`
+	OpenAnswers     json.RawMessage   `json:"open_answers,omitempty"`
+	Answered        int               `json:"answered"`
+	TotalConnected  int               `json:"total_connected"`
+	Self            *PlayerSelfView   `json:"self,omitempty"`
+	QuestionStats   json.RawMessage   `json:"question_stats,omitempty"`
+	PodiumStats     json.RawMessage   `json:"podium_stats,omitempty"`
 }
 
 func (r *Room) buildStateSyncSnapshot() stateSyncSnapshot {
@@ -1354,11 +1722,14 @@ func (r *Room) buildStateSyncSnapshot() stateSyncSnapshot {
 			pq.Explanation = q.Explanation
 			if qType == sheets.QuestionTypeText || qType == sheets.QuestionTypeNumber {
 				pq.CorrectAnswer = q.CorrectAnswer
-				snap.openAnswers = r.openAnswerEntries()
+				snap.openAnswers = r.openAnswerEntriesFrom(rawLB)
 			} else {
 				ci := q.CorrectIndex
 				pq.CorrectIndex = &ci
 				snap.counts = r.optionCounts()
+			}
+			if r.Phase == PhaseQuestionReveal {
+				snap.questionStats = r.computeQuestionStats(r.QIndex)
 			}
 		}
 		snap.question = pq
@@ -1367,11 +1738,41 @@ func (r *Room) buildStateSyncSnapshot() stateSyncSnapshot {
 	if r.Phase == PhaseQuestionReveal || r.Phase == PhaseLeaderboard || r.Phase == PhasePodium {
 		snap.leaderboard = pubLB
 	}
+	if r.Phase == PhasePodium {
+		snap.podiumStats = r.computePodiumStats()
+	}
+
+	snap.playersJSON, _ = json.Marshal(snap.lb)
+	if len(snap.playersJSON) == 0 {
+		snap.playersJSON = json.RawMessage("[]")
+	}
+	if len(snap.leaderboard) > 0 {
+		snap.leaderboardJSON, _ = json.Marshal(snap.leaderboard)
+	}
+	if snap.question != nil {
+		snap.questionJSON, _ = json.Marshal(snap.question)
+	}
+	if len(snap.counts) > 0 {
+		snap.countsJSON, _ = json.Marshal(snap.counts)
+	}
+	if len(snap.openAnswers) > 0 {
+		snap.openAnswersJSON, _ = json.Marshal(snap.openAnswers)
+	}
+	if snap.questionStats != nil {
+		snap.questionStatsJSON, _ = json.Marshal(snap.questionStats)
+	}
+	if snap.podiumStats != nil {
+		snap.podiumStatsJSON, _ = json.Marshal(snap.podiumStats)
+	}
 	return snap
 }
 
 func (r *Room) broadcastStateSync() {
 	snap := r.buildStateSyncSnapshot()
+	r.broadcastStateSyncWithSnapshot(&snap)
+}
+
+func (r *Room) broadcastStateSyncWithSnapshot(snap *stateSyncSnapshot) {
 	lobbyDirty := false
 	for _, c := range r.Clients {
 		if r.sendStateSyncWithSnapshot(c, snap) {
@@ -1421,6 +1822,14 @@ func (r *Room) buildQuestionSnapshot(idx int) (QuestionSnapshot, error) {
 }
 
 func (r *Room) hostQuestionNav() ([]QuestionNavItem, int) {
+	answeredCounts := make([]int, len(r.Quiz.Questions))
+	for _, p := range r.Players {
+		for qIdx := range p.Answers {
+			if qIdx >= 0 && qIdx < len(answeredCounts) {
+				answeredCounts[qIdx]++
+			}
+		}
+	}
 	items := make([]QuestionNavItem, 0, len(r.Quiz.Questions))
 	completed := 0
 	for i, q := range r.Quiz.Questions {
@@ -1437,8 +1846,10 @@ func (r *Room) hostQuestionNav() ([]QuestionNavItem, int) {
 			Type:          qType,
 			Prompt:        q.Prompt,
 			Status:        st,
-			AnsweredCount: r.questionAnswerCount(i),
+			AnsweredCount: answeredCounts[i],
 			OptionCount:   len(q.Options),
+			ImageURL:      q.ImageURL,
+			ImageAlt:      q.ImageAlt,
 		})
 	}
 	return items, completed
@@ -1446,13 +1857,13 @@ func (r *Room) hostQuestionNav() ([]QuestionNavItem, int) {
 
 func (r *Room) sendStateSync(c *ClientConn) {
 	snap := r.buildStateSyncSnapshot()
-	if r.sendStateSyncWithSnapshot(c, snap) {
+	if r.sendStateSyncWithSnapshot(c, &snap) {
 		r.broadcastLobby()
 	}
 }
 
-func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap stateSyncSnapshot) bool {
-	msg := StateSyncMsg{
+func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot) bool {
+	wire := stateSyncWire{
 		Type:            "STATE_SYNC",
 		RoomCode:        r.Code,
 		QuizTitle:       r.Quiz.Title,
@@ -1466,25 +1877,30 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap stateSyncSnapshot) 
 		CompletedCount:  snap.completed,
 		QuestionStatus:  snap.qStatus,
 		ServerNowUnixMs: snap.nowMs,
-		Players:         snap.lb,
+		Players:         snap.playersJSON,
 		Answered:        snap.answered,
 		TotalConnected:  snap.totalConnected,
-		Question:        snap.question,
-		Counts:          snap.counts,
-		OpenAnswers:     snap.openAnswers,
-		Leaderboard:     snap.leaderboard,
+		Question:        snap.questionJSON,
+		Counts:          snap.countsJSON,
+		OpenAnswers:     snap.openAnswersJSON,
+		Leaderboard:     snap.leaderboardJSON,
+		QuestionStats:   snap.questionStatsJSON,
+		PodiumStats:     snap.podiumStatsJSON,
 	}
 	if c.IsHost {
-		items, doneCount := r.hostQuestionNav()
-		msg.Questions = items
-		msg.CompletedCount = doneCount
+		if !snap.hostNavBuilt {
+			snap.hostNav, snap.hostDoneCount = r.hostQuestionNav()
+			snap.hostNavBuilt = true
+		}
+		wire.Questions = snap.hostNav
+		wire.CompletedCount = snap.hostDoneCount
 	}
 
 	if r.Phase == PhaseQuestionActive {
 		if r.Paused {
-			msg.RemainingMs = r.pausedRemaining.Milliseconds()
+			wire.RemainingMs = r.pausedRemaining.Milliseconds()
 		} else {
-			msg.EndsAtUnixMs = r.QDeadline.UnixMilli()
+			wire.EndsAtUnixMs = r.QDeadline.UnixMilli()
 		}
 	}
 
@@ -1496,17 +1912,20 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap stateSyncSnapshot) 
 			lastChoice := -1
 			lastText := ""
 			lastDelta := 0
+			revealedCurrent := r.Phase != PhaseQuestionActive &&
+				r.QIndex >= 0 && r.QIndex < len(r.QuestionStatuses) &&
+				r.QuestionStatuses[r.QIndex] == QuestionRevealed
 			if hasAnswered {
 				lastChoice = ans.Choice
 				lastText = ans.Text
-				if r.Phase != PhaseQuestionActive {
+				if revealedCurrent {
 					lastDelta = ans.Points
 				}
 			}
 			if r.Phase == PhaseQuestionActive {
 				rankDelta = 0
 			}
-			msg.Self = &PlayerSelfView{
+			wire.Self = &PlayerSelfView{
 				ID:          p.ID,
 				PublicID:    p.PublicID,
 				Name:        p.Name,
@@ -1522,7 +1941,7 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap stateSyncSnapshot) 
 		}
 	}
 
-	data, err := json.Marshal(msg)
+	data, err := json.Marshal(wire)
 	if err != nil {
 		return false
 	}
@@ -1576,6 +1995,7 @@ func (r *Room) postWebhookSummary(webhookURL, roomCode, title string, standings 
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
+	defer client.CloseIdleConnections()
 	r.postWebhookSummaryWithClient(client, webhookURL, roomCode, title, standings)
 }
 

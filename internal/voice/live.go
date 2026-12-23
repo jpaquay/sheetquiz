@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +27,11 @@ const (
 	DefaultEndpoint            = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 	OutputSampleHz             = 24000
 	DefaultMaxConnsPerRoom     = 2
+	DefaultMaxGlobalConns      = 20
+	DefaultTurnBurst           = 6
+	DefaultTurnInterval        = 2 * time.Second
+	DefaultClientPingInterval  = 30 * time.Second
+	DefaultClientPingTimeout   = 10 * time.Second
 	DefaultIdleUpstreamTimeout = 2 * time.Minute
 )
 
@@ -46,6 +54,11 @@ type Config struct {
 	Endpoint              string
 	AllowedOriginPatterns []string
 	MaxConnsPerRoom       int
+	MaxGlobalConns        int
+	TurnBurst             int
+	TurnInterval          time.Duration
+	ClientPingInterval    time.Duration
+	ClientPingTimeout     time.Duration
 	IdleUpstreamTimeout   time.Duration
 }
 
@@ -88,12 +101,22 @@ func NormalizeVoice(raw string) string {
 	return DefaultVoice
 }
 
+type turnBucket struct {
+	tokens   float64
+	lastSeen time.Time
+}
+
 // Service exposes voice status metadata and the host-authenticated Gemini Live WS bridge.
 type Service struct {
-	cfg Config
+	cfg    Config
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 
-	roomMu    sync.Mutex
-	roomConns map[string]int
+	roomMu     sync.Mutex
+	roomConns  map[string]int
+	totalConns int
+	roomTurns  map[string]*turnBucket
 }
 
 // NewService constructs a Gemini Live voice Service.
@@ -108,6 +131,21 @@ func NewService(cfg Config) *Service {
 	if cfg.MaxConnsPerRoom <= 0 {
 		cfg.MaxConnsPerRoom = DefaultMaxConnsPerRoom
 	}
+	if cfg.MaxGlobalConns <= 0 {
+		cfg.MaxGlobalConns = DefaultMaxGlobalConns
+	}
+	if cfg.TurnBurst <= 0 {
+		cfg.TurnBurst = DefaultTurnBurst
+	}
+	if cfg.TurnInterval <= 0 {
+		cfg.TurnInterval = DefaultTurnInterval
+	}
+	if cfg.ClientPingInterval <= 0 {
+		cfg.ClientPingInterval = DefaultClientPingInterval
+	}
+	if cfg.ClientPingTimeout <= 0 {
+		cfg.ClientPingTimeout = DefaultClientPingTimeout
+	}
 	if cfg.IdleUpstreamTimeout <= 0 {
 		cfg.IdleUpstreamTimeout = DefaultIdleUpstreamTimeout
 	}
@@ -120,30 +158,104 @@ func NewService(cfg Config) *Service {
 		}
 		cfg.AllowedOriginPatterns = cleaned
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:       cfg,
+		ctx:       ctx,
+		cancel:    cancel,
 		roomConns: make(map[string]int),
+		roomTurns: make(map[string]*turnBucket),
 	}
 }
 
-func (s *Service) acquireRoomSlot(roomCode string) bool {
+// Close cancels all active voice WebSocket sessions and waits for their goroutines to exit.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.cancel()
+	s.wg.Wait()
+}
+
+var (
+	errRoomVoiceCapReached   = errors.New("too many active voice connections for room")
+	errGlobalVoiceCapReached = errors.New("voice service at global session capacity")
+)
+
+func (s *Service) acquireSlot(roomCode string) error {
 	s.roomMu.Lock()
 	defer s.roomMu.Unlock()
+	if s.totalConns >= s.cfg.MaxGlobalConns {
+		return errGlobalVoiceCapReached
+	}
 	if s.roomConns[roomCode] >= s.cfg.MaxConnsPerRoom {
-		return false
+		return errRoomVoiceCapReached
 	}
 	s.roomConns[roomCode]++
-	return true
+	s.totalConns++
+	return nil
 }
 
-func (s *Service) releaseRoomSlot(roomCode string) {
+func (s *Service) releaseSlot(roomCode string) {
 	s.roomMu.Lock()
 	defer s.roomMu.Unlock()
+	if s.totalConns > 0 {
+		s.totalConns--
+	}
 	if n := s.roomConns[roomCode]; n <= 1 {
 		delete(s.roomConns, roomCode)
 	} else {
 		s.roomConns[roomCode] = n - 1
 	}
+}
+
+func (s *Service) allowTurn(roomCode string) bool {
+	now := time.Now()
+	ratePerSec := 1.0 / s.cfg.TurnInterval.Seconds()
+	burst := float64(s.cfg.TurnBurst)
+
+	s.roomMu.Lock()
+	defer s.roomMu.Unlock()
+
+	if len(s.roomTurns) >= 512 {
+		cutoff := now.Add(-15 * time.Minute)
+		for k, b := range s.roomTurns {
+			if b.lastSeen.Before(cutoff) {
+				delete(s.roomTurns, k)
+			}
+		}
+		if len(s.roomTurns) >= 512 {
+			for k := range s.roomTurns {
+				if k != roomCode {
+					delete(s.roomTurns, k)
+					break
+				}
+			}
+		}
+	}
+
+	b, ok := s.roomTurns[roomCode]
+	if !ok {
+		s.roomTurns[roomCode] = &turnBucket{
+			tokens:   burst - 1,
+			lastSeen: now,
+		}
+		return true
+	}
+
+	elapsed := now.Sub(b.lastSeen).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * ratePerSec
+		if b.tokens > burst {
+			b.tokens = burst
+		}
+	}
+	b.lastSeen = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens -= 1
+	return true
 }
 
 // HandleStatus returns non-secret capability metadata for the frontend voice host UI.
@@ -175,21 +287,23 @@ func SystemInstruction(lang string) string {
 		"Do not add follow-up questions, and NEVER reveal or hint at the correct answer unless explicitly asked to announce a revealed answer."
 }
 
+var (
+	quizContentTagRe        = regexp.MustCompile(`(?i)<\s*/?\s*quiz_content\b[^>]*>`)
+	quizContentPartialTagRe = regexp.MustCompile(`(?i)<\s*/?\s*quiz_content`)
+)
+
 // sanitizeUntrustedText prevents untrusted Google Sheet content from breaking out of <quiz_content> delimiters.
+// Operates directly on cleaned via regexp so Unicode case-folding length changes (e.g. 'İ') never misalign indices.
 func sanitizeUntrustedText(raw string) string {
 	cleaned := strings.ReplaceAll(raw, "\x00", "")
-	// Neutralize any case-insensitive occurrence of <quiz_content> or </quiz_content>.
-	lower := strings.ToLower(cleaned)
-	for _, tag := range []string{"<quiz_content>", "</quiz_content>"} {
-		for {
-			idx := strings.Index(lower, tag)
-			if idx == -1 {
-				break
-			}
-			cleaned = cleaned[:idx] + cleaned[idx+len(tag):]
-			lower = lower[:idx] + lower[idx+len(tag):]
+	for range 8 {
+		next := quizContentTagRe.ReplaceAllString(cleaned, "")
+		if next == cleaned {
+			break
 		}
+		cleaned = next
 	}
+	cleaned = quizContentPartialTagRe.ReplaceAllString(cleaned, "quiz_content")
 	return strings.TrimSpace(cleaned)
 }
 
@@ -294,9 +408,42 @@ type outFrame struct {
 	data    []byte
 }
 
+func isAllowedWSOrigin(r *http.Request, allowedPatterns []string) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	originHost := strings.ToLower(u.Host)
+	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
+		return true
+	}
+	for _, p := range allowedPatterns {
+		pattern := strings.ToLower(strings.TrimSpace(p))
+		if pattern == "" {
+			continue
+		}
+		if originHost == pattern {
+			return true
+		}
+		if ok, err := path.Match(pattern, originHost); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
 // HandleWS upgrades a host-only WebSocket and bridges narration commands to Gemini 4 Live.
 func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedWSOrigin(r, s.cfg.AllowedOriginPatterns) {
+			writeJSONError(w, http.StatusForbidden, "origin not allowed")
+			return
+		}
+
 		code := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("room")))
 		room, ok := hub.GetRoom(code)
 		if !ok {
@@ -319,11 +466,15 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			return
 		}
 
-		if !s.acquireRoomSlot(code) {
-			writeJSONError(w, http.StatusTooManyRequests, "too many active voice connections for room")
+		if err := s.acquireSlot(code); err != nil {
+			status := http.StatusTooManyRequests
+			if errors.Is(err, errGlobalVoiceCapReached) {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSONError(w, status, err.Error())
 			return
 		}
-		defer s.releaseRoomSlot(code)
+		defer s.releaseSlot(code)
 
 		clientConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			CompressionMode: websocket.CompressionDisabled,
@@ -335,21 +486,32 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		clientConn.SetReadLimit(1 << 20)
 		defer clientConn.Close(websocket.StatusNormalClosure, "")
 
+		s.wg.Add(1)
+		defer s.wg.Done()
+
+		wsCtx, wsCancel := context.WithCancel(s.ctx)
+		defer wsCancel()
+		stopAfter := context.AfterFunc(r.Context(), wsCancel)
+		defer stopAfter()
+
 		ctrlCh := make(chan outFrame, 64)
 		audioCh := make(chan outFrame, 256)
 		writerDone := make(chan struct{})
 		writeFrame := func(f outFrame) bool {
-			wCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			wCtx, cancel := context.WithTimeout(wsCtx, 10*time.Second)
 			err := clientConn.Write(wCtx, f.msgType, f.data)
 			cancel()
 			if err != nil {
 				_ = clientConn.Close(websocket.StatusGoingAway, "write failed")
+				wsCancel()
 				return false
 			}
 			return true
 		}
 		go func() {
 			defer close(writerDone)
+			ticker := time.NewTicker(s.cfg.ClientPingInterval)
+			defer ticker.Stop()
 			for {
 				// Strictly prioritize control frames (SPEAKING_START, TURN_COMPLETE, INTERRUPTED, ERROR)
 				// ahead of buffered audio/transcript frames.
@@ -377,6 +539,15 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 						return
 					}
 					if !writeFrame(f) {
+						return
+					}
+				case <-ticker.C:
+					pingCtx, cancel := context.WithTimeout(wsCtx, s.cfg.ClientPingTimeout)
+					err := clientConn.Ping(pingCtx)
+					cancel()
+					if err != nil {
+						_ = clientConn.Close(websocket.StatusGoingAway, "ping timeout")
+						wsCancel()
 						return
 					}
 				}
@@ -407,7 +578,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		bridge.sendStatus("ready", "")
 
 		for {
-			_, raw, err := clientConn.Read(r.Context())
+			_, raw, err := clientConn.Read(wsCtx)
 			if err != nil {
 				return
 			}
@@ -425,8 +596,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 				bridge.Stop()
 
 			case "SPEAK_QUESTION", "SPEAK_REVEAL":
-				cancelActiveSpeak()
-				snap, err := room.QuestionSnapshot(r.Context(), cmd.QuestionIndex)
+				snap, err := room.QuestionSnapshot(wsCtx, cmd.QuestionIndex)
 				if err != nil {
 					bridge.sendError(err.Error())
 					continue
@@ -447,7 +617,13 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 					script = BuildQuestionScript(snap, lang)
 				}
 
-				speakCtx, speakCancel := context.WithCancel(r.Context())
+				if !s.allowTurn(code) {
+					bridge.sendError("voice narration rate limit exceeded; please wait a moment")
+					continue
+				}
+
+				cancelActiveSpeak()
+				speakCtx, speakCancel := context.WithCancel(wsCtx)
 				speakDone := make(chan struct{})
 				activeSpeakCancel = speakCancel
 				activeSpeakDone = speakDone
@@ -473,13 +649,13 @@ func normalizeLang(raw string) string {
 }
 
 func authenticateHost(r *http.Request, signer *auth.Signer, roomCode string) (auth.Role, string, bool) {
-	if tok := strings.TrimSpace(r.URL.Query().Get("token")); tok != "" {
-		if role, pid, ok := signer.Verify(tok, roomCode); ok {
+	if c, err := r.Cookie(auth.HostCookieName); err == nil {
+		if role, pid, ok := signer.Verify(c.Value, roomCode); ok && role == auth.RoleHost {
 			return role, pid, true
 		}
 	}
-	if c, err := r.Cookie(auth.HostCookieName); err == nil {
-		if role, pid, ok := signer.Verify(c.Value, roomCode); ok {
+	if tok := strings.TrimSpace(r.URL.Query().Get("token")); tok != "" {
+		if role, pid, ok := signer.Verify(tok, roomCode); ok {
 			return role, pid, true
 		}
 	}

@@ -556,7 +556,7 @@ func TestSecurityHeadersCacheControlGzipAndRateLimit(t *testing.T) {
 
 	// Rate limit on POST /api/rooms/{code}/join resists X-Forwarded-For spoofing.
 	var got429 bool
-	for i := 0; i < 35; i++ {
+	for i := 0; i < 125; i++ {
 		joinReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/rooms/"+room.Code+"/join", strings.NewReader(`{"name":"Player"}`))
 		joinReq.Header.Set("Content-Type", "application/json")
 		// Spoofed prefix changes every request; rightmost real IP stays constant.

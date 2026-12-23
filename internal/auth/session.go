@@ -92,6 +92,9 @@ func (s *Signer) SignPlayer(roomCode, playerID string) string {
 
 // SignPlayerWithTTL generates a player session token scoped to roomCode and playerID that expires after ttl.
 func (s *Signer) SignPlayerWithTTL(roomCode, playerID string, ttl time.Duration) string {
+	if strings.Contains(playerID, "|") || strings.TrimSpace(playerID) == "" {
+		return ""
+	}
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
@@ -131,7 +134,7 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 		return RoleHost, "", true
 
 	case "p":
-		if len(parts) != 5 || parts[1] != expectedRoom || parts[2] == "" {
+		if len(parts) != 5 || parts[1] != expectedRoom || parts[2] == "" || strings.Contains(parts[2], "|") {
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[3], 10, 64)

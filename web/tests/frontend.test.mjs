@@ -72,4 +72,121 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
       new vm.Script(readWeb(name), { filename: name });
     }
   });
+
+  it('strict CSP hygiene: zero inline event handlers, zero inline style attributes, and OAuth picker token stays in memory', () => {
+    const html = readWeb('index.html');
+    assert.equal(/\son[a-z]+\s*=/i.test(html), false, 'index.html must not contain on*= inline handlers');
+    assert.equal(/\sstyle\s*=/i.test(html), false, 'index.html must not contain inline style= attributes');
+
+    for (const name of fs.readdirSync(webDir).filter((f) => f.endsWith('.js'))) {
+      const src = readWeb(name);
+      assert.equal(/<[a-z][^>]*\sstyle\s*=/i.test(src), false, `${name} must not emit inline style= HTML attributes`);
+      assert.equal(/<[a-z][^>]*\son[a-z]+\s*=/i.test(src), false, `${name} must not emit inline on*= HTML attributes`);
+      assert.equal(/(?:local|session)Storage\.setItem\([^)]*(?:pickerToken|google_access_token|accessToken)/i.test(src), false, `${name} must never persist OAuth tokens to Web Storage`);
+    }
+  });
+
+  it('index.html includes image-lightbox, shortcuts-dialog, and toast-region', () => {
+    const html = readWeb('index.html');
+    assert.ok(html.includes('<dialog id="image-lightbox"'), 'image-lightbox dialog must exist');
+    assert.ok(html.includes('<dialog id="shortcuts-dialog"'), 'shortcuts-dialog must exist');
+    assert.ok(html.includes('id="toast-region"'), 'toast-region must exist');
+  });
+
+  it('core.js exports toast, announce, copyText, openImageLightbox, reconnectDelayWithJitter, trapFocusInContainer, preloadImage', () => {
+    const src = readWeb('core.js');
+    for (const fn of ['toast', 'announce', 'copyText', 'openImageLightbox', 'openShortcutsDialog', 'reconnectDelayWithJitter', 'trapFocusInContainer', 'preloadImage']) {
+      assert.ok(src.includes(`${fn},`) || src.includes(`${fn}:`), `core.js must export ${fn}`);
+    }
+  });
+
+  it('host.js and player.js implement non-destructive updates, paused timer, KICKED, lightbox, and host controls', () => {
+    const host = readWeb('host.js');
+    assert.ok(host.includes('renderLobbyRoster('), 'host.js must update LOBBY_UPDATE roster in-place');
+    assert.ok(host.includes('patchActiveHostDOM('), 'host.js must patch active-question STATE_SYNC in-place');
+    assert.ok(host.includes('reconnectDelayWithJitter('), 'host.js must use jittered WS reconnect backoff');
+    assert.ok(host.includes("addEventListener('pageshow'"), 'host.js must handle pageshow bfcache restore');
+    assert.ok(host.includes("t('voice_select_aria')"), 'host.js must use localized voice_select_aria');
+    assert.ok(host.includes('HOST_PAUSE') && host.includes('HOST_EXTEND_TIMER') && host.includes('HOST_LOCK') && host.includes('HOST_KICK') && host.includes('HOST_OVERRIDE_ANSWER'), 'host.js must wire host moderation & timer controls');
+    assert.ok(host.includes('export.csv'), 'host.js must wire CSV export');
+    assert.ok(host.includes('trapFocusInContainer('), 'host.js must trap focus inside undocked drawer');
+    assert.ok(host.includes('class="nav-q-main"'), 'host.js must split nav-q-item into sibling buttons (no nested interactive elements)');
+
+    const player = readWeb('player.js');
+    assert.ok(player.includes("msg.type === 'KICKED'"), 'player.js must handle KICKED');
+    assert.ok(player.includes('patchActivePlayerDOM('), 'player.js must patch active-question STATE_SYNC without wiping open-text input');
+    assert.ok(player.includes('syncPlayerConnUI('), 'player.js must update WS status without destroying active input');
+    assert.ok(player.includes('reconnectDelayWithJitter('), 'player.js must use jittered WS reconnect backoff');
+    assert.ok(player.includes('s.paused'), 'player.js must handle paused timers');
+    assert.ok(player.includes('openImageLightbox('), 'player.js must open image lightbox on tap');
+    assert.ok(player.includes('rankDeltaBadgeHTML('), 'player.js must display rank_delta');
+    assert.ok(player.includes('q.explanation'), 'player.js must display q.explanation on reveal');
+    assert.ok(player.includes('loading="eager"'), 'player.js must eagerly load active question images');
+  });
+
+  it('voice.js limits gesture unlock to host mode, caps suspended PCM queue, and clears turnStartTimer', () => {
+    const src = readWeb('voice.js');
+    assert.ok(src.includes('if (!roomCode || !hostToken) return;'), 'voice.js must only unlock AudioContext for host sessions');
+    assert.ok(src.includes("ctx.state !== 'running'") && src.includes('activeSources.size >= 12'), 'voice.js must cap suspended PCM queue');
+    assert.ok(src.includes('src.onended = null'), 'voice.js must clear onended before stopping flushed sources');
+  });
+
+  it('runtime helpers: i18n.t, core.esc, core.safeImageUrl, and core.reconnectDelayWithJitter behave accurately', () => {
+    const noop = () => {};
+    const makeEl = () => ({
+      classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+      setAttribute: noop,
+      getAttribute: () => '',
+      addEventListener: noop,
+      removeAttribute: noop,
+      querySelectorAll: () => [],
+      textContent: '',
+      innerHTML: '',
+    });
+    const sandbox = {
+      window: {
+        location: { href: 'https://quiz.netdev.be/host', search: '' },
+        addEventListener: noop,
+        dispatchEvent: noop,
+        matchMedia: () => ({ matches: false, addEventListener: noop }),
+      },
+      document: {
+        documentElement: { lang: 'en', setAttribute: noop, getAttribute: () => 'dark', removeAttribute: noop },
+        getElementById: () => makeEl(),
+        querySelector: () => makeEl(),
+        querySelectorAll: () => [],
+        createElement: () => makeEl(),
+      },
+      navigator: { language: 'en-US' },
+      localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      HTMLDialogElement: { prototype: { closedBy: '' } },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      URL,
+      Image: class {},
+      setTimeout,
+      clearTimeout,
+    };
+    sandbox.window.window = sandbox.window;
+    vm.createContext(sandbox);
+    vm.runInContext(readWeb('i18n.js'), sandbox);
+    vm.runInContext(readWeb('sound.js'), sandbox);
+    vm.runInContext(readWeb('core.js'), sandbox);
+
+    const { SheetQuiz: SQ, SheetQuizI18n: i18n } = sandbox.window;
+    assert.equal(SQ.esc('<script>"&\'</script>'), '&lt;script&gt;&quot;&amp;&#39;&lt;/script&gt;');
+    assert.equal(SQ.safeImageUrl('https://example.com/a.png'), 'https://example.com/a.png');
+    assert.equal(SQ.safeImageUrl('http://example.com/a.png'), '');
+    assert.equal(SQ.safeImageUrl('javascript:alert(1)'), '');
+    assert.equal(SQ.safeImageUrl('data:image/png;base64,AAA'), '');
+
+    const d = SQ.reconnectDelayWithJitter(1000, 10000);
+    assert.ok(d.waitMs >= 750 && d.waitMs <= 1250, `Expected jittered waitMs in [750, 1250], got ${d.waitMs}`);
+    assert.equal(d.nextDelay, 2000);
+
+    i18n.setLang('fr');
+    assert.equal(i18n.t('rank_up', { n: 3 }), '▲ +3');
+    i18n.setLang('en');
+    assert.equal(i18n.t('kicked_title'), 'Removed from Room');
+  });
 });

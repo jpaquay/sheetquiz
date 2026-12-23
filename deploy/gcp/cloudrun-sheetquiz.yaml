@@ -4,6 +4,8 @@
 # Notes:
 # - maxScale=1 + sessionAffinity=true keeps in-memory quiz rooms and WebSockets
 #   pinned to a single warm container during an event (scale-to-zero when idle).
+# - containerConcurrency=250 supports up to 200 concurrent players + host/HTTP
+#   traffic on a single instance without premature queuing or split-brain scaling.
 # - timeoutSeconds=3600 keeps WebSocket connections open up to 60 minutes.
 # - IAP_REQUIRED=true enforces ES256 X-Goog-IAP-JWT-Assertion verification on
 #   POST /api/rooms and /api/oauth/google/* while keeping player QR/join/WS open.
@@ -27,8 +29,9 @@ spec:
         run.googleapis.com/execution-environment: gen2
         run.googleapis.com/sessionAffinity: "true"
         run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/startup-cpu-boost: "true"
     spec:
-      containerConcurrency: 80
+      containerConcurrency: 250
       timeoutSeconds: 3600
       serviceAccountName: sheetquiz-runner@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com
       containers:
@@ -102,12 +105,12 @@ spec:
             #       key: latest
           startupProbe:
             httpGet:
-              path: /healthz
+              path: /api/healthz
               port: 8080
             periodSeconds: 5
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /api/healthz
               port: 8080
             periodSeconds: 30

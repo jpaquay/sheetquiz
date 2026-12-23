@@ -64,6 +64,7 @@
   let lastQuestionIdx = -1;
   let knownPlayerCount = 0;
   let lastTickSec = -1;
+  let lastEndsAtMs = 0;
   let navOpen = false;
 
   let ws = null;
@@ -120,7 +121,7 @@
   function loadExternalScript(src) {
     if (externalScriptLoads.has(src)) return externalScriptLoads.get(src);
     const p = new Promise((resolve, reject) => {
-      const existing = document.querySelector(`script[src="${src}"]`);
+      const existing = Array.from(document.scripts).find((el) => el.getAttribute('src') === src || el.src === src);
       if (existing && existing.dataset.loaded === '1') {
         resolve();
         return;
@@ -540,7 +541,7 @@
     socket.addEventListener('open', () => {
       reconnectDelay = 500;
       wsConnState = 'connected';
-      if (hostState) renderHost();
+      if (hostState) syncHostConnUI();
     });
 
     socket.addEventListener('message', (ev) => {
@@ -558,25 +559,93 @@
       if (ev && (ev.code === 4001 || ev.code === 4004 || ev.code === 1008)) {
         wsConnState = 'offline';
         roomCode = '';
-        if (hostState) renderHost();
+        if (hostState) syncHostConnUI();
         return;
       }
       wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
-      if (hostState) renderHost();
-      reconnectTimer = setTimeout(connectWS, reconnectDelay);
-      reconnectDelay = Math.min(4000, reconnectDelay * 2);
+      if (hostState) syncHostConnUI();
+      const { waitMs, nextDelay } = SQ.reconnectDelayWithJitter(reconnectDelay, 10000);
+      reconnectTimer = setTimeout(connectWS, waitMs);
+      reconnectDelay = nextDelay;
     });
+  }
+
+  function preloadUpcomingImages(msg) {
+    const items = msg && msg.questions;
+    if (!Array.isArray(items) || !items.length) return;
+    let queued = 0;
+    const start = Math.max(0, (msg.question_index || 0) + 1);
+    for (let i = start; i < items.length && queued < 2; i++) {
+      if (items[i] && items[i].image_url && items[i].status !== 'revealed') {
+        SQ.preloadImage(items[i].image_url);
+        queued++;
+      }
+    }
+    if (queued === 0) {
+      for (let i = 0; i < Math.min(2, items.length); i++) {
+        if (items[i] && items[i].image_url && items[i].status !== 'revealed') {
+          SQ.preloadImage(items[i].image_url);
+        }
+      }
+    }
+  }
+
+  function announceHostState(msg, phaseChanged, prevPaused, prevLocked) {
+    if (phaseChanged) {
+      if (msg.phase === 'LOBBY') {
+        SQ.announce(t('announce_phase_lobby', { code: msg.room_code }));
+      } else if (msg.phase === 'QUESTION_ACTIVE' && msg.question) {
+        SQ.announce(t('announce_phase_question', {
+          idx: msg.question_index + 1,
+          total: msg.total_questions,
+          prompt: msg.question.prompt || '',
+        }));
+      } else if (msg.phase === 'QUESTION_REVEAL') {
+        SQ.announce(t('announce_phase_reveal', { idx: msg.question_index + 1 }));
+      } else if (msg.phase === 'LEADERBOARD') {
+        SQ.announce(t('announce_phase_leaderboard', { idx: msg.question_index + 1 }));
+      } else if (msg.phase === 'PODIUM') {
+        SQ.announce(t('announce_phase_podium'));
+      }
+      return;
+    }
+    if (Boolean(msg.paused) !== prevPaused) {
+      SQ.announce(t(msg.paused ? 'announce_paused' : 'announce_resumed'));
+    } else if (Boolean(msg.locked) !== prevLocked) {
+      SQ.announce(t(msg.locked ? 'announce_locked' : 'announce_unlocked'));
+    }
   }
 
   function handleServerMessage(msg) {
     switch (msg.type) {
-      case 'STATE_SYNC':
+      case 'STATE_SYNC': {
         clockOffsetMs = (msg.server_now_unix_ms || Date.now()) - Date.now();
+        const prevPhase = lastPhase;
+        const prevQIdx = lastQuestionIdx;
+        const prevPaused = Boolean(hostState && hostState.paused);
+        const prevLocked = Boolean(hostState && hostState.locked);
+        if (msg.ends_at_unix_ms && msg.ends_at_unix_ms > lastEndsAtMs) {
+          lastTickSec = -1;
+        }
+        lastEndsAtMs = msg.ends_at_unix_ms || 0;
         hostState = msg;
+        const phaseChanged = msg.phase !== prevPhase || msg.question_index !== prevQIdx;
         triggerPhaseAudioAndVoice(msg);
+        announceHostState(msg, phaseChanged, prevPaused, prevLocked);
+        preloadUpcomingImages(msg);
+        if (!phaseChanged && msg.phase === 'QUESTION_ACTIVE' && patchActiveHostDOM(msg)) {
+          renderNavDrawer();
+          break;
+        }
+        if (!phaseChanged && msg.phase === 'LOBBY' && patchLobbyHeaderDOM(msg)) {
+          renderLobbyRoster(msg.players || []);
+          renderNavDrawer();
+          break;
+        }
         renderHost();
         renderNavDrawer();
         break;
+      }
       case 'LOBBY_UPDATE':
         if (hostState) {
           const prev = knownPlayerCount;
@@ -585,8 +654,12 @@
           if (hostState.phase === 'LOBBY' && knownPlayerCount > prev) {
             audio.playJoin();
           }
-          renderHost();
-          renderNavDrawer();
+          if (hostState.phase === 'LOBBY' && renderLobbyRoster(hostState.players)) {
+            renderNavDrawer();
+          } else {
+            renderHost();
+            renderNavDrawer();
+          }
         }
         break;
       case 'ANSWER_COUNT':
@@ -604,8 +677,10 @@
           hostState.counts = msg.counts;
           hostState.open_answers = msg.open_answers;
           hostState.leaderboard = msg.leaderboard;
+          hostState.question_stats = msg.question_stats;
           hostState.question.correct_index = msg.correct_index;
           hostState.question.correct_answer = msg.correct_answer;
+          if (msg.explanation) hostState.question.explanation = msg.explanation;
         }
         break;
     }
@@ -858,18 +933,20 @@
         const typeKey = q.type === 'number' ? 'nav_type_number' : (q.type === 'text' ? 'nav_type_text' : 'nav_type_mcq');
         const ansBadge = q.answered_count > 0 ? `<span class="nav-q-ans">${SQ.esc(t('nav_answered_badge', { n: q.answered_count }))}</span>` : '';
         const reopenBtn = st === 'revealed'
-          ? `<button type="button" class="nav-reopen-btn" data-reopen-idx="${q.index}" title="${SQ.esc(t('nav_reopen_btn'))}">↺</button>`
+          ? `<button type="button" class="nav-reopen-btn" data-reopen-idx="${q.index}" title="${SQ.esc(t('nav_reopen_btn'))}" aria-label="${SQ.esc(t('nav_reopen_btn'))} Q${q.index + 1}">↺</button>`
           : '';
         return `
-          <div class="nav-q-item status-${SQ.esc(st)} ${isCurrent ? 'current' : ''}" role="button" tabindex="0" data-goto-idx="${q.index}">
-            <div class="nav-q-top">
-              <span class="nav-q-num">Q${q.index + 1}</span>
-              <span class="nav-q-status status-${SQ.esc(st)}">${SQ.esc(statusLabel)}</span>
-              <span class="nav-q-type">${SQ.esc(t(typeKey))}</span>
-              ${ansBadge}
-              ${reopenBtn}
-            </div>
-            <div class="nav-q-prompt">${SQ.esc(q.prompt)}</div>
+          <div class="nav-q-item status-${SQ.esc(st)} ${isCurrent ? 'current' : ''}">
+            <button type="button" class="nav-q-main" data-goto-idx="${q.index}">
+              <div class="nav-q-top">
+                <span class="nav-q-num">Q${q.index + 1}</span>
+                <span class="nav-q-status status-${SQ.esc(st)}">${SQ.esc(statusLabel)}</span>
+                <span class="nav-q-type">${SQ.esc(t(typeKey))}</span>
+                ${ansBadge}
+              </div>
+              <div class="nav-q-prompt">${SQ.esc(q.prompt)}</div>
+            </button>
+            ${reopenBtn}
           </div>
         `;
       }).join('');
@@ -878,16 +955,9 @@
       listEl.querySelectorAll('[data-goto-idx]').forEach((el) => {
         const idx = Number(el.getAttribute('data-goto-idx'));
         el.addEventListener('click', () => gotoQuestion(idx));
-        el.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            gotoQuestion(idx);
-          }
-        });
       });
       listEl.querySelectorAll('[data-reopen-idx]').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
+        btn.addEventListener('click', () => {
           reopenQuestion(Number(btn.getAttribute('data-reopen-idx')));
         });
       });
@@ -904,7 +974,7 @@
     const isSpeaking = vs.state === 'speaking' || vs.state === 'connecting';
 
     const voiceSelect = vs.geminiLive && (vs.availableVoices || []).length
-      ? `<select id="voice-select" class="voice-select" aria-label="Gemini Voice">
+      ? `<select id="voice-select" class="voice-select" aria-label="${SQ.esc(t('voice_select_aria'))}">
           ${vs.availableVoices.map((v) => `<option value="${SQ.esc(v)}" ${v === vs.voiceName ? 'selected' : ''}>${SQ.esc(v)}</option>`).join('')}
         </select>`
       : '';
@@ -1037,47 +1107,307 @@
     `;
   }
 
-  function renderHost() {
-    cancelAnimationFrame(timerRaf);
+  function wsStatusPillHTML() {
+    const cls = wsConnState === 'offline' ? 'is-offline' : (wsConnState === 'reconnecting' || wsConnState === 'connecting' ? 'is-reconnecting' : 'is-live');
+    const key = wsConnState === 'offline' ? 'ws_offline_pill' : (wsConnState === 'reconnecting' || wsConnState === 'connecting' ? 'ws_reconnecting_pill' : 'ws_connected_pill');
+    return `<span class="ws-status-pill ${cls}" id="host-ws-pill"><span class="dot" aria-hidden="true"></span><span>${SQ.esc(t(key))}</span></span>`;
+  }
+
+  function wireHostRetryBtn() {
+    const wsRetryBtn = document.getElementById('host-ws-retry-btn');
+    if (wsRetryBtn) {
+      wsRetryBtn.addEventListener('click', () => {
+        reconnectDelay = 500;
+        connectWS();
+      });
+    }
+  }
+
+  function syncHostTopbar(s) {
+    if (!s) return;
+    topbarMeta.innerHTML = `${wsStatusPillHTML()}<span class="pill">${SQ.esc(t('host_pill', { code: s.room_code }))}</span>`;
+  }
+
+  function syncHostConnUI() {
     if (!hostState) {
-      hostView.innerHTML = `${wsBannerHTML()}<div class="card"><p>${SQ.esc(t('connecting'))}</p></div>`;
-      const retryBtn = document.getElementById('host-ws-retry-btn');
-      if (retryBtn) {
-        retryBtn.addEventListener('click', () => {
-          reconnectDelay = 500;
-          connectWS();
-        });
+      renderHost();
+      return;
+    }
+    syncHostTopbar(hostState);
+    const slot = document.getElementById('host-ws-banner-slot');
+    if (slot) {
+      slot.innerHTML = wsBannerHTML();
+      wireHostRetryBtn();
+    }
+  }
+
+  function sendPauseToggle() {
+    if (!hostState || hostState.phase !== 'QUESTION_ACTIVE') return;
+    sendCommand({ type: 'HOST_PAUSE' });
+  }
+
+  function sendExtendTimer(seconds = 10) {
+    if (!hostState || hostState.phase !== 'QUESTION_ACTIVE') return;
+    sendCommand({ type: 'HOST_EXTEND_TIMER', seconds });
+  }
+
+  function sendLockToggle() {
+    if (!hostState) return;
+    sendCommand({ type: 'HOST_LOCK' });
+  }
+
+  function kickPlayer(playerID, playerName) {
+    if (!playerID) return;
+    if (!window.confirm(t('host_kick_confirm', { name: playerName }))) return;
+    sendCommand({ type: 'HOST_KICK', target_player_id: playerID });
+  }
+
+  function overrideOpenAnswer(qIdx, targetPlayerID, correct) {
+    if (!targetPlayerID) return;
+    sendCommand({
+      type: 'HOST_OVERRIDE_ANSWER',
+      question_index: qIdx,
+      target_player_id: targetPlayerID,
+      correct: Boolean(correct),
+    });
+  }
+
+  async function exportRoomCSV(code) {
+    if (!code) return;
+    try {
+      const headers = {};
+      if (hostToken) headers.Authorization = `Bearer ${hostToken}`;
+      const resp = await fetch(SQ.apiUrl(`api/rooms/${encodeURIComponent(code)}/export.csv`), { headers });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `sheetquiz-${code}-results.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (_) {
+      SQ.toast(t('host_export_csv_err'), true);
+    }
+  }
+
+  function lobbyBadgesHTML(players) {
+    if (!players || !players.length) {
+      return `<p class="muted">${SQ.esc(t('waiting_players'))}</p>`;
+    }
+    return players.map((p) => `
+      <span class="player-badge ${p.connected ? '' : 'offline'}">
+        <span class="dot" aria-hidden="true"></span>
+        <span>${SQ.esc(p.name)}</span>
+        <button type="button" class="player-kick-btn" data-kick-id="${SQ.esc(p.id)}" data-kick-name="${SQ.esc(p.name)}" aria-label="${SQ.esc(t('host_kick_btn', { name: p.name }))}" title="${SQ.esc(t('host_kick_btn', { name: p.name }))}">✕</button>
+      </span>
+    `).join('');
+  }
+
+  function wireLobbyRosterEvents() {
+    const grid = document.getElementById('host-roster-grid');
+    if (!grid) return;
+    grid.querySelectorAll('[data-kick-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        kickPlayer(btn.getAttribute('data-kick-id'), btn.getAttribute('data-kick-name') || '');
+      });
+    });
+  }
+
+  function renderLobbyRoster(players) {
+    const countEl = document.getElementById('host-players-count');
+    const gridEl = document.getElementById('host-roster-grid');
+    if (!countEl || !gridEl) return false;
+    countEl.textContent = t('players_count', { count: players.length });
+    gridEl.innerHTML = lobbyBadgesHTML(players);
+    wireLobbyRosterEvents();
+    return true;
+  }
+
+  function patchLobbyHeaderDOM(s) {
+    const lockBtn = document.getElementById('host-lock-btn');
+    const lockedPill = document.getElementById('host-locked-pill');
+    if (!lockBtn && !lockedPill) return false;
+    syncHostConnUI();
+    if (lockBtn) {
+      lockBtn.textContent = t(s.locked ? 'host_unlock_btn' : 'host_lock_btn');
+      lockBtn.setAttribute('aria-pressed', s.locked ? 'true' : 'false');
+      lockBtn.classList.toggle('is-locked', Boolean(s.locked));
+    }
+    if (lockedPill) {
+      lockedPill.classList.toggle('hidden', !s.locked);
+    }
+    return true;
+  }
+
+  function startHostTimer(s) {
+    cancelAnimationFrame(timerRaf);
+    if (!s || s.phase !== 'QUESTION_ACTIVE' || !s.question) return;
+    const totalMs = Math.max(1000, (s.question.time_sec || 15) * 1000);
+    const fill = document.getElementById('host-timer-fill');
+    const secEl = document.getElementById('host-timer-sec');
+
+    if (s.paused) {
+      const rem = Math.max(0, s.remaining_ms || 0);
+      const ratio = Math.max(0, Math.min(1, rem / totalMs));
+      const secLeft = Math.ceil(rem / 1000);
+      if (fill) {
+        fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+        fill.classList.toggle('urgent', secLeft <= 5 && rem > 0);
+        fill.classList.add('paused');
+      }
+      if (secEl) {
+        secEl.textContent = `⏸ ${t('player_seconds_left', { s: secLeft })} · ${t('host_paused_badge')}`;
+        secEl.classList.toggle('urgent', secLeft <= 5 && rem > 0);
+        secEl.classList.add('paused');
       }
       return;
     }
 
+    if (fill) fill.classList.remove('paused');
+    if (secEl) secEl.classList.remove('paused');
+    if (!s.ends_at_unix_ms) return;
+
+    const tick = () => {
+      if (!fill && !secEl) return;
+      const serverNow = Date.now() + clockOffsetMs;
+      const rem = Math.max(0, s.ends_at_unix_ms - serverNow);
+      const ratio = Math.max(0, Math.min(1, rem / totalMs));
+      const secLeft = Math.ceil(rem / 1000);
+      if (fill) {
+        fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+        fill.classList.toggle('urgent', secLeft <= 5 && rem > 0);
+      }
+      if (secEl) {
+        secEl.textContent = `⏱ ${t('player_seconds_left', { s: secLeft })}`;
+        secEl.classList.toggle('urgent', secLeft <= 5 && rem > 0);
+      }
+      if (secLeft > 0 && secLeft <= 5 && secLeft !== lastTickSec) {
+        lastTickSec = secLeft;
+        audio.playTick(secLeft <= 2);
+      }
+      if (rem > 0) {
+        timerRaf = requestAnimationFrame(tick);
+      }
+    };
+    timerRaf = requestAnimationFrame(tick);
+  }
+
+  function patchActiveHostDOM(s) {
+    const fillEl = document.getElementById('host-timer-fill');
+    const secEl = document.getElementById('host-timer-sec');
+    if (!fillEl && !secEl) return false;
+    syncHostConnUI();
+    const ansCounter = document.getElementById('host-answer-counter');
+    if (ansCounter) {
+      ansCounter.textContent = t('answered_of', { answered: s.answered, total: s.total_connected });
+    }
+    const pauseBtn = document.getElementById('host-pause-btn');
+    if (pauseBtn) {
+      pauseBtn.textContent = s.paused ? `▶ ${t('host_resume_btn')}` : `⏸ ${t('host_pause_btn')}`;
+      pauseBtn.setAttribute('aria-pressed', s.paused ? 'true' : 'false');
+    }
+    const pausedPill = document.getElementById('host-paused-pill');
+    if (pausedPill) {
+      pausedPill.classList.toggle('hidden', !s.paused);
+    }
+    const lockBtn = document.getElementById('host-lock-btn');
+    if (lockBtn) {
+      lockBtn.textContent = t(s.locked ? 'host_unlock_btn' : 'host_lock_btn');
+      lockBtn.setAttribute('aria-pressed', s.locked ? 'true' : 'false');
+      lockBtn.classList.toggle('is-locked', Boolean(s.locked));
+    }
+    const lockedPill = document.getElementById('host-locked-pill');
+    if (lockedPill) {
+      lockedPill.classList.toggle('hidden', !s.locked);
+    }
+    startHostTimer(s);
+    return true;
+  }
+
+  function questionStatsHTML(stats, totalConnected) {
+    if (!stats) return '';
+    const chips = [];
+    if (stats.answered_count != null) {
+      chips.push(`<span class="pill">${SQ.esc(t('stats_answered', { answered: stats.answered_count, total: totalConnected || stats.answered_count }))}</span>`);
+    }
+    if (stats.accuracy_pct != null) {
+      chips.push(`<span class="pill">${SQ.esc(t('stats_accuracy', { pct: Math.round(stats.accuracy_pct) }))}</span>`);
+    }
+    if (stats.avg_response_ms > 0) {
+      chips.push(`<span class="pill">${SQ.esc(t('stats_avg_time', { sec: (stats.avg_response_ms / 1000).toFixed(1) }))}</span>`);
+    }
+    if (stats.fastest_correct && stats.fastest_correct.name) {
+      chips.push(`<span class="pill streak-pill">⚡ ${SQ.esc(t('stats_fastest', { name: stats.fastest_correct.name, sec: (stats.fastest_correct.response_ms / 1000).toFixed(1) }))}</span>`);
+    }
+    return chips.length ? `<div class="stats-strip">${chips.join('')}</div>` : '';
+  }
+
+  function podiumStatsHTML(ps) {
+    if (!ps) return '';
+    const cards = [];
+    if (ps.total_questions_played > 0) {
+      cards.push(`<div class="podium-stat-card">${SQ.esc(t('podium_best_accuracy', { pct: Math.round(ps.avg_accuracy_pct || 0), n: ps.total_questions_played }))}</div>`);
+    }
+    if (ps.fastest_player && ps.fastest_player.name) {
+      cards.push(`<div class="podium-stat-card">⚡ ${SQ.esc(t('podium_fastest_avg', { name: ps.fastest_player.name, sec: (ps.fastest_player.avg_response_ms / 1000).toFixed(1) }))}</div>`);
+    }
+    if (ps.longest_streak_player && ps.longest_streak_player.name && ps.longest_streak_player.streak > 1) {
+      cards.push(`<div class="podium-stat-card">🔥 ${SQ.esc(t('podium_longest_streak', { name: ps.longest_streak_player.name, n: ps.longest_streak_player.streak }))}</div>`);
+    }
+    if (!cards.length) return '';
+    return `
+      <div class="podium-stats-wrap">
+        <h3>${SQ.esc(t('podium_stats_title'))}</h3>
+        <div class="podium-stats-grid">${cards.join('')}</div>
+      </div>
+    `;
+  }
+
+  function renderHost() {
+    cancelAnimationFrame(timerRaf);
+    if (!hostState) {
+      hostView.innerHTML = `<div id="host-ws-banner-slot">${wsBannerHTML()}</div><div class="card"><p>${SQ.esc(t('connecting'))}</p></div>`;
+      wireHostRetryBtn();
+      return;
+    }
+
     const s = hostState;
-    topbarMeta.innerHTML = `<span class="pill">${SQ.esc(t('host_pill', { code: s.room_code }))}</span>`;
+    syncHostTopbar(s);
     const banner = wsBannerHTML();
-    const shortcutsBar = `<p class="host-shortcuts-bar">${SQ.esc(t('host_shortcuts_hint'))}</p>`;
+    const shortcutsBar = `
+      <div class="host-shortcuts-bar">
+        <span>${SQ.esc(t('host_shortcuts_hint'))}</span>
+        <button type="button" class="btn btn-secondary btn-compact host-shortcuts-btn" id="host-shortcuts-btn">${SQ.esc(t('shortcuts_btn'))}</button>
+      </div>
+    `;
+    const lockBtnHTML = `<button type="button" class="btn btn-secondary btn-compact ${s.locked ? 'is-locked' : ''}" id="host-lock-btn" aria-pressed="${s.locked ? 'true' : 'false'}">${SQ.esc(t(s.locked ? 'host_unlock_btn' : 'host_lock_btn'))}</button>`;
+    const lockedPillHTML = `<span class="pill urgent ${s.locked ? '' : 'hidden'}" id="host-locked-pill">🔒 ${SQ.esc(t('host_locked_badge'))}</span>`;
 
     if (s.phase === 'LOBBY') {
       const qrSrc = SQ.apiUrl(`api/rooms/${encodeURIComponent(s.room_code)}/qr`);
       const joinUrl = new URL(`?room=${encodeURIComponent(s.room_code)}`, new URL('.', window.location.href)).toString();
       const players = s.players || [];
-      const badges = players.length
-        ? players.map((p) => `<span class="player-badge ${p.connected ? '' : 'offline'}"><span class="dot"></span>${SQ.esc(p.name)}</span>`).join('')
-        : `<p class="muted">${SQ.esc(t('waiting_players'))}</p>`;
-
+      const badges = lobbyBadgesHTML(players);
       const modeLabel = s.scoring_mode === 'standard' ? t('mode_standard') : t('mode_speed');
 
       hostView.innerHTML = `
-        ${banner}
+        <div id="host-ws-banner-slot">${banner}</div>
         <div class="host-lobby">
           <div class="qr-panel">
             <div class="card-badge">${SQ.esc(t('scan_to_join'))}</div>
-            <div class="room-code-big">${SQ.esc(s.room_code)}</div>
+            <button type="button" class="room-code-big room-code-copy-trigger" id="copy-room-code-big" data-copy-code="${SQ.esc(s.room_code)}" title="${SQ.esc(t('copy_code_btn'))}">${SQ.esc(s.room_code)}</button>
             <div class="qr-frame" id="host-qr-frame">
-              <img id="host-qr-img" src="${qrSrc}" alt="QR code ${SQ.esc(s.room_code)}" decoding="async">
+              <img id="host-qr-img" src="${SQ.esc(qrSrc)}" alt="${SQ.esc(t('qr_alt', { code: s.room_code }))}" decoding="async">
             </div>
             <p class="muted small hidden" id="host-qr-fallback">${SQ.esc(t('qr_load_error'))}</p>
             <a class="join-url-pill" href="${SQ.esc(joinUrl)}" target="_blank" rel="noopener noreferrer">${SQ.esc(joinUrl)}</a>
-            <button type="button" class="btn btn-secondary btn-compact copy-link-btn" id="copy-join-link-btn" data-copy-url="${SQ.esc(joinUrl)}">${SQ.esc(t('copy_link_btn'))}</button>
+            <div class="copy-actions-row">
+              <button type="button" class="btn btn-secondary btn-compact copy-link-btn" id="copy-room-code-btn" data-copy-code="${SQ.esc(s.room_code)}">${SQ.esc(t('copy_code_btn'))}</button>
+              <button type="button" class="btn btn-secondary btn-compact copy-link-btn" id="copy-join-link-btn" data-copy-url="${SQ.esc(joinUrl)}">${SQ.esc(t('copy_link_btn'))}</button>
+            </div>
           </div>
           <div class="card">
             <div class="host-header">
@@ -1086,13 +1416,15 @@
                 <h2>🎯 ${SQ.esc(s.quiz_title)}</h2>
               </div>
               <div class="host-header-actions">
+                ${lockedPillHTML}
+                ${lockBtnHTML}
                 ${navInlineBtnHTML(s)}
                 <button class="btn btn-primary" id="host-next-btn">${SQ.esc(t('start_quiz_btn'))}</button>
               </div>
             </div>
             ${renderVoiceBarHTML(s)}
-            <h3>${SQ.esc(t('players_count', { count: players.length }))}</h3>
-            <div class="roster-grid">${badges}</div>
+            <h3 id="host-players-count">${SQ.esc(t('players_count', { count: players.length }))}</h3>
+            <div class="roster-grid" id="host-roster-grid">${badges}</div>
             ${shortcutsBar}
           </div>
         </div>
@@ -1102,10 +1434,17 @@
       const isReveal = s.phase === 'QUESTION_REVEAL';
       const isOpen = q.type === 'text' || q.type === 'number';
       const safeImg = SQ.safeImageUrl(q.image_url);
+      const imgAlt = q.image_alt || '';
       const imgHTML = safeImg
-        ? `<div class="question-media"><img class="question-img" id="host-question-img" src="${SQ.esc(safeImg)}" alt="" loading="lazy" decoding="async"><p class="muted small img-fallback hidden" id="host-img-fallback">${SQ.esc(t('image_load_error'))}</p></div>`
+        ? `<div class="question-media"><button type="button" class="question-img-btn" id="host-question-img-btn" data-zoom-src="${SQ.esc(safeImg)}" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="question-img" id="host-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="host-img-fallback">${SQ.esc(t('image_load_error'))}</p></div>`
         : '';
       const nextLabel = isReveal ? t('show_leaderboard_btn') : t('skip_reveal_btn');
+      const multBadge = q.points_multiplier && q.points_multiplier !== 1
+        ? `<span class="pill multiplier-pill">${SQ.esc(t('points_multiplier_badge', { mult: q.points_multiplier }))}</span>`
+        : '';
+      const pausedPill = isReveal
+        ? ''
+        : `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="host-paused-pill">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
 
       let bodyHTML = '';
       if (isOpen) {
@@ -1117,17 +1456,21 @@
           const answers = s.open_answers || [];
           const chips = answers.length
             ? answers.map((a) => `
-                <div class="open-answer-chip ${a.correct ? 'ok' : 'miss'}">
+                <button type="button" class="open-answer-chip open-override-btn ${a.correct ? 'ok' : 'miss'}" data-override-player="${SQ.esc(a.player_id)}" data-override-next="${a.correct ? '0' : '1'}" aria-label="${SQ.esc(t(a.correct ? 'host_override_mark_miss' : 'host_override_mark_ok', { name: a.player_name }))}">
                   <span>${a.correct ? '✓' : '✗'} <strong>${SQ.esc(a.player_name)}</strong></span>
                   <span>${SQ.esc(a.text)}</span>
-                </div>
+                </button>
               `).join('')
             : `<p class="muted">${SQ.esc(t('no_open_answers'))}</p>`;
+          const overrideHint = answers.length
+            ? `<p class="muted small open-override-hint">${SQ.esc(t('host_override_hint'))}</p>`
+            : '';
           bodyHTML = `
             <div class="open-reveal-box">
               <div class="open-answer-hero">✓ ${SQ.esc(t('correct_answer_is', { ans: q.correct_answer || '' }))}</div>
               ${tolHint}
               <div class="open-answers-grid">${chips}</div>
+              ${overrideHint}
             </div>
           `;
         } else {
@@ -1163,20 +1506,35 @@
         `;
       }
 
+      const explanationHTML = isReveal && q.explanation
+        ? `<div class="explanation-box"><strong>${SQ.esc(t('explanation_label'))}:</strong> ${SQ.esc(q.explanation)}</div>`
+        : '';
+      const statsHTML = isReveal ? questionStatsHTML(s.question_stats, s.total_connected) : '';
       const timerSecPill = isReveal
         ? ''
         : `<span class="pill player-timer-pill" id="host-timer-sec">⏱ ${SQ.esc(t('player_seconds_left', { s: q.time_sec }))}</span>`;
+      const activeControls = isReveal
+        ? ''
+        : `
+          <button type="button" class="btn btn-secondary btn-compact" id="host-pause-btn" aria-pressed="${s.paused ? 'true' : 'false'}">${SQ.esc(s.paused ? `▶ ${t('host_resume_btn')}` : `⏸ ${t('host_pause_btn')}`)}</button>
+          <button type="button" class="btn btn-secondary btn-compact" id="host-extend-btn">${SQ.esc(t('host_extend_btn'))}</button>
+        `;
 
       hostView.innerHTML = `
-        ${banner}
+        <div id="host-ws-banner-slot">${banner}</div>
         <div class="card">
           <div class="host-header">
             <div class="host-header-actions">
               <span class="pill">${SQ.esc(t('question_of', { idx: s.question_index + 1, total: s.total_questions }))}</span>
+              ${multBadge}
               ${timerSecPill}
+              ${pausedPill}
+              ${lockedPillHTML}
               <span class="pill" id="host-answer-counter">${SQ.esc(t('answered_of', { answered: s.answered, total: s.total_connected }))}</span>
             </div>
             <div class="host-header-actions">
+              ${activeControls}
+              ${lockBtnHTML}
               ${navInlineBtnHTML(s)}
               <button class="btn btn-primary" id="host-next-btn">${SQ.esc(nextLabel)}</button>
             </div>
@@ -1186,38 +1544,13 @@
           <div class="question-prompt">${SQ.esc(q.prompt)}</div>
           ${imgHTML}
           ${bodyHTML}
+          ${explanationHTML}
+          ${statsHTML}
           ${shortcutsBar}
         </div>
       `;
 
-      if (!isReveal && s.ends_at_unix_ms) {
-        const totalMs = Math.max(1000, q.time_sec * 1000);
-        const fill = document.getElementById('host-timer-fill');
-        const secEl = document.getElementById('host-timer-sec');
-        const tick = () => {
-          if (!fill && !secEl) return;
-          const serverNow = Date.now() + clockOffsetMs;
-          const rem = Math.max(0, s.ends_at_unix_ms - serverNow);
-          const ratio = Math.max(0, Math.min(1, rem / totalMs));
-          const secLeft = Math.ceil(rem / 1000);
-          if (fill) {
-            fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
-            fill.classList.toggle('urgent', secLeft <= 5 && rem > 0);
-          }
-          if (secEl) {
-            secEl.textContent = `⏱ ${t('player_seconds_left', { s: secLeft })}`;
-            secEl.classList.toggle('urgent', secLeft <= 5 && rem > 0);
-          }
-          if (secLeft > 0 && secLeft <= 5 && secLeft !== lastTickSec) {
-            lastTickSec = secLeft;
-            audio.playTick(secLeft <= 2);
-          }
-          if (rem > 0) {
-            timerRaf = requestAnimationFrame(tick);
-          }
-        };
-        timerRaf = requestAnimationFrame(tick);
-      }
+      startHostTimer(s);
     } else if (s.phase === 'LEADERBOARD') {
       const top5 = (s.leaderboard || []).slice(0, 5);
       const isLast = s.completed_count >= s.total_questions;
@@ -1233,7 +1566,7 @@
         : `<p class="muted">${SQ.esc(t('no_scores_yet'))}</p>`;
 
       hostView.innerHTML = `
-        ${banner}
+        <div id="host-ws-banner-slot">${banner}</div>
         <div class="card">
           <div class="host-header">
             <div>
@@ -1241,6 +1574,8 @@
               <h2>${SQ.esc(t('leaderboard_top5'))}</h2>
             </div>
             <div class="host-header-actions">
+              ${lockedPillHTML}
+              ${lockBtnHTML}
               ${navInlineBtnHTML(s)}
               <button class="btn btn-primary" id="host-next-btn">${SQ.esc(isLast ? t('show_podium_btn') : t('next_question_btn'))}</button>
             </div>
@@ -1269,7 +1604,7 @@
       `).join('');
 
       hostView.innerHTML = `
-        ${banner}
+        <div id="host-ws-banner-slot">${banner}</div>
         <div class="card">
           <div class="host-header">
             <div>
@@ -1278,23 +1613,20 @@
             </div>
             <div class="host-header-actions">
               ${navInlineBtnHTML(s)}
+              <button type="button" class="btn btn-secondary" id="host-export-csv-btn">⬇ ${SQ.esc(t('host_export_csv_btn'))}</button>
               <button class="btn btn-secondary" id="host-reset-btn">${SQ.esc(t('new_quiz_btn'))}</button>
             </div>
           </div>
           <div class="podium-grid">${top3 || `<p class="muted">${SQ.esc(t('no_players_joined'))}</p>`}</div>
+          ${podiumStatsHTML(s.podium_stats)}
           <h3>${SQ.esc(t('full_standings'))}</h3>
           <div class="lb-list">${rest}</div>
         </div>
       `;
     }
 
-    const wsRetryBtn = document.getElementById('host-ws-retry-btn');
-    if (wsRetryBtn) {
-      wsRetryBtn.addEventListener('click', () => {
-        reconnectDelay = 500;
-        connectWS();
-      });
-    }
+    wireHostRetryBtn();
+    wireLobbyRosterEvents();
 
     const qrImg = document.getElementById('host-qr-img');
     const qrFrame = document.getElementById('host-qr-frame');
@@ -1307,11 +1639,18 @@
     }
 
     const qImg = document.getElementById('host-question-img');
+    const qImgBtn = document.getElementById('host-question-img-btn');
     const qImgFallback = document.getElementById('host-img-fallback');
     if (qImg) {
       qImg.addEventListener('error', () => {
+        if (qImgBtn) qImgBtn.classList.add('hidden');
         qImg.classList.add('hidden');
         if (qImgFallback) qImgFallback.classList.remove('hidden');
+      });
+    }
+    if (qImgBtn) {
+      qImgBtn.addEventListener('click', () => {
+        SQ.openImageLightbox(qImgBtn.getAttribute('data-zoom-src'), qImgBtn.getAttribute('data-zoom-alt'), qImgBtn);
       });
     }
 
@@ -1319,25 +1658,8 @@
     if (copyBtn) {
       copyBtn.addEventListener('click', async () => {
         const url = copyBtn.getAttribute('data-copy-url') || '';
-        let ok = false;
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(url);
-            ok = true;
-          }
-        } catch (_) {}
-        if (!ok) {
-          try {
-            const ta = document.createElement('textarea');
-            ta.value = url;
-            ta.setAttribute('readonly', '');
-            ta.className = 'sr-only';
-            document.body.appendChild(ta);
-            ta.select();
-            ok = document.execCommand('copy');
-            document.body.removeChild(ta);
-          } catch (_) {}
-        }
+        const ok = await SQ.copyText(url);
+        SQ.toast(t(ok ? 'copy_link_done' : 'copy_link_fail'), !ok);
         copyBtn.textContent = t(ok ? 'copy_link_done' : 'copy_link_fail');
         copyBtn.classList.toggle('copied', ok);
         setTimeout(() => {
@@ -1348,6 +1670,53 @@
           }
         }, 2000);
       });
+    }
+
+    hostView.querySelectorAll('[data-copy-code]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const code = el.getAttribute('data-copy-code') || '';
+        const ok = await SQ.copyText(code);
+        SQ.toast(t(ok ? 'copy_code_done' : 'copy_link_fail'), !ok);
+        const codeBtn = document.getElementById('copy-room-code-btn');
+        if (codeBtn) {
+          codeBtn.textContent = t(ok ? 'copy_code_done' : 'copy_link_fail');
+          codeBtn.classList.toggle('copied', ok);
+          setTimeout(() => {
+            const btnNow = document.getElementById('copy-room-code-btn');
+            if (btnNow) {
+              btnNow.textContent = t('copy_code_btn');
+              btnNow.classList.remove('copied');
+            }
+          }, 2000);
+        }
+      });
+    });
+
+    const lockBtn = document.getElementById('host-lock-btn');
+    if (lockBtn) lockBtn.addEventListener('click', sendLockToggle);
+
+    const pauseBtn = document.getElementById('host-pause-btn');
+    if (pauseBtn) pauseBtn.addEventListener('click', sendPauseToggle);
+
+    const extendBtn = document.getElementById('host-extend-btn');
+    if (extendBtn) extendBtn.addEventListener('click', () => sendExtendTimer(10));
+
+    hostView.querySelectorAll('[data-override-player]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        overrideOpenAnswer(
+          s.question_index,
+          btn.getAttribute('data-override-player'),
+          btn.getAttribute('data-override-next') === '1'
+        );
+      });
+    });
+
+    const exportBtn = document.getElementById('host-export-csv-btn');
+    if (exportBtn) exportBtn.addEventListener('click', () => exportRoomCSV(s.room_code));
+
+    const shortcutsBtn = document.getElementById('host-shortcuts-btn');
+    if (shortcutsBtn) {
+      shortcutsBtn.addEventListener('click', () => SQ.openShortcutsDialog(shortcutsBtn));
     }
 
     const nextBtn = document.getElementById('host-next-btn');
@@ -1374,6 +1743,13 @@
 
   document.addEventListener('keydown', (e) => {
     if (hostView.classList.contains('hidden')) return;
+    if (e.key === 'Tab' && navOpen && !isDesktopLayout()) {
+      const drawer = document.getElementById('host-nav-drawer');
+      if (drawer && drawer.contains(document.activeElement)) {
+        SQ.trapFocusInContainer(e, drawer);
+        return;
+      }
+    }
     if (e.key === 'Escape' && navOpen) {
       e.preventDefault();
       setNavOpen(false);
@@ -1386,9 +1762,38 @@
       return;
     }
 
+    const openDialog = document.querySelector('dialog[open]');
+    if (openDialog && e.key !== '?') {
+      return;
+    }
+
+    if (e.key === '?' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      SQ.openShortcutsDialog(document.getElementById('host-shortcuts-btn'));
+      return;
+    }
+
     if (e.code === 'KeyN' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       toggleNavDrawer();
+      return;
+    }
+
+    if (e.code === 'KeyP' && !e.metaKey && !e.ctrlKey && !e.altKey && hostState && hostState.phase === 'QUESTION_ACTIVE') {
+      e.preventDefault();
+      sendPauseToggle();
+      return;
+    }
+
+    if ((e.key === '+' || e.key === '=') && !e.metaKey && !e.ctrlKey && !e.altKey && hostState && hostState.phase === 'QUESTION_ACTIVE') {
+      e.preventDefault();
+      sendExtendTimer(10);
+      return;
+    }
+
+    if (e.code === 'KeyL' && !e.metaKey && !e.ctrlKey && !e.altKey && hostState) {
+      e.preventDefault();
+      sendLockToggle();
       return;
     }
 
@@ -1450,11 +1855,17 @@
     }
   });
 
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted) {
+      reconnectHostIfNeeded();
+    }
+  });
+
   window.addEventListener('online', reconnectHostIfNeeded);
   window.addEventListener('offline', () => {
     if (roomCode && hostState) {
       wsConnState = 'offline';
-      renderHost();
+      syncHostConnUI();
     }
   });
 

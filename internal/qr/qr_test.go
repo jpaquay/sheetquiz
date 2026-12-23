@@ -162,3 +162,35 @@ func TestHandlerPNG404AndETagCaching(t *testing.T) {
 		t.Fatalf("expected different ETag when X-Forwarded-Prefix changes")
 	}
 }
+
+func TestHandlerCapsOversizedForwardedHeadersAndSupportsHEAD(t *testing.T) {
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/rooms/{code}/qr", Handler(hub, ""))
+
+	// Oversized X-Forwarded-Prefix / X-Forwarded-Host must be ignored cleanly rather than failing QR v40 capacity (500).
+	req := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/"+room.Code+"/qr", nil)
+	req.Host = "quiz.example.com"
+	req.Header.Set("X-Forwarded-Prefix", "/"+strings.Repeat("a", 3000))
+	req.Header.Set("X-Forwarded-Host", strings.Repeat("b", 300)+".example.com")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("oversized proxy header QR status = %d, want 200", rec.Code)
+	}
+
+	// HEAD returns 200 with ETag and empty body.
+	headReq := httptest.NewRequest(http.MethodHead, "https://quiz.example.com/api/rooms/"+room.Code+"/qr", nil)
+	headReq.Host = "quiz.example.com"
+	headRec := httptest.NewRecorder()
+	mux.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("ETag") == "" {
+		t.Fatalf("HEAD /qr unexpected: code=%d len=%d etag=%q", headRec.Code, headRec.Body.Len(), headRec.Header().Get("ETag"))
+	}
+}

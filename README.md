@@ -153,7 +153,8 @@ docker run --rm -p 8080:8080 \
 
 ### Cloud Run & Kubernetes
 
-- **Google Cloud Run**: See [`deploy/gcp/SETUP_CLOUD_RUN.md`](./deploy/gcp/SETUP_CLOUD_RUN.md), [`deploy/gcp/cloudrun-sheetquiz.yaml`](./deploy/gcp/cloudrun-sheetquiz.yaml), and [`deploy/gcp/deploy-cloudrun.sh`](./deploy/gcp/deploy-cloudrun.sh).
+- **Google Cloud Run**: See [`deploy/gcp/SETUP_CLOUD_RUN.md`](./deploy/gcp/SETUP_CLOUD_RUN.md), [`deploy/gcp/cloudrun-sheetquiz.yaml`](./deploy/gcp/cloudrun-sheetquiz.yaml), and [`deploy/gcp/deploy-cloudrun.sh`](./deploy/gcp/deploy-cloudrun.sh). Keep `--max-instances=1`, `--concurrency=250`, `--cpu-boost`, `--no-cpu-throttling`, and `--session-affinity` so in-memory rooms never split-brain across instances, and probe `/api/healthz` (external `/healthz` is reserved by Cloud Run Google Frontend).
+- **Release & Post-Deploy Smoke Audit**: Follow [`docs/RELEASE_CHECKLIST.md`](./docs/RELEASE_CHECKLIST.md) and run `node scripts/audit_live_site.mjs --base-url https://your-domain --check-ws-origin`.
 - **Kubernetes**: See manifests under [`k8s/`](./k8s/).
 
 <details>

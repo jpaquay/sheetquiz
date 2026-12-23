@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
@@ -32,31 +36,40 @@ jobs:
       - name: Verify go.mod
         run: go mod verify
 
-      - name: Check gofmt (changed Go files)
+      - name: Check gofmt
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            FILES="$(git diff --name-only --diff-filter=ACM origin/${{ github.base_ref }}...HEAD -- '*.go')"
-            if [ -n "$FILES" ]; then
-              UNFORMATTED="$(echo "$FILES" | xargs gofmt -l)"
-              if [ -n "$UNFORMATTED" ]; then
-                echo "Unformatted Go files:"
-                echo "$UNFORMATTED"
-                exit 1
-              fi
-            fi
-          else
-            echo "Advisory gofmt check:"
-            gofmt -l . || true
+          UNFORMATTED="$(gofmt -l cmd internal)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Unformatted Go files:"
+            echo "$UNFORMATTED"
+            exit 1
           fi
 
       - name: Run go vet
         run: go vet ./...
 
       - name: Run unit tests
+        env:
+          CGO_ENABLED: "1"
         run: go test -count=1 -race -v ./...
 
-      - name: Check web JS syntax
-        run: for f in web/*.js; do [ -f "$f" ] && node --check "$f"; done
+      - name: Check JS/MJS syntax and run Node tests
+        run: |
+          for f in web/*.js web/tests/*.mjs scripts/*.mjs; do
+            [ -f "$f" ] && node --check "$f"
+          done
+          node --test web/tests/frontend.test.mjs scripts/audit_live_site.test.mjs
+
+      - name: Secret hygiene check
+        run: |
+          if git ls-files | grep -E '(^|/)\.env($|\.)' | grep -vx '\.env\.example'; then
+            echo "ERROR: Environment secret file tracked in git"
+            exit 1
+          fi
+          if git grep -nE -- '-----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----|AIza[0-9A-Za-z_-]{35}|GOCSPX-[0-9A-Za-z_-]{20,}|gh[pousr]_[0-9A-Za-z]{20,}' -- .; then
+            echo "ERROR: Potential secret literal found in tracked files"
+            exit 1
+          fi
 
       - name: Verify arm64 cross-compile
         run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/sheetquiz-arm64 ./cmd/server && rm -f /tmp/sheetquiz-arm64
@@ -65,5 +78,15 @@ jobs:
         continue-on-error: true
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-      - name: Build container image
-        run: docker build -t sheetquiz:ci .
+      - name: Build and smoke-test container image
+        run: |
+          docker build -t sheetquiz:ci .
+          CID="$(docker run -d --rm -p 127.0.0.1:18080:8080 -e PUBLIC_BASE_URL=http://127.0.0.1:18080 sheetquiz:ci)"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/api/healthz >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          node scripts/audit_live_site.mjs --base-url http://127.0.0.1:18080 --check-ws-origin

@@ -23,8 +23,9 @@ spec:
         run.googleapis.com/execution-environment: gen2
         run.googleapis.com/sessionAffinity: "true"
         run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/startup-cpu-boost: "true"
     spec:
-      containerConcurrency: 80
+      containerConcurrency: 250
       timeoutSeconds: 3600
       serviceAccountName: sheetquiz-runner@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com
       containers:
@@ -70,12 +71,12 @@ spec:
             #       key: latest
           startupProbe:
             httpGet:
-              path: /healthz
+              path: /api/healthz
               port: 8080
             periodSeconds: 5
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /api/healthz
               port: 8080
             periodSeconds: 30

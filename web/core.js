@@ -70,6 +70,116 @@ window.SheetQuiz = (() => {
     } catch (_) {}
   }
 
+  function reconnectDelayWithJitter(currentDelay, maxDelay = 10000) {
+    const base = Math.max(250, currentDelay || 500);
+    const jittered = Math.round(base * (0.75 + Math.random() * 0.5));
+    const next = Math.min(maxDelay, Math.round(base * 2));
+    return { waitMs: jittered, nextDelay: next };
+  }
+
+  const preloadedImages = new Set();
+  function preloadImage(rawUrl) {
+    const safe = safeImageUrl(rawUrl);
+    if (!safe || preloadedImages.has(safe)) return;
+    if (preloadedImages.size > 32) {
+      const oldest = preloadedImages.values().next().value;
+      if (oldest) preloadedImages.delete(oldest);
+    }
+    preloadedImages.add(safe);
+    try {
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = safe;
+    } catch (_) {}
+  }
+
+  const liveAnnouncer = document.getElementById('live-announcer');
+  let announceTimer = 0;
+  function announce(message) {
+    if (!liveAnnouncer || !message) return;
+    const text = String(message).trim();
+    if (!text) return;
+    clearTimeout(announceTimer);
+    liveAnnouncer.textContent = '';
+    announceTimer = setTimeout(() => {
+      liveAnnouncer.textContent = text;
+    }, 30);
+  }
+
+  const toastRegion = document.getElementById('toast-region');
+  function toast(message, isError = false, durationMs = 3200) {
+    const text = String(message || '').trim();
+    if (!text) return;
+    announce(text);
+    if (!toastRegion) return;
+    const item = document.createElement('div');
+    item.className = `sq-toast ${isError ? 'is-error' : ''}`;
+    item.setAttribute('role', isError ? 'alert' : 'status');
+    item.textContent = text;
+    toastRegion.replaceChildren(item);
+    setTimeout(() => {
+      if (item.parentNode === toastRegion) {
+        toastRegion.removeChild(item);
+      }
+    }, Math.max(1200, durationMs));
+  }
+
+  async function copyText(text) {
+    const val = String(text || '');
+    if (!val) return false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(val);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.setAttribute('readonly', '');
+      ta.className = 'sr-only';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function wireDialogBackdrop(dialogEl) {
+    if (!dialogEl || 'closedBy' in HTMLDialogElement.prototype) return;
+    let pressedOutside = false;
+    const isOutside = (e) => {
+      const r = dialogEl.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    dialogEl.addEventListener('pointerdown', (e) => {
+      pressedOutside = isOutside(e);
+    });
+    dialogEl.addEventListener('pointerup', (e) => {
+      if (pressedOutside && isOutside(e)) dialogEl.close();
+    });
+  }
+
+  function trapFocusInContainer(e, containerEl) {
+    if (e.key !== 'Tab' || !containerEl) return;
+    const focusables = Array.from(
+      containerEl.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')
+    ).filter((el) => !el.classList.contains('hidden') && el.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
   // Wire topbar i18n, theme, Christmas mode, and sound controls.
   const i18n = window.SheetQuizI18n;
   const audio = window.SheetQuizAudio;
@@ -86,6 +196,14 @@ window.SheetQuiz = (() => {
   const privacyCloseX = document.getElementById('privacy-close-x');
   const privacyCookiesBtn = document.getElementById('privacy-cookies-btn');
   const footerConsentWrap = document.getElementById('footer-consent-wrap');
+  const imageLightbox = document.getElementById('image-lightbox');
+  const imageLightboxImg = document.getElementById('image-lightbox-img');
+  const imageLightboxCaption = document.getElementById('image-lightbox-caption');
+  const imageLightboxClose = document.getElementById('image-lightbox-close');
+  const shortcutsDialog = document.getElementById('shortcuts-dialog');
+  const shortcutsCloseX = document.getElementById('shortcuts-close-x');
+  let lastLightboxTrigger = null;
+  let lastShortcutsTrigger = null;
 
   const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
   const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -159,6 +277,12 @@ window.SheetQuiz = (() => {
     if (privacyCloseX) {
       privacyCloseX.setAttribute('aria-label', i18n.t('privacy_close_aria'));
     }
+    if (imageLightboxClose) {
+      imageLightboxClose.setAttribute('aria-label', i18n.t('img_lightbox_close'));
+    }
+    if (shortcutsCloseX) {
+      shortcutsCloseX.setAttribute('aria-label', i18n.t('shortcuts_close_aria'));
+    }
   }
 
   frBtn.addEventListener('click', () => {
@@ -218,19 +342,58 @@ window.SheetQuiz = (() => {
         window.SheetQuizAnalytics?.openConsent();
       });
     }
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      let pressedOutside = false;
-      const isOutside = (e) => {
-        const r = privacyDialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      privacyDialog.addEventListener('pointerdown', (e) => {
-        pressedOutside = isOutside(e);
-      });
-      privacyDialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && isOutside(e)) privacyDialog.close();
-      });
+    wireDialogBackdrop(privacyDialog);
+  }
+
+  function openImageLightbox(rawSrc, altText, triggerEl) {
+    const safe = safeImageUrl(rawSrc);
+    if (!safe || !imageLightbox || !imageLightboxImg || typeof imageLightbox.showModal !== 'function') return;
+    lastLightboxTrigger = triggerEl || document.activeElement;
+    const cleanAlt = String(altText || '').trim();
+    imageLightboxImg.src = safe;
+    imageLightboxImg.alt = cleanAlt;
+    if (imageLightboxCaption) {
+      imageLightboxCaption.textContent = cleanAlt;
+      imageLightboxCaption.classList.toggle('hidden', !cleanAlt);
     }
+    if (imageLightboxClose) {
+      imageLightboxClose.setAttribute('aria-label', i18n.t('img_lightbox_close'));
+    }
+    imageLightbox.showModal();
+  }
+
+  if (imageLightbox) {
+    wireDialogBackdrop(imageLightbox);
+    imageLightbox.addEventListener('close', () => {
+      if (imageLightboxImg) imageLightboxImg.removeAttribute('src');
+      if (lastLightboxTrigger && typeof lastLightboxTrigger.focus === 'function') {
+        lastLightboxTrigger.focus();
+      }
+      lastLightboxTrigger = null;
+    });
+  }
+
+  function openShortcutsDialog(triggerEl) {
+    if (!shortcutsDialog || typeof shortcutsDialog.showModal !== 'function') return;
+    if (shortcutsDialog.open) {
+      shortcutsDialog.close();
+      return;
+    }
+    lastShortcutsTrigger = triggerEl || document.activeElement;
+    if (shortcutsCloseX) {
+      shortcutsCloseX.setAttribute('aria-label', i18n.t('shortcuts_close_aria'));
+    }
+    shortcutsDialog.showModal();
+  }
+
+  if (shortcutsDialog) {
+    wireDialogBackdrop(shortcutsDialog);
+    shortcutsDialog.addEventListener('close', () => {
+      if (lastShortcutsTrigger && typeof lastShortcutsTrigger.focus === 'function') {
+        lastShortcutsTrigger.focus();
+      }
+      lastShortcutsTrigger = null;
+    });
   }
 
   if (lightQuery && lightQuery.addEventListener) {
@@ -265,5 +428,14 @@ window.SheetQuiz = (() => {
     saveSession,
     loadSession,
     clearSession,
+    reconnectDelayWithJitter,
+    preloadImage,
+    announce,
+    toast,
+    copyText,
+    wireDialogBackdrop,
+    trapFocusInContainer,
+    openImageLightbox,
+    openShortcutsDialog,
   };
 })();

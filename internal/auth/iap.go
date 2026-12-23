@@ -38,12 +38,12 @@ const (
 )
 
 var (
-	ErrIAPMissingHeader     = errors.New("missing IAP authentication assertion")
-	ErrIAPUnauthorized      = errors.New("IAP user is not in admin allowlist")
-	ErrIAPInvalidToken      = errors.New("invalid IAP JWT assertion")
-	ErrIAPUnknownKey        = errors.New("unknown IAP signing key id")
-	ErrIAPInvalidAudience   = errors.New("IAP JWT audience mismatch")
-	ErrIAPInvalidProxyAuth  = errors.New("invalid IAP proxy attestation")
+	ErrIAPMissingHeader    = errors.New("missing IAP authentication assertion")
+	ErrIAPUnauthorized     = errors.New("IAP user is not in admin allowlist")
+	ErrIAPInvalidToken     = errors.New("invalid IAP JWT assertion")
+	ErrIAPUnknownKey       = errors.New("unknown IAP signing key id")
+	ErrIAPInvalidAudience  = errors.New("IAP JWT audience mismatch")
+	ErrIAPInvalidProxyAuth = errors.New("invalid IAP proxy attestation")
 )
 
 // IAPConfig configures optional Google Cloud Identity-Aware Proxy verification for admin endpoints.
@@ -82,13 +82,15 @@ type jwkRefreshCall struct {
 // IAPVerifier verifies ES256 X-Goog-IAP-JWT-Assertion headers using Google's published JWK set.
 type IAPVerifier struct {
 	cfg             IAPConfig
+	proxyKey        []byte
 	httpClient      *http.Client
 	refreshCooldown time.Duration
 	now             func() time.Time
 
-	mu        sync.RWMutex
-	keys      map[string]*ecdsa.PublicKey
-	fetchedAt time.Time
+	mu             sync.RWMutex
+	keys           map[string]*ecdsa.PublicKey
+	fetchedAt      time.Time
+	lastRefreshErr error
 
 	refreshMu          sync.Mutex
 	inFlight           *jwkRefreshCall
@@ -100,13 +102,16 @@ func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 	if cfg.JWKURL == "" {
 		cfg.JWKURL = DefaultIAPJWKURL
 	}
+	var proxyKey []byte
 	if len(cfg.ProxySharedSecret) > 0 {
 		copied := make([]byte, len(cfg.ProxySharedSecret))
 		copy(copied, cfg.ProxySharedSecret)
 		cfg.ProxySharedSecret = copied
+		proxyKey = DeriveSubkey(copied, subkeyLabelProxyHMAC)
 	}
 	return &IAPVerifier{
 		cfg:             cfg,
+		proxyKey:        proxyKey,
 		httpClient:      &http.Client{Timeout: 5 * time.Second},
 		refreshCooldown: jwkRefreshCooldown,
 		now:             time.Now,
@@ -130,7 +135,14 @@ func SignProxyAssertion(secret []byte, iapJWT string, now time.Time) string {
 
 // VerifyProxyAssertion verifies an HMAC-SHA256 proxy attestation produced by SignProxyAssertion within +-60s skew.
 func VerifyProxyAssertion(secret []byte, iapJWT, proxyAuth string, now time.Time) bool {
-	if len(secret) == 0 || strings.TrimSpace(iapJWT) == "" || strings.TrimSpace(proxyAuth) == "" {
+	if len(secret) == 0 {
+		return false
+	}
+	return verifyProxyAssertionWithKey(DeriveSubkey(secret, subkeyLabelProxyHMAC), iapJWT, proxyAuth, now)
+}
+
+func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now time.Time) bool {
+	if len(proxyKey) == 0 || strings.TrimSpace(iapJWT) == "" || strings.TrimSpace(proxyAuth) == "" {
 		return false
 	}
 	parts := strings.Split(strings.TrimSpace(proxyAuth), ".")
@@ -149,7 +161,6 @@ func VerifyProxyAssertion(secret []byte, iapJWT, proxyAuth string, now time.Time
 	if err != nil || len(gotMAC) != sha256.Size {
 		return false
 	}
-	proxyKey := DeriveSubkey(secret, subkeyLabelProxyHMAC)
 	expected := hmac.New(sha256.New, proxyKey)
 	_, _ = expected.Write([]byte(proxyAssertionMessage(parts[0], iapJWT)))
 	return hmac.Equal(gotMAC, expected.Sum(nil))
@@ -177,15 +188,15 @@ func (v *IAPVerifier) IsAllowedEmail(email string) bool {
 
 // VerifyRequest extracts and verifies the IAP identity from r.
 func (v *IAPVerifier) VerifyRequest(ctx context.Context, r *http.Request) (*IAPIdentity, error) {
-	now := time.Now().UTC()
+	now := v.now().UTC()
 	if token := strings.TrimSpace(r.Header.Get(IAPAssertionHeader)); token != "" {
 		return v.VerifyToken(ctx, token, now)
 	}
 
 	proxiedJWT := strings.TrimSpace(r.Header.Get(ProxyIAPAssertionHeader))
 	proxyAuth := strings.TrimSpace(r.Header.Get(ProxyAuthHeader))
-	if len(v.cfg.ProxySharedSecret) > 0 && proxiedJWT != "" && proxyAuth != "" {
-		if !VerifyProxyAssertion(v.cfg.ProxySharedSecret, proxiedJWT, proxyAuth, now) {
+	if len(v.proxyKey) > 0 && proxiedJWT != "" && proxyAuth != "" {
+		if !verifyProxyAssertionWithKey(v.proxyKey, proxiedJWT, proxyAuth, now) {
 			return nil, ErrIAPInvalidProxyAuth
 		}
 		return v.VerifyToken(ctx, proxiedJWT, now)
@@ -241,6 +252,7 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		Email string `json:"email"`
 		Exp   int64  `json:"exp"`
 		Iat   int64  `json:"iat"`
+		Nbf   int64  `json:"nbf"`
 	}
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return nil, ErrIAPInvalidToken
@@ -252,9 +264,12 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 	if !v.matchesAudience(claims.Aud) {
 		return nil, ErrIAPInvalidAudience
 	}
-	// Allow 30s clock skew on exp/iat.
+	// Allow 30s clock skew on exp/iat/nbf and require iat to be present.
 	unixNow := now.Unix()
-	if claims.Exp <= unixNow-30 || claims.Iat > unixNow+30 {
+	if claims.Exp <= unixNow-30 || claims.Iat <= 0 || claims.Iat > unixNow+30 {
+		return nil, ErrIAPInvalidToken
+	}
+	if claims.Nbf > 0 && claims.Nbf > unixNow+30 {
 		return nil, ErrIAPInvalidToken
 	}
 
@@ -304,8 +319,13 @@ func (v *IAPVerifier) getKey(ctx context.Context, kid string) (*ecdsa.PublicKey,
 
 	v.mu.RLock()
 	key, ok = v.keys[kid]
+	lastErr := v.lastRefreshErr
+	hasKeys := len(v.keys) > 0
 	v.mu.RUnlock()
 	if !ok {
+		if !hasKeys && lastErr != nil {
+			return nil, lastErr
+		}
 		return nil, ErrIAPUnknownKey
 	}
 	return key, nil
@@ -326,7 +346,10 @@ func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 	}
 
 	now := v.now().UTC()
-	if !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < v.refreshCooldown {
+	v.mu.RLock()
+	hasKeys := len(v.keys) > 0
+	v.mu.RUnlock()
+	if hasKeys && !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < v.refreshCooldown {
 		v.refreshMu.Unlock()
 		return nil
 	}
@@ -337,14 +360,20 @@ func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 
 	call := &jwkRefreshCall{done: make(chan struct{})}
 	v.inFlight = call
-	v.lastRefreshAttempt = now
 	v.refreshMu.Unlock()
 
 	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	err := v.fetchAndStoreKeys(fetchCtx)
 	cancel()
 
+	v.mu.Lock()
+	v.lastRefreshErr = err
+	v.mu.Unlock()
+
 	v.refreshMu.Lock()
+	if err == nil {
+		v.lastRefreshAttempt = v.now().UTC()
+	}
 	call.err = err
 	v.inFlight = nil
 	close(call.done)
@@ -388,7 +417,7 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 		}
 		xBytes, err1 := base64.RawURLEncoding.DecodeString(k.X)
 		yBytes, err2 := base64.RawURLEncoding.DecodeString(k.Y)
-		if err1 != nil || err2 != nil {
+		if err1 != nil || err2 != nil || len(xBytes) == 0 || len(xBytes) > 32 || len(yBytes) == 0 || len(yBytes) > 32 {
 			continue
 		}
 		pub := &ecdsa.PublicKey{
@@ -401,10 +430,14 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 		}
 		parsed[k.Kid] = pub
 	}
+	if len(parsed) == 0 {
+		return errors.New("IAP JWK set contained no valid P-256 keys")
+	}
 
 	v.mu.Lock()
 	v.keys = parsed
 	v.fetchedAt = v.now().UTC()
+	v.lastRefreshErr = nil
 	v.mu.Unlock()
 	return nil
 }

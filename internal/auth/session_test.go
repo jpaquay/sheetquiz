@@ -120,3 +120,18 @@ func TestDomainSeparatedSubkeys(t *testing.T) {
 		t.Fatal("token signed with raw secret instead of domain-separated subkey must fail")
 	}
 }
+
+func TestSignerRejectsPipeInPlayerID(t *testing.T) {
+	s, err := NewSigner("pipe-test-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	if tok := s.SignPlayer("ROOM1", "bad|id"); tok != "" {
+		t.Fatalf("expected SignPlayer to reject pipe in playerID, got %q", tok)
+	}
+	payload := "p|ROOM1|bad|id|9999999999"
+	tok := payload + "|" + s.macHex(payload)
+	if _, _, ok := s.Verify(tok, "ROOM1"); ok {
+		t.Fatal("expected Verify to reject malformed pipe-delimited token")
+	}
+}

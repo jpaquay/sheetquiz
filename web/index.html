@@ -158,6 +158,45 @@
     </div>
   </dialog>
 
+  <dialog id="image-lightbox" class="image-lightbox" closedby="any" aria-labelledby="image-lightbox-caption">
+    <div class="image-lightbox-head">
+      <p id="image-lightbox-caption" class="image-lightbox-caption"></p>
+      <form method="dialog">
+        <button type="submit" class="icon-btn lightbox-close-icon" id="image-lightbox-close" aria-label="Close image preview">✕</button>
+      </form>
+    </div>
+    <div class="image-lightbox-body">
+      <img id="image-lightbox-img" src="" alt="">
+    </div>
+  </dialog>
+
+  <dialog id="shortcuts-dialog" class="privacy-dialog shortcuts-dialog" closedby="any" aria-labelledby="shortcuts-dialog-title">
+    <div class="privacy-dialog-head">
+      <h2 id="shortcuts-dialog-title" class="privacy-dialog-title" data-i18n="shortcuts_title">Host Keyboard Shortcuts</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn privacy-close-icon" id="shortcuts-close-x" aria-label="Close keyboard shortcuts">✕</button>
+      </form>
+    </div>
+    <ul class="shortcuts-list">
+      <li><kbd>Space</kbd> / <kbd>→</kbd> <span data-i18n="shortcut_advance">Advance phase / reveal / next question</span></li>
+      <li><kbd>←</kbd> <span data-i18n="shortcut_prev">Previous question</span></li>
+      <li><kbd>N</kbd> <span data-i18n="shortcut_nav">Toggle Question Navigator drawer</span></li>
+      <li><kbd>V</kbd> <span data-i18n="shortcut_voice">Read aloud / stop voice host</span></li>
+      <li><kbd>P</kbd> <span data-i18n="shortcut_pause">Pause or resume active timer</span></li>
+      <li><kbd>+</kbd> <span data-i18n="shortcut_extend">Add +10 seconds to active timer</span></li>
+      <li><kbd>L</kbd> <span data-i18n="shortcut_lock">Lock or unlock room joins</span></li>
+      <li><kbd>?</kbd> <span data-i18n="shortcut_help">Show or hide this shortcuts guide</span></li>
+      <li><kbd>Esc</kbd> <span data-i18n="shortcut_esc">Close active drawer or dialog</span></li>
+    </ul>
+    <div class="privacy-dialog-actions">
+      <form method="dialog">
+        <button type="submit" class="btn btn-primary btn-compact" autofocus data-i18n="privacy_close">Got it</button>
+      </form>
+    </div>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
   <!-- RIGHT-SIDE HOST QUESTION NAVIGATION DRAWER (persistent across phase renders) -->
   <div id="host-nav-root" class="host-nav-root hidden"></div>
 
