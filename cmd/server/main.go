@@ -323,6 +323,7 @@ func buildAppHandler(
 	mux.Handle("GET /api/rooms/{code}/export.csv", rateLimitMiddleware(exportLimiter, globalRateLimitMiddleware(globalExportLimiter, handleExportRoomCSV(hub, signer))))
 	mux.Handle("POST /api/rooms/{code}/join", csrfOriginGuard(wsOrigins, rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer))))
 	mux.Handle("GET /ws", rateLimitMiddleware(wsLimiter, handleWS(hub, signer, wsOrigins)))
+	mux.HandleFunc("GET /.well-known/security.txt", handleSecurityTxt)
 	mux.Handle("GET /", http.FileServerFS(web.Assets))
 
 	allowInsecureWS := isLocalHTTPMode(publicBaseURL, hostBaseURL)
@@ -341,6 +342,7 @@ func handleHostTrailingSlashRedirect(w http.ResponseWriter, r *http.Request) {
 }
 
 func buildHostProxyHandler(mux *http.ServeMux, targetURL *url.URL, iapVerifier *auth.IAPVerifier, proxySecret []byte, csp string) http.Handler {
+	mux.HandleFunc("GET /.well-known/security.txt", handleSecurityTxt)
 	mux.Handle("/", newHostProxyHandler(targetURL, iapVerifier, proxySecret))
 	return securityHeadersMiddleware(csp, mux)
 }
@@ -381,6 +383,20 @@ func allowedOriginPatterns(publicBaseURL, hostBaseURL, extraOrigins string) []st
 		addHost(trimmed)
 	}
 	return origins
+}
+
+const sheetquizSecurityTxt = "Contact: mailto:security@netdev.be\n" +
+	"Contact: https://github.com/jpaquay/sheetquiz/security/advisories/new\n" +
+	"Expires: 2027-12-25T00:00:00Z\n" +
+	"Preferred-Languages: en, fr, nl\n" +
+	"Canonical: https://quiz.netdev.be/.well-known/security.txt\n" +
+	"Policy: https://github.com/jpaquay/sheetquiz/blob/main/SECURITY.md\n"
+
+func handleSecurityTxt(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, sheetquizSecurityTxt)
 }
 
 func handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -1358,7 +1374,7 @@ func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool, allowInsec
 	if pickerEnabled {
 		csp += "; frame-src 'self' https://docs.google.com https://accounts.google.com"
 	}
-	csp += "; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+	csp += "; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
 	return csp
 }
 
@@ -1391,10 +1407,12 @@ func (sw *securityHeadersResponseWriter) applyHeaders() {
 	setHeaderOnce(h, "X-Content-Type-Options", "nosniff")
 	setHeaderOnce(h, "X-Frame-Options", "DENY")
 	setHeaderOnce(h, "Referrer-Policy", "strict-origin-when-cross-origin")
-	setHeaderOnce(h, "Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	setHeaderOnce(h, "Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+	setHeaderOnce(h, "Cross-Origin-Resource-Policy", "same-origin")
+	setHeaderOnce(h, "Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()")
 	setHeaderOnce(h, "Content-Security-Policy", sw.csp)
 	if sw.isHTTPS {
-		setHeaderOnce(h, "Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		setHeaderOnce(h, "Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
 	} else {
 		setHeaderOnce(h, "Strict-Transport-Security", "")
 	}

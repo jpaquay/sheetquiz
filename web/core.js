@@ -331,7 +331,7 @@ window.SheetQuiz = (() => {
   const privacyDialog = document.getElementById('privacy-dialog');
   const privacyCloseX = document.getElementById('privacy-close-x');
   const privacyCookiesBtn = document.getElementById('privacy-cookies-btn');
-  const footerConsentWrap = document.getElementById('footer-consent-wrap');
+  const footerConsentBtn = document.querySelector('[data-nd-consent]');
   const imageLightbox = document.getElementById('image-lightbox');
   const imageLightboxImg = document.getElementById('image-lightbox-img');
   const imageLightboxCaption = document.getElementById('image-lightbox-caption');
@@ -464,7 +464,7 @@ window.SheetQuiz = (() => {
   if (privacyOpenBtn && privacyDialog && typeof privacyDialog.showModal === 'function') {
     privacyOpenBtn.addEventListener('click', () => {
       if (privacyCookiesBtn) {
-        const cookiesVisible = Boolean(footerConsentWrap && !footerConsentWrap.classList.contains('hidden'));
+        const cookiesVisible = Boolean(footerConsentBtn && !footerConsentBtn.closest('.hidden'));
         privacyCookiesBtn.classList.toggle('hidden', !cookiesVisible);
       }
       if (privacyCloseX) {

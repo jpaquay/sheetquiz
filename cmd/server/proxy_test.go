@@ -502,8 +502,17 @@ func TestSecurityHeadersCacheControlGzipAndRateLimit(t *testing.T) {
 	if resp.Header.Get("X-Frame-Options") != "DENY" {
 		t.Fatalf("missing X-Frame-Options: %q", resp.Header.Get("X-Frame-Options"))
 	}
-	if resp.Header.Get("Strict-Transport-Security") == "" {
-		t.Fatal("missing HSTS header on HTTPS request")
+	if resp.Header.Get("Strict-Transport-Security") != "max-age=31536000; includeSubDomains; preload" {
+		t.Fatalf("HSTS = %q, want max-age=31536000; includeSubDomains; preload", resp.Header.Get("Strict-Transport-Security"))
+	}
+	if resp.Header.Get("Cross-Origin-Opener-Policy") != "same-origin-allow-popups" {
+		t.Fatalf("COOP = %q, want same-origin-allow-popups", resp.Header.Get("Cross-Origin-Opener-Policy"))
+	}
+	if resp.Header.Get("Cross-Origin-Resource-Policy") != "same-origin" {
+		t.Fatalf("CORP = %q, want same-origin", resp.Header.Get("Cross-Origin-Resource-Policy"))
+	}
+	if resp.Header.Get("Permissions-Policy") != "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()" {
+		t.Fatalf("Permissions-Policy = %q", resp.Header.Get("Permissions-Policy"))
 	}
 	if resp.Header.Get("Content-Security-Policy") == "" {
 		t.Fatal("missing CSP header")

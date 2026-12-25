@@ -169,6 +169,26 @@ body {
   outline-offset: 2px;
 }
 
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 10px;
+  z-index: 200;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--gold);
+  color: #0b1120;
+  font-weight: 700;
+  font-size: 0.85rem;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  left: 12px;
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

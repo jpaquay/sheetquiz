@@ -113,6 +113,8 @@ func TestProxyDeduplicatesCSPAndSecurityHeaders(t *testing.T) {
 		"X-Content-Type-Options",
 		"X-Frame-Options",
 		"Referrer-Policy",
+		"Cross-Origin-Opener-Policy",
+		"Cross-Origin-Resource-Policy",
 		"Permissions-Policy",
 		"Strict-Transport-Security",
 	} {
@@ -121,8 +123,20 @@ func TestProxyDeduplicatesCSPAndSecurityHeaders(t *testing.T) {
 			t.Fatalf("header %s appeared %d times (%v), want exactly 1", hdr, len(vals), vals)
 		}
 	}
-	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "https://www.googletagmanager.com") || !strings.Contains(csp, "https://apis.google.com") {
-		t.Fatalf("proxied CSP lost upstream GA/Picker directives: %q", csp)
+	if hsts := resp.Header.Get("Strict-Transport-Security"); hsts != "max-age=31536000; includeSubDomains; preload" {
+		t.Fatalf("proxied HSTS = %q, want max-age=31536000; includeSubDomains; preload", hsts)
+	}
+	if coop := resp.Header.Get("Cross-Origin-Opener-Policy"); coop != "same-origin-allow-popups" {
+		t.Fatalf("proxied COOP = %q, want same-origin-allow-popups", coop)
+	}
+	if corp := resp.Header.Get("Cross-Origin-Resource-Policy"); corp != "same-origin" {
+		t.Fatalf("proxied CORP = %q, want same-origin", corp)
+	}
+	if pp := resp.Header.Get("Permissions-Policy"); pp != "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()" {
+		t.Fatalf("proxied Permissions-Policy = %q", pp)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "https://www.googletagmanager.com") || !strings.Contains(csp, "https://apis.google.com") || !strings.Contains(csp, "upgrade-insecure-requests") {
+		t.Fatalf("proxied CSP lost expected directives: %q", csp)
 	}
 
 	// 2. Direct proxy /healthz response still receives all security headers once.
@@ -138,12 +152,30 @@ func TestProxyDeduplicatesCSPAndSecurityHeaders(t *testing.T) {
 		"X-Content-Type-Options",
 		"X-Frame-Options",
 		"Referrer-Policy",
+		"Cross-Origin-Opener-Policy",
+		"Cross-Origin-Resource-Policy",
 		"Permissions-Policy",
 		"Strict-Transport-Security",
 	} {
 		if vals := hResp.Header.Values(hdr); len(vals) != 1 {
 			t.Fatalf("/healthz header %s appeared %d times (%v), want 1", hdr, len(vals), vals)
 		}
+	}
+
+	// 3. Proxy /.well-known/security.txt returns RFC 9116 text/plain directly.
+	secReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/.well-known/security.txt", nil)
+	secReq.Header.Set("X-Forwarded-Proto", "https")
+	secResp, err := http.DefaultClient.Do(secReq)
+	if err != nil {
+		t.Fatalf("GET /.well-known/security.txt on proxy: %v", err)
+	}
+	secBody, _ := io.ReadAll(secResp.Body)
+	_ = secResp.Body.Close()
+	if secResp.StatusCode != http.StatusOK || !strings.HasPrefix(secResp.Header.Get("Content-Type"), "text/plain") {
+		t.Fatalf("proxy security.txt status=%d ct=%q", secResp.StatusCode, secResp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(secBody), "Canonical: https://quiz.netdev.be/.well-known/security.txt") {
+		t.Fatalf("unexpected proxy security.txt body: %q", string(secBody))
 	}
 }
 
@@ -733,10 +765,13 @@ func TestAPIHealthzWSOriginBeforeRoomCSPAndClientIPHardening(t *testing.T) {
 		t.Fatal("GET /api/healthz tiny response should not be gzipped")
 	}
 
-	// 2. CSP omits ws: and style-src 'unsafe-inline' on HTTPS without Picker, and includes form-action 'self'.
+	// 2. CSP omits ws: and style-src 'unsafe-inline' on HTTPS without Picker, and includes form-action 'self' and upgrade-insecure-requests.
 	csp := hResp.Header.Get("Content-Security-Policy")
 	if !strings.Contains(csp, "form-action 'self'") {
 		t.Fatalf("CSP missing form-action 'self': %q", csp)
+	}
+	if !strings.Contains(csp, "upgrade-insecure-requests") {
+		t.Fatalf("CSP missing upgrade-insecure-requests: %q", csp)
 	}
 	if strings.Contains(csp, " ws:") {
 		t.Fatalf("HTTPS CSP should not allow insecure ws:: %q", csp)
@@ -746,6 +781,34 @@ func TestAPIHealthzWSOriginBeforeRoomCSPAndClientIPHardening(t *testing.T) {
 	}
 	if localCSP := buildContentSecurityPolicy(false, false, true); !strings.Contains(localCSP, "connect-src 'self' wss: ws:") {
 		t.Fatalf("local HTTP CSP missing ws:: %q", localCSP)
+	}
+
+	// 2b. GET /.well-known/security.txt returns RFC 9116 text/plain + hardened headers.
+	secReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/.well-known/security.txt", nil)
+	secReq.Header.Set("X-Forwarded-Proto", "https")
+	secResp, err := http.DefaultClient.Do(secReq)
+	if err != nil {
+		t.Fatalf("GET /.well-known/security.txt: %v", err)
+	}
+	secBody, _ := io.ReadAll(secResp.Body)
+	_ = secResp.Body.Close()
+	if secResp.StatusCode != http.StatusOK || !strings.HasPrefix(secResp.Header.Get("Content-Type"), "text/plain") {
+		t.Fatalf("security.txt status=%d ct=%q", secResp.StatusCode, secResp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(secBody), "Canonical: https://quiz.netdev.be/.well-known/security.txt") || !strings.Contains(string(secBody), "https://github.com/jpaquay/sheetquiz/security/advisories/new") {
+		t.Fatalf("unexpected security.txt body: %q", string(secBody))
+	}
+	if got := secResp.Header.Get("Strict-Transport-Security"); got != "max-age=31536000; includeSubDomains; preload" {
+		t.Fatalf("HSTS = %q, want max-age=31536000; includeSubDomains; preload", got)
+	}
+	if got := secResp.Header.Get("Cross-Origin-Opener-Policy"); got != "same-origin-allow-popups" {
+		t.Fatalf("COOP = %q, want same-origin-allow-popups", got)
+	}
+	if got := secResp.Header.Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+		t.Fatalf("CORP = %q, want same-origin", got)
+	}
+	if got := secResp.Header.Get("Permissions-Policy"); got != "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()" {
+		t.Fatalf("Permissions-Policy = %q", got)
 	}
 
 	// 3. /ws checks Origin BEFORE hub.GetRoom(code) -> 403 even on nonexistent room AUDIT0.

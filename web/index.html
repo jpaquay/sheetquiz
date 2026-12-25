@@ -13,6 +13,7 @@
   <!-- __SQ_ANALYTICS__ -->
 </head>
 <body>
+  <a href="#main-content" class="skip-link" data-i18n="skip_to_content">Skip to content</a>
   <div class="bg-glow" aria-hidden="true"></div>
   <div class="snowflakes" aria-hidden="true">
     <span>❄</span><span>✦</span><span>❄</span><span>•</span>
@@ -42,7 +43,7 @@
     </div>
   </header>
 
-  <main class="container">
+  <main id="main-content" class="container" tabindex="-1">
     <!-- LANDING VIEW -->
     <section id="view-landing" class="view">
       <div class="hero">
@@ -129,13 +130,13 @@
 
   <footer class="site-footer" role="contentinfo">
     <p>
-      <span>SheetQuiz — Open-Source Live Quiz Engine</span>
-      <span class="footer-sep" aria-hidden="true">&middot;</span>
       <a href="https://github.com/jpaquay/sheetquiz" target="_blank" rel="noopener noreferrer" class="footer-link"><svg class="footer-icon" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
       <span class="footer-sep" aria-hidden="true">&middot;</span>
-      <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" rel="noopener noreferrer" class="footer-link">CC BY-NC-SA 4.0</a>
+      <a href="https://web3.netdev.be/" target="_blank" rel="noopener noreferrer" class="footer-link"><span data-i18n="footer_made_with">Made with ❤️ by web3.netdev.be</span></a>
       <span class="footer-sep" aria-hidden="true">&middot;</span>
-      <button type="button" id="privacy-open-btn" class="footer-consent-btn" data-i18n="privacy_btn">🔒 Privacy</button><span class="footer-consent-wrap hidden" id="footer-consent-wrap"><span class="footer-sep" aria-hidden="true">&middot;</span><button type="button" data-nd-consent class="footer-consent-btn" data-i18n="cookie_btn" aria-expanded="false">🍪 Cookies</button></span>
+      <button type="button" id="privacy-open-btn" class="footer-consent-btn" data-i18n="privacy_btn">🔒 Privacy</button>
+      <span class="footer-sep" aria-hidden="true">&middot;</span>
+      <button type="button" data-nd-consent class="footer-consent-btn" data-i18n="cookie_btn" aria-expanded="false">🍪 Cookies</button>
     </p>
   </footer>
 
@@ -151,7 +152,7 @@
       <li data-i18n="privacy_p1" data-i18n-html><strong>No login, no accounts</strong> — Join and play with just a temporary nickname. No sign-up or profile is created.</li>
       <li data-i18n="privacy_p2" data-i18n-html><strong>Everything lives in your Google Sheet</strong> — Your questions stay in your spreadsheet. SheetQuiz only reads it on room launch (public link or optional Drive picker granting one-file read access only to the sheet you select, with no profile or token stored) and never modifies or archives it.</li>
       <li data-i18n="privacy_p3" data-i18n-html><strong>Session-only memory cache</strong> — Questions, nicknames, and scores are cached in volatile server memory only while the game is live, then permanently wiped when the room ends or idles out.</li>
-      <li data-i18n="privacy_p4" data-i18n-html><strong>Minimal cookies</strong> — Essential session cookies keep your room connection alive (theme &amp; language stay in your browser). Optional analytics (GA4, zero ads) never collect nicknames, room codes, sheet URLs, or answers.</li>
+      <li data-i18n="privacy_p4" data-i18n-html><strong>Minimal cookies</strong> — Essential session cookies and Google Cloud load-balancer session affinity (<code>GAESA</code>) keep your room connection alive (theme &amp; language stay in your browser). Optional analytics (GA4, zero ads) never collect nicknames, room codes, sheet URLs, or answers.</li>
     </ul>
     <div class="privacy-dialog-actions">
       <button type="button" class="btn btn-secondary btn-compact hidden" id="privacy-cookies-btn" data-i18n="privacy_cookies_btn">🍪 Cookie settings</button>

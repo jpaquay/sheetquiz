@@ -25,12 +25,18 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.equal(enKeys.has('voice_select_aria'), true, 'voice_select_aria must exist');
   });
 
-  it('index.html has zero inline executable scripts, CC BY-NC-SA 4.0 license, and h2 dialog title', () => {
+  it('index.html has zero inline executable scripts, lean 4-item OSS footer, skip-link, and h2 dialog title', () => {
     const html = readWeb('index.html');
     const inlineScripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)]
       .filter((m) => m[1].trim().length > 0);
     assert.equal(inlineScripts.length, 0, 'index.html must not contain inline scripts (strict CSP)');
-    assert.ok(html.includes('CC BY-NC-SA 4.0'), 'License must be CC BY-NC-SA 4.0');
+    assert.ok(html.includes('href="#main-content" class="skip-link"'), 'Skip-to-content link must be present');
+    assert.ok(html.includes('https://github.com/jpaquay/sheetquiz'), 'GitHub link must be present');
+    assert.ok(html.includes('https://web3.netdev.be/'), 'Made with ❤️ by web3.netdev.be link must be present');
+    assert.ok(html.includes('id="privacy-open-btn"'), 'Privacy button must be present');
+    assert.ok(html.includes('data-nd-consent'), 'Cookies consent button must be present and visible');
+    assert.equal(html.includes('CC BY-NC-SA 4.0'), false, 'Footer must strictly contain the lean 4-item OSS links');
+    assert.ok(html.includes('GAESA'), 'Privacy dialog must note essential GAESA cookie');
     assert.ok(html.includes('<h2 id="privacy-dialog-title"'), 'Privacy dialog title must be h2');
     assert.ok(html.includes('id="live-announcer"'), 'Compact live-announcer region must be present');
     assert.ok(!html.includes('<section id="view-host" class="view hidden" aria-live="polite"'), 'Host view must not spam aria-live');
