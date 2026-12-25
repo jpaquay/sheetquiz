@@ -41,6 +41,10 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(src.includes("setCookie(CONSENT_COOKIE, 'denied', CONSENT_DAYS)"), 'Consent must default to denied');
     assert.ok(!src.includes("setCookie(CONSENT_COOKIE, 'granted', CONSENT_DAYS);\n    }\n    bootGtag()"), 'Must not auto-grant consent');
     assert.ok(src.includes("/(?:^|\\/)host\\/?$/.test(p)"), 'resolvePageContext must be subpath-safe');
+    assert.ok(src.includes('site_host: host'), 'analytics.js must attach site_host: host');
+    assert.ok(src.includes('content_group: host'), 'analytics.js must attach content_group: host');
+    assert.ok(src.includes("gtag('set', buildBaseParams())"), 'analytics.js must call gtag set with base params');
+    assert.ok(src.includes('cfg.send_page_view = false'), 'analytics.js must disable auto page_view');
   });
 
   it('sound.js resumes iOS interrupted AudioContext', () => {

@@ -20,6 +20,8 @@
     via: 'str',
     lang: 'str',
     site_surface: 'str',
+    site_host: 'str',
+    content_group: 'str',
     page_context: 'str',
     estate_section: 'str',
   };
@@ -172,6 +174,8 @@
   function buildBaseParams() {
     const p = {
       site_surface: siteSurface,
+      site_host: host,
+      content_group: host,
       page_context: pageContext,
     };
     if (estateSection) {
@@ -196,11 +200,11 @@
     });
 
     gtag('js', new Date());
+    gtag('set', buildBaseParams());
 
     const cfg = buildBaseParams();
-    if (estateSection) {
-      cfg.content_group = `${estateSection}/${siteSurface}`;
-    }
+    cfg.content_group = host;
+    cfg.send_page_view = false;
     cfg.allow_google_signals = false;
     cfg.allow_ad_personalization_signals = false;
     cfg.cookie_domain = cookieDomain || 'auto';
@@ -210,6 +214,11 @@
     if (debugMode) cfg.debug_mode = true;
 
     gtag('config', gaId, cfg);
+    gtag('event', 'page_view', Object.assign(buildBaseParams(), {
+      page_title: document.title || '',
+      page_location: cfg.page_location,
+      page_path: window.location.pathname,
+    }));
 
     const s = document.createElement('script');
     s.async = true;
