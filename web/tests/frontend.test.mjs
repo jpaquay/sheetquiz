@@ -118,6 +118,8 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(host.includes("addEventListener('pageshow'"), 'host.js must handle pageshow bfcache restore');
     assert.ok(host.includes("t('voice_select_aria')"), 'host.js must use localized voice_select_aria');
     assert.ok(host.includes('HOST_PAUSE') && host.includes('HOST_EXTEND_TIMER') && host.includes('HOST_LOCK') && host.includes('HOST_KICK') && host.includes('HOST_OVERRIDE_ANSWER'), 'host.js must wire host moderation & timer controls');
+    assert.ok(host.includes('HOST_START_TIMER') && host.includes('HOST_CONFIG') && host.includes('HOST_MERGE_PLAYER'), 'host.js must wire wait-for-read, room config, and player merge');
+    assert.ok(host.includes('sq:voicefinished') && host.includes('practice_count'), 'host.js must trigger timer on sq:voicefinished and support practice_count');
     assert.ok(host.includes('export.csv'), 'host.js must wire CSV export');
     assert.ok(host.includes('trapFocusInContainer('), 'host.js must trap focus inside undocked drawer');
     assert.ok(host.includes('class="nav-q-main"'), 'host.js must split nav-q-item into sibling buttons (no nested interactive elements)');
@@ -128,6 +130,7 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(player.includes('syncPlayerConnUI('), 'player.js must update WS status without destroying active input');
     assert.ok(player.includes('reconnectDelayWithJitter('), 'player.js must use jittered WS reconnect backoff');
     assert.ok(player.includes('s.paused'), 'player.js must handle paused timers');
+    assert.ok(player.includes('s.reading') && player.includes('/session') && player.includes('beforeunload'), 'player.js must handle reading phase, session resume, and beforeunload guard');
     assert.ok(player.includes('wireQuestionImage('), 'player.js must wire question image fallback and lightbox on tap');
     assert.ok(player.includes('rankDeltaBadgeHTML('), 'player.js must display rank_delta');
     assert.ok(player.includes('q.explanation'), 'player.js must display q.explanation on reveal');
@@ -139,6 +142,7 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(src.includes('if (!roomCode || !hostToken) return;'), 'voice.js must only unlock AudioContext for host sessions');
     assert.ok(src.includes("ctx.state !== 'running'") && src.includes('activeSources.size >= 12'), 'voice.js must cap suspended PCM queue');
     assert.ok(src.includes('src.onended = null'), 'voice.js must clear onended before stopping flushed sources');
+    assert.ok(src.includes('sq:voicefinished') && src.includes('read_options'), 'voice.js must emit sq:voicefinished and pass read_options');
   });
 
   it('runtime helpers: i18n.t, core.esc, core.safeImageUrl, and core.reconnectDelayWithJitter behave accurately', () => {
@@ -238,6 +242,15 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     const d = SQ.reconnectDelayWithJitter(1000, 10000);
     assert.ok(d.waitMs >= 750 && d.waitMs <= 1250, `Expected jittered waitMs in [750, 1250], got ${d.waitMs}`);
     assert.equal(d.nextDelay, 2000);
+
+    // Holiday season extends Dec 1 through Jan 15
+    assert.equal(SQ.isHolidaySeason(new Date(2026, 11, 1)), true);
+    assert.equal(SQ.isHolidaySeason(new Date(2026, 11, 25)), true);
+    assert.equal(SQ.isHolidaySeason(new Date(2027, 0, 1)), true);
+    assert.equal(SQ.isHolidaySeason(new Date(2027, 0, 15)), true);
+    assert.equal(SQ.isHolidaySeason(new Date(2026, 10, 30)), false);
+    assert.equal(SQ.isHolidaySeason(new Date(2027, 0, 16)), false);
+    assert.equal(SQ.isHolidaySeason(new Date(2026, 6, 1)), false);
 
     i18n.setLang('fr');
     assert.equal(i18n.t('rank_up', { n: 3 }), '▲ +3');

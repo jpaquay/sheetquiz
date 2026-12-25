@@ -62,10 +62,17 @@
   let wsConnState = 'connected';
   let lastPhase = '';
   let lastQuestionIdx = -1;
+  let lastReading = false;
   let knownPlayerCount = 0;
   let lastTickSec = -1;
   let lastEndsAtMs = 0;
   let navOpen = false;
+  let waitForRead = true;
+  try {
+    if (localStorage.getItem('sheetquiz_wait_for_read') === 'off') waitForRead = false;
+  } catch (_) {}
+  let autoTimerStartDelay = 0;
+  let readingFailsafeTimer = 0;
 
   let ws = null;
   let roomCode = '';
@@ -450,7 +457,7 @@
     hostError.textContent = '';
     setCreateLoading(true, action);
     try {
-      const requestPayload = { ...payload, lang: i18n.getLang() };
+      const requestPayload = { ...payload, lang: i18n.getLang(), wait_for_read: waitForRead };
       if (!payload.demo && pickerToken && pickerSheetID && extractSheetID(payload.sheet_url) === pickerSheetID) {
         requestPayload.google_access_token = pickerToken;
       }
@@ -622,14 +629,25 @@
         clockOffsetMs = (msg.server_now_unix_ms || Date.now()) - Date.now();
         const prevPhase = lastPhase;
         const prevQIdx = lastQuestionIdx;
+        const prevReading = lastReading;
         const prevPaused = Boolean(hostState && hostState.paused);
         const prevLocked = Boolean(hostState && hostState.locked);
+        if (msg.wait_for_read != null) {
+          waitForRead = Boolean(msg.wait_for_read);
+        }
         if (msg.ends_at_unix_ms && msg.ends_at_unix_ms > lastEndsAtMs) {
           lastTickSec = -1;
         }
         lastEndsAtMs = msg.ends_at_unix_ms || 0;
         hostState = msg;
         const phaseChanged = msg.phase !== prevPhase || msg.question_index !== prevQIdx;
+        const timerJustStarted = !phaseChanged && msg.phase === 'QUESTION_ACTIVE' && prevReading && !msg.reading;
+        lastReading = Boolean(msg.reading);
+        if (timerJustStarted) {
+          clearReadingTimers();
+          audio.playQuestionStart();
+          SQ.announce(t('announce_timer_started'));
+        }
         triggerPhaseAudioAndVoice(msg);
         announceHostState(msg, phaseChanged, prevPaused, prevLocked);
         preloadUpcomingImages(msg);
@@ -686,6 +704,17 @@
     }
   }
 
+  function clearReadingTimers() {
+    if (autoTimerStartDelay) {
+      clearTimeout(autoTimerStartDelay);
+      autoTimerStartDelay = 0;
+    }
+    if (readingFailsafeTimer) {
+      clearTimeout(readingFailsafeTimer);
+      readingFailsafeTimer = 0;
+    }
+  }
+
   function triggerPhaseAudioAndVoice(msg) {
     if (msg.phase === 'LOBBY') {
       knownPlayerCount = (msg.players || []).length;
@@ -693,18 +722,31 @@
     const phaseChanged = msg.phase !== lastPhase || msg.question_index !== lastQuestionIdx;
     if (!phaseChanged) return;
 
+    clearReadingTimers();
     lastPhase = msg.phase;
     lastQuestionIdx = msg.question_index;
     lastTickSec = -1;
 
     if (msg.phase === 'QUESTION_ACTIVE') {
+      const effectiveLang = msg.quiz_lang || i18n.getLang();
       const willAutoSpeak = voice && voice.isEnabled() && voice.isAutoRead();
       if (willAutoSpeak) {
         audio.playQuestionCueShort();
-        voice.speakQuestion(msg.question, msg.question_index, msg.total_questions, i18n.getLang());
+        voice.speakQuestion(msg.question, msg.question_index, msg.total_questions, effectiveLang);
+        if (msg.reading) {
+          const armedIdx = msg.question_index;
+          readingFailsafeTimer = setTimeout(() => {
+            readingFailsafeTimer = 0;
+            if (hostState && hostState.phase === 'QUESTION_ACTIVE' && hostState.reading && hostState.question_index === armedIdx) {
+              sendCommand({ type: 'HOST_START_TIMER', expected_question_index: armedIdx });
+            }
+          }, 45000);
+        }
       } else {
         if (voice) voice.stop();
-        audio.playQuestionStart();
+        if (!msg.reading) {
+          audio.playQuestionStart();
+        }
       }
     } else if (msg.phase === 'QUESTION_REVEAL') {
       if (voice) voice.stop();
@@ -931,6 +973,7 @@
           ? `✓ ${t('nav_status_revealed')}`
           : (st === 'active' ? `● ${t('nav_status_active')}` : `○ ${t('nav_status_unplayed')}`);
         const typeKey = q.type === 'number' ? 'nav_type_number' : (q.type === 'text' ? 'nav_type_text' : 'nav_type_mcq');
+        const practiceTag = q.practice ? `<span class="nav-q-practice">${SQ.esc(t('practice_pill_short'))}</span>` : '';
         const ansBadge = q.answered_count > 0 ? `<span class="nav-q-ans">${SQ.esc(t('nav_answered_badge', { n: q.answered_count }))}</span>` : '';
         const reopenBtn = st === 'revealed'
           ? `<button type="button" class="nav-reopen-btn" data-reopen-idx="${q.index}" title="${SQ.esc(t('nav_reopen_btn'))}" aria-label="${SQ.esc(t('nav_reopen_btn'))} Q${q.index + 1}">↺</button>`
@@ -941,6 +984,7 @@
               <div class="nav-q-top">
                 <span class="nav-q-num">Q${q.index + 1}</span>
                 <span class="nav-q-status status-${SQ.esc(st)}">${SQ.esc(statusLabel)}</span>
+                ${practiceTag}
                 <span class="nav-q-type">${SQ.esc(t(typeKey))}</span>
                 ${ansBadge}
               </div>
@@ -1002,6 +1046,8 @@
           <div class="voice-controls">
             <button type="button" class="chip-pill ${vs.enabled ? 'active' : ''}" id="voice-toggle-btn" aria-pressed="${vs.enabled ? 'true' : 'false'}">${SQ.esc(vs.enabled ? t('voice_on') : t('voice_off'))}</button>
             <button type="button" class="chip-pill ${vs.autoRead ? 'active' : ''}" id="voice-auto-btn" aria-pressed="${vs.autoRead ? 'true' : 'false'}">${SQ.esc(t('voice_auto_label'))}</button>
+            <button type="button" class="chip-pill ${vs.readOptions ? 'active' : ''}" id="voice-read-opts-btn" aria-pressed="${vs.readOptions ? 'true' : 'false'}">${SQ.esc(t('voice_read_options_label'))}</button>
+            <button type="button" class="chip-pill ${waitForRead ? 'active' : ''}" id="voice-wait-read-btn" aria-pressed="${waitForRead ? 'true' : 'false'}">${SQ.esc(t('wait_for_read_label'))}</button>
             ${voiceSelect}
             ${speakBtn}
           </div>
@@ -1012,12 +1058,30 @@
     `;
   }
 
+  function renderLobbyConfigHTML(s) {
+    if (!s || s.phase !== 'LOBBY') return '';
+    const pc = Number(s.practice_count || 0);
+    return `
+      <div class="lobby-config-bar" id="host-lobby-config">
+        <span class="lobby-config-label">${SQ.esc(t('lobby_practice_label'))}</span>
+        <div class="lobby-config-chips" role="group" aria-label="${SQ.esc(t('lobby_practice_label'))}">
+          <button type="button" class="chip-pill ${pc === 0 ? 'active' : ''}" data-practice-count="0" aria-pressed="${pc === 0 ? 'true' : 'false'}">${SQ.esc(t('lobby_practice_0'))}</button>
+          <button type="button" class="chip-pill ${pc === 1 ? 'active' : ''}" data-practice-count="1" aria-pressed="${pc === 1 ? 'true' : 'false'}">${SQ.esc(t('lobby_practice_1'))}</button>
+          <button type="button" class="chip-pill ${pc === 2 ? 'active' : ''}" data-practice-count="2" aria-pressed="${pc === 2 ? 'true' : 'false'}">${SQ.esc(t('lobby_practice_2'))}</button>
+        </div>
+      </div>
+    `;
+  }
+
   function wireVoiceBar(s) {
     if (!voice) return;
     const toggleBtn = document.getElementById('voice-toggle-btn');
     const autoBtn = document.getElementById('voice-auto-btn');
+    const readOptsBtn = document.getElementById('voice-read-opts-btn');
+    const waitReadBtn = document.getElementById('voice-wait-read-btn');
     const voiceSel = document.getElementById('voice-select');
     const speakBtn = document.getElementById('voice-speak-btn');
+    const effectiveLang = (s && s.quiz_lang) || i18n.getLang();
 
     if (toggleBtn) {
       toggleBtn.addEventListener('click', () => {
@@ -1027,6 +1091,19 @@
     if (autoBtn) {
       autoBtn.addEventListener('click', () => {
         voice.setAutoRead(!voice.isAutoRead());
+      });
+    }
+    if (readOptsBtn) {
+      readOptsBtn.addEventListener('click', () => {
+        voice.setReadOptions(!voice.isReadOptions());
+      });
+    }
+    if (waitReadBtn) {
+      waitReadBtn.addEventListener('click', () => {
+        waitForRead = !waitForRead;
+        try { localStorage.setItem('sheetquiz_wait_for_read', waitForRead ? 'on' : 'off'); } catch (_) {}
+        sendCommand({ type: 'HOST_CONFIG', wait_for_read: waitForRead });
+        updateVoiceUI();
       });
     }
     if (voiceSel) {
@@ -1043,9 +1120,9 @@
         }
         if (!voice.isEnabled()) voice.setEnabled(true);
         if (s.phase === 'QUESTION_REVEAL') {
-          voice.speakReveal(s.question, s.question_index, s.total_questions, i18n.getLang());
+          voice.speakReveal(s.question, s.question_index, s.total_questions, effectiveLang);
         } else if (s.phase === 'QUESTION_ACTIVE') {
-          voice.speakQuestion(s.question, s.question_index, s.total_questions, i18n.getLang());
+          voice.speakQuestion(s.question, s.question_index, s.total_questions, effectiveLang);
         }
       });
     }
@@ -1079,6 +1156,18 @@
     if (autoBtn) {
       autoBtn.classList.toggle('active', vs.autoRead);
       autoBtn.setAttribute('aria-pressed', vs.autoRead ? 'true' : 'false');
+    }
+
+    const readOptsBtn = document.getElementById('voice-read-opts-btn');
+    if (readOptsBtn) {
+      readOptsBtn.classList.toggle('active', vs.readOptions);
+      readOptsBtn.setAttribute('aria-pressed', vs.readOptions ? 'true' : 'false');
+    }
+
+    const waitReadBtn = document.getElementById('voice-wait-read-btn');
+    if (waitReadBtn) {
+      waitReadBtn.classList.toggle('active', waitForRead);
+      waitReadBtn.setAttribute('aria-pressed', waitForRead ? 'true' : 'false');
     }
 
     const speakBtn = document.getElementById('voice-speak-btn');
@@ -1197,13 +1286,56 @@
     if (!players || !players.length) {
       return `<p class="muted">${SQ.esc(t('waiting_players'))}</p>`;
     }
-    return players.map((p) => `
+    const canMerge = players.length > 1;
+    return players.map((p) => {
+      const mergeBtn = canMerge && !p.connected
+        ? `<button type="button" class="player-merge-btn" data-merge-id="${SQ.esc(p.id)}" data-merge-name="${SQ.esc(p.name)}" aria-label="${SQ.esc(t('host_merge_btn', { name: p.name }))}" title="${SQ.esc(t('host_merge_btn', { name: p.name }))}">⇄</button>`
+        : '';
+      return `
       <span class="player-badge ${p.connected ? '' : 'offline'}">
         <span class="dot" aria-hidden="true"></span>
         <span>${SQ.esc(p.name)}</span>
+        ${mergeBtn}
         <button type="button" class="player-kick-btn" data-kick-id="${SQ.esc(p.id)}" data-kick-name="${SQ.esc(p.name)}" aria-label="${SQ.esc(t('host_kick_btn', { name: p.name }))}" title="${SQ.esc(t('host_kick_btn', { name: p.name }))}">✕</button>
       </span>
+    `;
+    }).join('');
+  }
+
+  function openMergePlayerDialog(srcID, srcName) {
+    const dlg = document.getElementById('merge-player-dialog');
+    const descEl = document.getElementById('merge-dialog-desc');
+    const listEl = document.getElementById('merge-target-list');
+    const closeX = document.getElementById('merge-dialog-close-x');
+    if (!dlg || !listEl || !hostState || typeof dlg.showModal !== 'function') return;
+    if (closeX) closeX.setAttribute('aria-label', t('nav_close'));
+    if (descEl) descEl.textContent = t('merge_dialog_desc', { name: srcName });
+
+    const candidates = (hostState.players || []).filter((p) => p.id !== srcID);
+    listEl.innerHTML = candidates.map((p) => `
+      <button type="button" class="merge-target-btn" data-target-id="${SQ.esc(p.id)}" data-target-name="${SQ.esc(p.name)}">
+        <span class="dot ${p.connected ? 'is-online' : 'is-offline'}" aria-hidden="true"></span>
+        <span><strong>${SQ.esc(p.name)}</strong></span>
+        <span class="lb-score">${SQ.esc(t('pts', { n: p.score }))}</span>
+      </button>
     `).join('');
+
+    listEl.querySelectorAll('[data-target-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dstID = btn.getAttribute('data-target-id');
+        const dstName = btn.getAttribute('data-target-name') || '';
+        sendCommand({
+          type: 'HOST_MERGE_PLAYER',
+          source_player_id: srcID,
+          target_player_id: dstID,
+        });
+        dlg.close();
+        SQ.toast(t('merge_done_toast', { src: srcName, dst: dstName }));
+      });
+    });
+
+    SQ.wireDialogBackdrop(dlg);
+    dlg.showModal();
   }
 
   function wireLobbyRosterEvents() {
@@ -1212,6 +1344,11 @@
     grid.querySelectorAll('[data-kick-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
         kickPlayer(btn.getAttribute('data-kick-id'), btn.getAttribute('data-kick-name') || '');
+      });
+    });
+    grid.querySelectorAll('[data-merge-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openMergePlayerDialog(btn.getAttribute('data-merge-id'), btn.getAttribute('data-merge-name') || '');
       });
     });
   }
@@ -1248,6 +1385,23 @@
     const totalMs = Math.max(1000, (s.question.time_sec || 15) * 1000);
     const fill = document.getElementById('host-timer-fill');
     const secEl = document.getElementById('host-timer-sec');
+
+    if (s.reading) {
+      const rem = Math.max(0, s.remaining_ms || totalMs);
+      const secLeft = Math.ceil(rem / 1000);
+      if (fill) {
+        fill.style.transform = 'scaleX(1)';
+        fill.classList.remove('urgent', 'paused');
+        fill.classList.add('reading');
+      }
+      if (secEl) {
+        secEl.textContent = `🔊 ${t('player_reading_pill')} · ${t('player_seconds_left', { s: secLeft })}`;
+        secEl.classList.remove('urgent', 'paused');
+      }
+      return;
+    }
+
+    if (fill) fill.classList.remove('reading');
 
     if (s.paused) {
       const rem = Math.max(0, s.remaining_ms || 0);
@@ -1306,8 +1460,17 @@
     }
     const pauseBtn = document.getElementById('host-pause-btn');
     if (pauseBtn) {
+      pauseBtn.disabled = Boolean(s.reading);
       pauseBtn.textContent = s.paused ? `▶ ${t('host_resume_btn')}` : `⏸ ${t('host_pause_btn')}`;
       pauseBtn.setAttribute('aria-pressed', s.paused ? 'true' : 'false');
+    }
+    const readingPill = document.getElementById('host-reading-pill');
+    if (readingPill) {
+      readingPill.classList.toggle('hidden', !s.reading);
+    }
+    const nextBtn = document.getElementById('host-next-btn');
+    if (nextBtn) {
+      nextBtn.textContent = s.reading ? t('start_timer_btn') : t('skip_reveal_btn');
     }
     const pausedPill = document.getElementById('host-paused-pill');
     if (pausedPill) {
@@ -1423,6 +1586,7 @@
               </div>
             </div>
             ${renderVoiceBarHTML(s)}
+            ${renderLobbyConfigHTML(s)}
             <h3 id="host-players-count">${SQ.esc(t('players_count', { count: players.length }))}</h3>
             <div class="roster-grid" id="host-roster-grid">${badges}</div>
             ${shortcutsBar}
@@ -1438,7 +1602,15 @@
       const imgHTML = safeImg
         ? `<div class="question-media"><button type="button" class="question-img-btn" id="host-question-img-btn" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="question-img" id="host-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" referrerpolicy="no-referrer" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="host-img-fallback">${SQ.esc(t('image_load_error'))}</p></div>`
         : '';
-      const nextLabel = isReveal ? t('show_leaderboard_btn') : t('skip_reveal_btn');
+      const nextLabel = isReveal
+        ? (q.practice ? t('practice_next_btn') : t('show_leaderboard_btn'))
+        : (s.reading ? t('start_timer_btn') : t('skip_reveal_btn'));
+      const practiceBadge = q.practice
+        ? `<span class="pill practice-pill">🎯 ${SQ.esc(t('practice_badge'))}</span>`
+        : '';
+      const readingBadge = !isReveal
+        ? `<span class="pill reading-pill ${s.reading ? '' : 'hidden'}" id="host-reading-pill">🔊 ${SQ.esc(t('reading_badge'))}</span>`
+        : '';
       const multBadge = q.points_multiplier && q.points_multiplier !== 1
         ? `<span class="pill multiplier-pill">${SQ.esc(t('points_multiplier_badge', { mult: q.points_multiplier }))}</span>`
         : '';
@@ -1516,7 +1688,7 @@
       const activeControls = isReveal
         ? ''
         : `
-          <button type="button" class="btn btn-secondary btn-compact" id="host-pause-btn" aria-pressed="${s.paused ? 'true' : 'false'}">${SQ.esc(s.paused ? `▶ ${t('host_resume_btn')}` : `⏸ ${t('host_pause_btn')}`)}</button>
+          <button type="button" class="btn btn-secondary btn-compact" id="host-pause-btn" aria-pressed="${s.paused ? 'true' : 'false'}" ${s.reading ? 'disabled' : ''}>${SQ.esc(s.paused ? `▶ ${t('host_resume_btn')}` : `⏸ ${t('host_pause_btn')}`)}</button>
           <button type="button" class="btn btn-secondary btn-compact" id="host-extend-btn">${SQ.esc(t('host_extend_btn'))}</button>
         `;
 
@@ -1526,8 +1698,10 @@
           <div class="host-header">
             <div class="host-header-actions">
               <span class="pill">${SQ.esc(t('question_of', { idx: s.question_index + 1, total: s.total_questions }))}</span>
+              ${practiceBadge}
               ${multBadge}
               ${timerSecPill}
+              ${readingBadge}
               ${pausedPill}
               ${lockedPillHTML}
               <span class="pill" id="host-answer-counter">${SQ.esc(t('answered_of', { answered: s.answered, total: s.total_connected }))}</span>
@@ -1595,13 +1769,19 @@
         </div>
       `).join('');
 
-      const rest = lb.map((p, idx) => `
+      const rest = lb.map((p, idx) => {
+        const mergeBtn = lb.length > 1
+          ? `<button type="button" class="player-merge-btn" data-merge-id="${SQ.esc(p.id)}" data-merge-name="${SQ.esc(p.name)}" aria-label="${SQ.esc(t('host_merge_btn', { name: p.name }))}" title="${SQ.esc(t('host_merge_btn', { name: p.name }))}">⇄</button>`
+          : '';
+        return `
         <div class="lb-row">
           <span class="lb-rank">#${idx + 1}</span>
           <span>${SQ.esc(p.name)}</span>
+          ${mergeBtn}
           <span class="lb-score">${SQ.esc(t('pts', { n: p.score }))}</span>
         </div>
-      `).join('');
+      `;
+      }).join('');
 
       hostView.innerHTML = `
         <div id="host-ws-banner-slot">${banner}</div>
@@ -1627,6 +1807,18 @@
 
     wireHostRetryBtn();
     wireLobbyRosterEvents();
+    hostView.querySelectorAll('.lb-list [data-merge-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openMergePlayerDialog(btn.getAttribute('data-merge-id'), btn.getAttribute('data-merge-name') || '');
+      });
+    });
+    hostView.querySelectorAll('[data-practice-count]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const count = Number(btn.getAttribute('data-practice-count'));
+        const effectiveLang = (hostState && hostState.quiz_lang) || i18n.getLang();
+        sendCommand({ type: 'HOST_CONFIG', practice_count: count, lang: effectiveLang });
+      });
+    });
 
     const qrImg = document.getElementById('host-qr-img');
     const qrFrame = document.getElementById('host-qr-frame');
@@ -1789,14 +1981,15 @@
       if (hostState.phase === 'QUESTION_ACTIVE' || hostState.phase === 'QUESTION_REVEAL') {
         e.preventDefault();
         const vs = voice.getState();
+        const effectiveLang = (hostState && hostState.quiz_lang) || i18n.getLang();
         if (vs.state === 'speaking' || vs.state === 'connecting') {
           voice.stop();
         } else {
           if (!voice.isEnabled()) voice.setEnabled(true);
           if (hostState.phase === 'QUESTION_REVEAL') {
-            voice.speakReveal(hostState.question, hostState.question_index, hostState.total_questions, i18n.getLang());
+            voice.speakReveal(hostState.question, hostState.question_index, hostState.total_questions, effectiveLang);
           } else {
-            voice.speakQuestion(hostState.question, hostState.question_index, hostState.total_questions, i18n.getLang());
+            voice.speakQuestion(hostState.question, hostState.question_index, hostState.total_questions, effectiveLang);
           }
         }
       }
@@ -1867,6 +2060,23 @@
     if (!hostView.classList.contains('hidden')) {
       updateVoiceUI();
     }
+  });
+
+  window.addEventListener('sq:voicefinished', (ev) => {
+    const detail = ev && ev.detail;
+    if (!detail || detail.isReveal) return;
+    if (detail.reason !== 'completed' && detail.reason !== 'error') return;
+    if (!hostState || hostState.phase !== 'QUESTION_ACTIVE' || !hostState.reading) return;
+    if (detail.questionIndex !== hostState.question_index) return;
+
+    const targetIdx = hostState.question_index;
+    if (autoTimerStartDelay) clearTimeout(autoTimerStartDelay);
+    autoTimerStartDelay = setTimeout(() => {
+      autoTimerStartDelay = 0;
+      if (hostState && hostState.phase === 'QUESTION_ACTIVE' && hostState.reading && hostState.question_index === targetIdx) {
+        sendCommand({ type: 'HOST_START_TIMER', expected_question_index: targetIdx });
+      }
+    }, 250);
   });
 
   window.addEventListener('sq:langchange', () => {

@@ -864,3 +864,126 @@ func TestAPIHealthzWSOriginBeforeRoomCSPAndClientIPHardening(t *testing.T) {
 		t.Fatalf("expected IPv6 /64 normalization: ip1=%q ip2=%q", ip1, ip2)
 	}
 }
+
+func TestPlayerSessionCookieReclaimAndRoomConfig(t *testing.T) {
+	signer, err := auth.NewSigner("session-reclaim-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	iap := auth.NewIAPVerifier(auth.IAPConfig{Required: false})
+	origins := allowedOriginPatterns("https://quiz.example.com", "", "")
+	publicBaseURL := "https://quiz.example.com"
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(buildAppHandler(mux, hub, signer, iap, nil, nil, publicBaseURL, "", origins, "", ""))
+	defer srv.Close()
+
+	// 1. POST /api/rooms with demo=true, lang=fr, wait_for_read=true, practice_count=2
+	createResp, err := http.Post(srv.URL+"/api/rooms", "application/json", strings.NewReader(`{"demo":true,"lang":"fr","wait_for_read":true,"practice_count":2}`))
+	if err != nil {
+		t.Fatalf("POST /api/rooms: %v", err)
+	}
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(createResp.Body)
+		t.Fatalf("POST /api/rooms status=%d body=%s", createResp.StatusCode, body)
+	}
+	var created struct {
+		RoomCode string `json:"room_code"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	room, ok := hub.GetRoom(created.RoomCode)
+	if !ok {
+		t.Fatalf("room %q not found in hub", created.RoomCode)
+	}
+	hostConn := &game.ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 16)}
+	room.Register(hostConn)
+	defer room.Unregister(hostConn)
+	rawSync := <-hostConn.SendCh
+	var syncMsg game.StateSyncMsg
+	if err := json.Unmarshal(rawSync, &syncMsg); err != nil {
+		t.Fatalf("unmarshal host STATE_SYNC: %v", err)
+	}
+	if !syncMsg.WaitForRead || syncMsg.PracticeCount != 2 || syncMsg.QuizLang != "fr" {
+		t.Fatalf("unexpected room STATE_SYNC config: %+v", syncMsg)
+	}
+
+	// 2. GET /api/rooms/{code}/session without cookie => active:false
+	noCookieResp, err := http.Get(srv.URL + "/api/rooms/" + created.RoomCode + "/session")
+	if err != nil {
+		t.Fatalf("GET session no cookie: %v", err)
+	}
+	var noCookieBody struct {
+		Active bool `json:"active"`
+	}
+	_ = json.NewDecoder(noCookieResp.Body).Decode(&noCookieBody)
+	_ = noCookieResp.Body.Close()
+	if noCookieBody.Active {
+		t.Fatal("expected active=false without player cookie")
+	}
+
+	// 3. Join as Mamie => sets sq_player cookie; GET /session resumes same player ID;
+	// after disconnect, POST /join with cookie reclaims Mamie (HTTP 200 reclaimed:true).
+	joinResp, err := http.Post(srv.URL+"/api/rooms/"+created.RoomCode+"/join", "application/json", strings.NewReader(`{"name":"Mamie"}`))
+	if err != nil {
+		t.Fatalf("POST join: %v", err)
+	}
+	var joined struct {
+		PlayerID  string `json:"player_id"`
+		Name      string `json:"name"`
+		Reclaimed bool   `json:"reclaimed"`
+	}
+	_ = json.NewDecoder(joinResp.Body).Decode(&joined)
+	_ = joinResp.Body.Close()
+	if joinResp.StatusCode != http.StatusCreated || joined.Reclaimed || joined.PlayerID == "" {
+		t.Fatalf("unexpected initial join: status=%d body=%+v", joinResp.StatusCode, joined)
+	}
+	var playerCookie *http.Cookie
+	for _, c := range joinResp.Cookies() {
+		if c.Name == auth.PlayerCookieName {
+			playerCookie = c
+		}
+	}
+	if playerCookie == nil {
+		t.Fatalf("expected %s cookie on join", auth.PlayerCookieName)
+	}
+
+	sessReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/rooms/"+created.RoomCode+"/session", nil)
+	sessReq.AddCookie(playerCookie)
+	sessResp, err := http.DefaultClient.Do(sessReq)
+	if err != nil {
+		t.Fatalf("GET /session with cookie: %v", err)
+	}
+	var sessBody struct {
+		Active      bool   `json:"active"`
+		PlayerID    string `json:"player_id"`
+		PlayerToken string `json:"player_token"`
+	}
+	_ = json.NewDecoder(sessResp.Body).Decode(&sessBody)
+	_ = sessResp.Body.Close()
+	if !sessBody.Active || sessBody.PlayerID != joined.PlayerID || sessBody.PlayerToken == "" {
+		t.Fatalf("unexpected /session response: %+v", sessBody)
+	}
+
+	rejoinReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/rooms/"+created.RoomCode+"/join", strings.NewReader(`{"name":""}`))
+	rejoinReq.Header.Set("Content-Type", "application/json")
+	rejoinReq.AddCookie(playerCookie)
+	rejoinResp, err := http.DefaultClient.Do(rejoinReq)
+	if err != nil {
+		t.Fatalf("POST rejoin with cookie: %v", err)
+	}
+	var rejoined struct {
+		PlayerID  string `json:"player_id"`
+		Name      string `json:"name"`
+		Reclaimed bool   `json:"reclaimed"`
+	}
+	_ = json.NewDecoder(rejoinResp.Body).Decode(&rejoined)
+	_ = rejoinResp.Body.Close()
+	if rejoinResp.StatusCode != http.StatusOK || !rejoined.Reclaimed || rejoined.PlayerID != joined.PlayerID || rejoined.Name != "Mamie" {
+		t.Fatalf("expected 200 reclaimed=true for cookie rejoin: status=%d body=%+v", rejoinResp.StatusCode, rejoined)
+	}
+}

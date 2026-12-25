@@ -97,8 +97,11 @@ sequenceDiagram
   - **Open Text (`text`)**: Accent- and case-insensitive matching with pipe-separated (`|`) accepted aliases.
   - **Open Number (`number`)**: Decimal-flexible matching with configurable numeric `tolerance`.
 - 🧭 **Right-Side Question Navigation Drawer** (`N` shortcut or right-edge tab): Jump freely to any question (`HOST_GOTO`), step prev/next (`ArrowLeft`/`ArrowRight`), switch between Lobby/Leaderboard/Podium (`HOST_PHASE`), or replay a single question (`HOST_REOPEN`) while preserving scores and streaks for all other questions.
-- 🎙️ **Gemini Live Voice Host** (`V` or `S` shortcut): Bridges host-only audio narration over `/ws/voice` (`24kHz` PCM streaming) to Gemini Live (`gemini-4-live` default) with 8 prebuilt voices (`Puck`, `Aoede`, `Sulafat`, `Kore`, `Fenrir`, `Charon`, `Zephyr`, `Leda`), falling back seamlessly to browser `speechSynthesis` when `GEMINI_API_KEY` is unset.
-- 🎨 **Bilingual & Themeable UX**: **EN / FR** UI switcher, outline SVG **Dark / Light** theme switcher (system-aware), 1-click **Christmas Special** theme (dark & light variants, auto-enabled in December or via `?theme=christmas`, respects `prefers-reduced-motion`), and synthesized **Web Audio API** sound cues with zero external audio assets.
+- ⏱️ **Start Timer After Reading** (`WaitForRead` toggle in Voice Bar): Hold the question countdown in a fair `Reading` phase until the voice host finishes reading the question (and optionally its MCQ choices) aloud, or trigger immediately with `Space` / the Start Timer button (includes a 45s safety watchdog).
+- 🧪 **Unscored Dry-Run Warm-Up Questions (`0`, `1`, or `2`)**: Configure 0, 1, or 2 warm-up questions directly from the lobby (or tag rows with `practice = true` in your sheet) so every player can test tapping answers before points, streaks, and podium stats start counting.
+- 🔄 **Seamless Reconnection & Host Duplicate Merge**: Players who refresh or accidentally close their tab automatically reclaim their seat, exact score, streak, and podium rank via `HttpOnly` session cookies + `localStorage` fallback (or offline nickname reclaim even while the room is locked), paired with a mobile-friendly leave guard and a host `Merge` modal for handling duplicate joins.
+- 🎙️ **Gemini Live Voice Host** (`V` or `S` shortcut): Bridges host-only audio narration over `/ws/voice` (`24kHz` PCM streaming) to Gemini Live (`gemini-4-live` default) with 8 prebuilt voices (`Puck`, `Aoede`, `Sulafat`, `Kore`, `Fenrir`, `Charon`, `Zephyr`, `Leda`), `Meta.lang` / quiz language pronunciation locking (`fr-FR` / `en-US` + gender-aligned persona + automatic upstream turn rotation), a toggle for reading MCQ choices aloud, and seamless fallback to browser `speechSynthesis` when `GEMINI_API_KEY` is unset.
+- 🎨 **Bilingual & Themeable UX**: **EN / FR** UI switcher, outline SVG **Dark / Light** theme switcher (system-aware), 1-click **Christmas Special** holiday mode (dark & light variants, auto-enabled **December 1 – January 15** or via `?theme=christmas`, respects `prefers-reduced-motion`), and synthesized **Web Audio API** sound cues with zero external audio assets.
 - 🎲 **1-Click Built-in Demo Mode**: Launch the bilingual General Knowledge demo quiz immediately without configuring a spreadsheet.
 
 ---
@@ -112,6 +115,7 @@ Create a Google Sheet with two tabs (`Meta` and `Questions`):
   - `default_time_sec`: Default countdown per question (`5`–`300`, default `20`).
   - `scoring_mode`: `speed` (time-weighted + streak bonus) or `standard` (fixed points + streak bonus).
   - `webhook_url`: Optional `https://` URL notified with final standings when the quiz reaches `PODIUM`.
+  - `lang`: Optional quiz narration language (`fr` or `en`; locks Gemini Live pronunciation and accent for the quiz).
 - **`Questions`** (Row 1 headers, Rows 2..N questions):
   - `type`: `mcq`, `text`, or `number` (defaults to `mcq` if options exist, otherwise `text`).
   - `question`: Question prompt.
@@ -121,6 +125,7 @@ Create a Google Sheet with two tabs (`Meta` and `Questions`):
   - `tolerance`: Optional numeric tolerance (`±`) for `number` questions.
   - `time_sec`: Optional per-question timer override (`5`–`300`).
   - `image_url`: Optional `https://` image URL displayed with the question (automatically normalizes Google Drive `/file/d/...`, `/open`, `/uc`, `/thumbnail`, and `drive.usercontent.google.com` links, GCS `gs://` & `storage.cloud.google.com` URLs while preserving signed `storage.googleapis.com` URLs, Dropbox `/s/` & `/scl/fi/` share links, and `=IMAGE(...)` formulas).
+  - `practice`: Optional `true`/`false` (`1`/`0`, `yes`/`oui`) flag marking the question as an unscored warm-up / dry-run item excluded from points, streaks, and podium statistics.
 
 Start from the [Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([view](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)), or import [`docs/sample-meta.csv`](./docs/sample-meta.csv) and [`docs/sample-questions.csv`](./docs/sample-questions.csv).
 

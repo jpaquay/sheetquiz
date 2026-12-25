@@ -3,6 +3,7 @@
 
   const STORAGE_ENABLED = 'sheetquiz_voice_enabled';
   const STORAGE_AUTO = 'sheetquiz_voice_auto';
+  const STORAGE_READ_OPTIONS = 'sheetquiz_voice_read_options';
   const STORAGE_VOICE = 'sheetquiz_voice_name';
   const WS_CONNECT_TIMEOUT_MS = 6000;
   const WS_PING_INTERVAL_MS = 25000;
@@ -17,12 +18,15 @@
 
   let enabled = true;
   let autoRead = true;
+  let readOptions = true;
   let voiceName = 'Puck';
   try {
     const se = localStorage.getItem(STORAGE_ENABLED);
     if (se === 'off') enabled = false;
     const sa = localStorage.getItem(STORAGE_AUTO);
     if (sa === 'off') autoRead = false;
+    const sro = localStorage.getItem(STORAGE_READ_OPTIONS);
+    if (sro === 'off') readOptions = false;
     const sv = localStorage.getItem(STORAGE_VOICE);
     if (sv) voiceName = sv;
   } catch (_) {}
@@ -46,11 +50,29 @@
   let acceptingAudio = false;
   let receivedAudioForTurn = false;
   let activeTurnFallback = null;
+  let activeTurnMeta = null;
+  let finishedEmittedEpoch = 0;
   let utteranceEpoch = 0;
   let initPromise = null;
   let emitThrottleTimer = 0;
   let lastEmitTs = 0;
   let turnStartTimer = 0;
+
+  function emitVoiceFinished(reason, epoch = utteranceEpoch) {
+    if (!epoch || epoch === finishedEmittedEpoch) return;
+    if (!activeTurnMeta || activeTurnMeta.epoch !== epoch) return;
+    finishedEmittedEpoch = epoch;
+    const meta = activeTurnMeta;
+    activeTurnMeta = null;
+    window.dispatchEvent(new CustomEvent('sq:voicefinished', {
+      detail: {
+        epoch,
+        questionIndex: meta.qIndex,
+        isReveal: meta.isReveal,
+        reason: reason || 'completed',
+      },
+    }));
+  }
 
   function clearTurnStartTimer() {
     if (turnStartTimer) {
@@ -61,11 +83,13 @@
 
   function armTurnStartTimer() {
     clearTurnStartTimer();
+    const armedEpoch = utteranceEpoch;
     turnStartTimer = setTimeout(() => {
       turnStartTimer = 0;
       if (liveState === 'connecting' && activeSources.size === 0) {
         liveState = 'idle';
         emitState();
+        emitVoiceFinished('error', armedEpoch);
       }
     }, 12000);
   }
@@ -92,6 +116,7 @@
       detail: {
         enabled,
         autoRead,
+        readOptions,
         voiceName,
         geminiLive: Boolean(status.gemini_live_enabled),
         model: status.model,
@@ -229,6 +254,7 @@
       if (activeSources.size === 0 && turnDone && liveState === 'speaking') {
         liveState = 'idle';
         emitState();
+        emitVoiceFinished('completed', utteranceEpoch);
       }
     };
     src.start(startAt);
@@ -270,7 +296,7 @@
     turnDone = true;
     flushAudioQueue();
     lastError = reason || 'Gemini Live fallback';
-    const text = buildLocalScript(fb.question, fb.qIndex, fb.total, fb.lang, fb.isReveal);
+    const text = buildLocalScript(fb.question, fb.qIndex, fb.total, fb.lang, fb.isReveal, fb.readOptions);
     speakBrowserTTS(text, fb.lang, fb.epoch);
     return true;
   }
@@ -405,6 +431,7 @@
             if (activeSources.size === 0) {
               liveState = 'idle';
               emitState();
+              emitVoiceFinished('completed', utteranceEpoch);
             }
             break;
           case 'ERROR':
@@ -419,6 +446,7 @@
             liveState = 'error';
             lastError = msg.error || 'Voice error';
             emitState();
+            emitVoiceFinished('error', utteranceEpoch);
             break;
         }
       });
@@ -450,7 +478,7 @@
     return connectPromise;
   }
 
-  function buildLocalScript(question, qIndex, total, lang, isReveal) {
+  function buildLocalScript(question, qIndex, total, lang, isReveal, includeOptions = readOptions) {
     const isFR = lang === 'fr';
     const letters = ['A', 'B', 'C', 'D'];
     if (isReveal) {
@@ -466,13 +494,17 @@
         : `Correct answer: option ${letter}, ${opt}.`;
     }
 
-    const header = isFR
-      ? `Question ${qIndex + 1} sur ${total}. ${question.prompt}`
-      : `Question ${qIndex + 1} of ${total}. ${question.prompt}`;
+    const header = question.practice
+      ? (isFR ? `Question d'essai, hors points. ${question.prompt}` : `Practice warm-up question, unscored. ${question.prompt}`)
+      : (isFR ? `Question ${qIndex + 1} sur ${total}. ${question.prompt}` : `Question ${qIndex + 1} of ${total}. ${question.prompt}`);
 
     if (question.type === 'text' || question.type === 'number') {
       const hint = isFR ? 'Question ouverte, écrivez votre réponse.' : 'Open question, type your answer.';
       return `${header}. ${hint}`;
+    }
+
+    if (!includeOptions) {
+      return header;
     }
 
     const opts = (question.options || []).map((opt, idx) => {
@@ -486,6 +518,7 @@
     if (!('speechSynthesis' in window)) {
       liveState = 'idle';
       emitState();
+      emitVoiceFinished('error', epoch);
       return;
     }
     try {
@@ -494,8 +527,12 @@
       utt.lang = lang === 'fr' ? 'fr-FR' : 'en-US';
       utt.rate = 1.03;
       const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
-      const prefix = lang === 'fr' ? 'fr' : 'en';
-      const match = voices.find((v) => (v.lang || '').toLowerCase().startsWith(prefix));
+      const preferred = lang === 'fr' ? ['fr-fr', 'fr-be', 'fr-ca', 'fr'] : ['en-us', 'en-gb', 'en'];
+      let match = null;
+      for (const code of preferred) {
+        match = voices.find((v) => (v.lang || '').toLowerCase().replace('_', '-').startsWith(code));
+        if (match) break;
+      }
       if (match) utt.voice = match;
 
       transcript = text;
@@ -507,16 +544,19 @@
         if (epoch !== utteranceEpoch) return;
         liveState = 'idle';
         emitState();
+        emitVoiceFinished('completed', epoch);
       };
       utt.onerror = () => {
         if (epoch !== utteranceEpoch) return;
         liveState = 'idle';
         emitState();
+        emitVoiceFinished('error', epoch);
       };
       window.speechSynthesis.speak(utt);
     } catch (_) {
       liveState = 'idle';
       emitState();
+      emitVoiceFinished('error', epoch);
     }
   }
 
@@ -573,6 +613,16 @@
     emitState();
   }
 
+  function isReadOptions() {
+    return readOptions;
+  }
+
+  function setReadOptions(val) {
+    readOptions = Boolean(val);
+    try { localStorage.setItem(STORAGE_READ_OPTIONS, readOptions ? 'on' : 'off'); } catch (_) {}
+    emitState();
+  }
+
   function getVoice() {
     return voiceName;
   }
@@ -588,6 +638,7 @@
     return {
       enabled,
       autoRead,
+      readOptions,
       voiceName,
       geminiLive: Boolean(status.gemini_live_enabled),
       model: status.model,
@@ -598,7 +649,7 @@
     };
   }
 
-  async function speakCommand(cmdType, question, qIndex, total, lang, isReveal) {
+  async function speakCommand(cmdType, question, qIndex, total, lang, isReveal, includeOptions = readOptions) {
     if (!enabled || !question) return;
     await init();
     if (!enabled) return;
@@ -607,7 +658,8 @@
     acceptingAudio = false;
     receivedAudioForTurn = false;
     turnDone = false;
-    activeTurnFallback = { epoch, question, qIndex, total, lang, isReveal };
+    activeTurnMeta = { epoch, qIndex, isReveal: Boolean(isReveal) };
+    activeTurnFallback = { epoch, question, qIndex, total, lang, isReveal, readOptions: Boolean(includeOptions) };
     ensureAudioCtx();
     flushAudioQueue();
     if ('speechSynthesis' in window) {
@@ -628,6 +680,7 @@
           lang: lang === 'fr' ? 'fr' : 'en',
           voice: voiceName,
           request_id: epoch,
+          read_options: Boolean(includeOptions),
         }));
         return;
       } catch (err) {
@@ -638,16 +691,16 @@
 
     if (epoch !== utteranceEpoch || !enabled) return;
     activeTurnFallback = null;
-    const text = buildLocalScript(question, qIndex, total, lang, isReveal);
+    const text = buildLocalScript(question, qIndex, total, lang, isReveal, includeOptions);
     speakBrowserTTS(text, lang, epoch);
   }
 
-  function speakQuestion(question, qIndex, total, lang) {
-    return speakCommand('SPEAK_QUESTION', question, qIndex, total, lang, false);
+  function speakQuestion(question, qIndex, total, lang, includeOptions = readOptions) {
+    return speakCommand('SPEAK_QUESTION', question, qIndex, total, lang, false, includeOptions);
   }
 
   function speakReveal(question, qIndex, total, lang) {
-    return speakCommand('SPEAK_REVEAL', question, qIndex, total, lang, true);
+    return speakCommand('SPEAK_REVEAL', question, qIndex, total, lang, true, true);
   }
 
   function stop() {
@@ -656,6 +709,7 @@
     acceptingAudio = false;
     receivedAudioForTurn = false;
     activeTurnFallback = null;
+    activeTurnMeta = null;
     turnDone = true;
     flushAudioQueue();
     if ('speechSynthesis' in window) {
@@ -691,6 +745,8 @@
     setEnabled,
     isAutoRead,
     setAutoRead,
+    isReadOptions,
+    setReadOptions,
     getVoice,
     setVoice,
     getState,

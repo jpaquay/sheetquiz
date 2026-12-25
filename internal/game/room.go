@@ -78,13 +78,32 @@ func (c *ClientConn) closeSend() {
 }
 
 type joinReq struct {
-	nickname string
-	respCh   chan joinResp
+	nickname       string
+	cookiePlayerID string
+	respCh         chan joinResp
 }
 
 type joinResp struct {
+	player    PlayerState
+	reclaimed bool
+	err       error
+}
+
+type playerSessionReq struct {
+	playerID string
+	respCh   chan playerSessionResp
+}
+
+type playerSessionResp struct {
 	player PlayerState
-	err    error
+	ok     bool
+}
+
+type roomConfigReq struct {
+	waitForRead   *bool
+	practiceCount *int
+	lang          string
+	respCh        chan error
 }
 
 type infoReq struct {
@@ -123,6 +142,11 @@ type roomEvent struct {
 type Room struct {
 	Code             string
 	Quiz             *sheets.QuizSpec
+	BaseQuestions    []sheets.QuestionSpec
+	PracticeCount    int
+	WaitForRead      bool
+	Reading          bool
+	readingDuration  time.Duration
 	Phase            Phase
 	Locked           bool
 	Paused           bool
@@ -151,6 +175,8 @@ type Room struct {
 	playerInboundCh chan InboundMsg
 
 	joinCh      chan joinReq
+	sessionCh   chan playerSessionReq
+	configCh    chan roomConfigReq
 	infoCh      chan infoReq
 	standingsCh chan standingsReq
 	qSnapCh     chan qSnapReq
@@ -169,9 +195,11 @@ func NewRoom(code string, quiz *sheets.QuizSpec) *Room {
 	for i := range statuses {
 		statuses[i] = QuestionUnplayed
 	}
+	baseQuestions := slices.Clone(quiz.Questions)
 	r := &Room{
 		Code:             code,
 		Quiz:             quiz,
+		BaseQuestions:    baseQuestions,
 		Phase:            PhaseLobby,
 		QuestionStatuses: statuses,
 		prevRanks:        make(map[string]int),
@@ -187,6 +215,8 @@ func NewRoom(code string, quiz *sheets.QuizSpec) *Room {
 		hostInboundCh:    make(chan InboundMsg, 64),
 		playerInboundCh:  make(chan InboundMsg, 1024),
 		joinCh:           make(chan joinReq, 32),
+		sessionCh:        make(chan playerSessionReq, 32),
+		configCh:         make(chan roomConfigReq, 16),
 		infoCh:           make(chan infoReq, 16),
 		standingsCh:      make(chan standingsReq, 16),
 		qSnapCh:          make(chan qSnapReq, 16),
@@ -329,25 +359,89 @@ func (r *Room) touch() {
 
 // JoinPlayer registers a new player inside the room actor, deduplicating nicknames case-insensitively.
 func (r *Room) JoinPlayer(ctx context.Context, nickname string) (PlayerState, error) {
+	p, _, err := r.JoinOrReclaimPlayer(ctx, nickname, "")
+	return p, err
+}
+
+// JoinOrReclaimPlayer joins a new player or reclaims an existing player via cookie ID or offline nickname match.
+func (r *Room) JoinOrReclaimPlayer(ctx context.Context, nickname, cookiePlayerID string) (PlayerState, bool, error) {
 	req := joinReq{
-		nickname: nickname,
-		respCh:   make(chan joinResp, 1),
+		nickname:       nickname,
+		cookiePlayerID: cookiePlayerID,
+		respCh:         make(chan joinResp, 1),
 	}
 	select {
 	case r.joinCh <- req:
 	case <-r.doneCh:
-		return PlayerState{}, ErrRoomClosed
+		return PlayerState{}, false, ErrRoomClosed
 	case <-ctx.Done():
-		return PlayerState{}, ctx.Err()
+		return PlayerState{}, false, ctx.Err()
 	}
 
 	select {
 	case resp := <-req.respCh:
-		return resp.player, resp.err
+		return resp.player, resp.reclaimed, resp.err
 	case <-r.doneCh:
-		return PlayerState{}, ErrRoomClosed
+		return PlayerState{}, false, ErrRoomClosed
 	case <-ctx.Done():
-		return PlayerState{}, ctx.Err()
+		return PlayerState{}, false, ctx.Err()
+	}
+}
+
+// PlayerSession verifies whether an existing cookie playerID is still active in this room.
+func (r *Room) PlayerSession(ctx context.Context, playerID string) (PlayerState, bool, error) {
+	req := playerSessionReq{
+		playerID: playerID,
+		respCh:   make(chan playerSessionResp, 1),
+	}
+	select {
+	case r.sessionCh <- req:
+	case <-r.doneCh:
+		return PlayerState{}, false, ErrRoomClosed
+	case <-ctx.Done():
+		return PlayerState{}, false, ctx.Err()
+	}
+
+	select {
+	case resp := <-req.respCh:
+		return resp.player, resp.ok, nil
+	case <-r.doneCh:
+		return PlayerState{}, false, ErrRoomClosed
+	case <-ctx.Done():
+		return PlayerState{}, false, ctx.Err()
+	}
+}
+
+// SetWaitForRead configures whether question timers wait for narration completion.
+func (r *Room) SetWaitForRead(enabled bool) error {
+	return r.ConfigureRoom(context.Background(), &enabled, nil, "")
+}
+
+// ConfigureRoom updates room-level reading and lobby practice settings via the room actor.
+func (r *Room) ConfigureRoom(ctx context.Context, waitForRead *bool, practiceCount *int, lang string) error {
+	if !r.started.Load() {
+		return r.applyRoomConfig(waitForRead, practiceCount, lang)
+	}
+	req := roomConfigReq{
+		waitForRead:   waitForRead,
+		practiceCount: practiceCount,
+		lang:          lang,
+		respCh:        make(chan error, 1),
+	}
+	select {
+	case r.configCh <- req:
+	case <-r.doneCh:
+		return ErrRoomClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-req.respCh:
+		return err
+	case <-r.doneCh:
+		return ErrRoomClosed
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -465,8 +559,16 @@ func (r *Room) Run(ctx context.Context) {
 
 		case req := <-r.joinCh:
 			r.touch()
-			p, err := r.handleJoin(req.nickname)
-			req.respCh <- joinResp{player: p, err: err}
+			p, reclaimed, err := r.handleJoinWithCookie(req.nickname, req.cookiePlayerID)
+			req.respCh <- joinResp{player: p, reclaimed: reclaimed, err: err}
+
+		case req := <-r.sessionCh:
+			p, ok := r.handlePlayerSession(req.playerID)
+			req.respCh <- playerSessionResp{player: p, ok: ok}
+
+		case req := <-r.configCh:
+			r.touch()
+			req.respCh <- r.applyRoomConfig(req.waitForRead, req.practiceCount, req.lang)
 
 		case req := <-r.infoCh:
 			req.respCh <- RoomInfo{
@@ -497,7 +599,7 @@ func (r *Room) Run(ctx context.Context) {
 			r.handleInbound(msg, timer)
 
 		case <-timer.C:
-			if r.Phase == PhaseQuestionActive {
+			if r.Phase == PhaseQuestionActive && !r.Reading {
 				r.touch()
 				r.transitionToReveal()
 			}
@@ -598,9 +700,12 @@ func (r *Room) handleRegister(c *ClientConn) {
 	}
 	r.addClient(c)
 	if !c.IsHost {
-		if p, ok := r.Players[c.ID]; ok && !p.Connected {
-			p.Connected = true
-			r.broadcastLobby()
+		if p, ok := r.Players[c.ID]; ok {
+			p.HasEverConnected = true
+			if !p.Connected {
+				p.Connected = true
+				r.broadcastLobby()
+			}
 		}
 	}
 	r.sendStateSync(c)
@@ -627,7 +732,7 @@ func (r *Room) handleUnregister(c *ClientConn, timer *time.Timer) {
 			if p, ok := r.Players[existing.ID]; ok {
 				p.Connected = false
 				r.broadcastLobby()
-				if r.Phase == PhaseQuestionActive {
+				if r.Phase == PhaseQuestionActive && !r.Reading {
 					r.broadcastAnswerCount()
 					if !r.Paused && r.allConnectedAnswered() {
 						stopTimer(timer)
@@ -643,26 +748,93 @@ func (r *Room) hasOtherConn(playerID string) bool {
 	return len(r.clientsByPlayer[playerID]) > 0
 }
 
+func (r *Room) handlePlayerSession(playerID string) (PlayerState, bool) {
+	playerID = strings.TrimSpace(playerID)
+	if playerID == "" || r.Phase == PhasePodium {
+		return PlayerState{}, false
+	}
+	if _, kicked := r.kickedIDs[playerID]; kicked {
+		return PlayerState{}, false
+	}
+	p, ok := r.Players[playerID]
+	if !ok {
+		return PlayerState{}, false
+	}
+	return *p, true
+}
+
+func normalizeNicknameKey(raw string) string {
+	return normalizeAnswerText(raw)
+}
+
 func (r *Room) handleJoin(rawName string) (PlayerState, error) {
+	p, _, err := r.handleJoinWithCookie(rawName, "")
+	return p, err
+}
+
+func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState, bool, error) {
 	if r.Phase == PhasePodium {
-		return PlayerState{}, ErrRoomEnded
-	}
-	if r.Locked {
-		return PlayerState{}, ErrRoomLocked
-	}
-	if len(r.Players) >= r.maxPlayersLimit() {
-		return PlayerState{}, ErrRoomFull
+		return PlayerState{}, false, ErrRoomEnded
 	}
 
 	name := sanitizeNickname(rawName)
+	normKey := normalizeNicknameKey(name)
+
+	// 1. Cookie-backed silent reclaim (allowed even if the room is locked).
+	if cookiePlayerID = strings.TrimSpace(cookiePlayerID); cookiePlayerID != "" {
+		if _, kicked := r.kickedIDs[cookiePlayerID]; !kicked {
+			if existing, ok := r.Players[cookiePlayerID]; ok {
+				if name == "" || normalizeNicknameKey(existing.Name) == normKey {
+					return *existing, true, nil
+				}
+			}
+		}
+	}
+
 	if name == "" {
-		return PlayerState{}, ErrEmptyNickname
+		return PlayerState{}, false, ErrEmptyNickname
+	}
+
+	// 2. Offline nickname reclaim: restore score, streak, and podium position if a previously connected player dropped.
+	if normKey != "" {
+		var exactOffline *PlayerState
+		var foldedOffline *PlayerState
+		for _, p := range r.Players {
+			if p.Connected || !p.HasEverConnected {
+				continue
+			}
+			if _, kicked := r.kickedIDs[p.ID]; kicked {
+				continue
+			}
+			if strings.EqualFold(p.Name, name) {
+				if exactOffline == nil || p.Score > exactOffline.Score {
+					exactOffline = p
+				}
+			} else if normalizeNicknameKey(p.Name) == normKey {
+				if foldedOffline == nil || p.Score > foldedOffline.Score {
+					foldedOffline = p
+				}
+			}
+		}
+		if exactOffline != nil {
+			return *exactOffline, true, nil
+		}
+		if foldedOffline != nil {
+			return *foldedOffline, true, nil
+		}
+	}
+
+	if r.Locked {
+		return PlayerState{}, false, ErrRoomLocked
+	}
+	if len(r.Players) >= r.maxPlayersLimit() {
+		return PlayerState{}, false, ErrRoomFull
 	}
 
 	uniqueName := r.deduplicateName(name)
 	id, err := randomPlayerID()
 	if err != nil {
-		return PlayerState{}, err
+		return PlayerState{}, false, err
 	}
 
 	r.nextPublicID++
@@ -677,7 +849,7 @@ func (r *Room) handleJoin(rawName string) (PlayerState, error) {
 	}
 	r.Players[id] = p
 	r.broadcastLobby()
-	return *p, nil
+	return *p, false, nil
 }
 
 func sanitizeNickname(raw string) string {
@@ -759,12 +931,25 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 				r.broadcastStateSync()
 			}
 		case PhaseQuestionActive:
-			stopTimer(timer)
-			r.clearPause()
-			r.transitionToReveal()
+			if r.Reading {
+				r.beginQuestionTimer(timer)
+			} else {
+				stopTimer(timer)
+				r.clearPause()
+				r.transitionToReveal()
+			}
 		case PhaseQuestionReveal:
-			r.Phase = PhaseLeaderboard
-			r.broadcastStateSync()
+			if r.isQuestionPractice(r.QIndex) {
+				if nextIdx, ok := r.nextUnrevealedQuestion(r.QIndex + 1); ok {
+					r.QIndex = nextIdx
+					r.startQuestion(timer, false)
+				} else {
+					r.enterPodium()
+				}
+			} else {
+				r.Phase = PhaseLeaderboard
+				r.broadcastStateSync()
+			}
 		case PhaseLeaderboard:
 			if nextIdx, ok := r.nextUnrevealedQuestion(r.QIndex + 1); ok {
 				r.QIndex = nextIdx
@@ -773,6 +958,68 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 				r.enterPodium()
 			}
 		}
+
+	case "HOST_START_TIMER":
+		if !msg.IsHost || r.Phase != PhaseQuestionActive || !r.Reading {
+			return
+		}
+		if msg.ExpectedQuestionIndex != nil && *msg.ExpectedQuestionIndex != r.QIndex {
+			return
+		}
+		r.beginQuestionTimer(timer)
+
+	case "HOST_CONFIG":
+		if !msg.IsHost {
+			return
+		}
+		_ = r.applyRoomConfig(msg.WaitForRead, msg.PracticeCount, msg.Lang)
+		if r.started.Load() {
+			r.broadcastStateSync()
+		}
+
+	case "HOST_MERGE_PLAYER":
+		if !msg.IsHost {
+			return
+		}
+		src := r.resolvePlayer(msg.SourcePlayerID)
+		dst := r.resolvePlayer(msg.TargetPlayerID)
+		if src == nil || dst == nil || src.ID == dst.ID {
+			return
+		}
+		for qIdx, srcAns := range src.Answers {
+			if dstAns, exists := dst.Answers[qIdx]; !exists || (!dstAns.Correct && srcAns.Correct) {
+				dst.Answers[qIdx] = srcAns
+			}
+		}
+		r.kickedIDs[src.ID] = struct{}{}
+		delete(r.Players, src.ID)
+		delete(r.prevRanks, src.ID)
+		mergedFrame, _ := json.Marshal(struct {
+			Type   string `json:"type"`
+			Reason string `json:"reason,omitempty"`
+		}{Type: "KICKED", Reason: "merged"})
+		if conns := r.clientsByPlayer[src.ID]; conns != nil {
+			toDisconnect := make([]*ClientConn, 0, len(conns))
+			for _, c := range conns {
+				toDisconnect = append(toDisconnect, c)
+			}
+			for _, c := range toDisconnect {
+				c.Enqueue(mergedFrame)
+				r.removeClient(c)
+				c.closeSend()
+			}
+		}
+		r.recomputePlayerCompletedPoints(dst)
+		r.recomputeAllStats()
+		if r.Phase == PhaseQuestionActive && !r.Reading {
+			r.broadcastAnswerCount()
+			if !r.Paused && r.allConnectedAnswered() {
+				stopTimer(timer)
+				r.transitionToReveal()
+				return
+			}
+		}
+		r.broadcastStateSync()
 
 	case "HOST_GOTO":
 		if !msg.IsHost {
@@ -855,7 +1102,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 				c.closeSend()
 			}
 		}
-		if r.Phase == PhaseQuestionActive {
+		if r.Phase == PhaseQuestionActive && !r.Reading {
 			r.broadcastAnswerCount()
 			if !r.Paused && r.allConnectedAnswered() {
 				stopTimer(timer)
@@ -877,7 +1124,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		r.broadcastStateSync()
 
 	case "HOST_PAUSE":
-		if !msg.IsHost || r.Phase != PhaseQuestionActive {
+		if !msg.IsHost || r.Phase != PhaseQuestionActive || r.Reading {
 			return
 		}
 		now := time.Now().UTC()
@@ -914,7 +1161,9 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			return
 		}
 		delta := time.Duration(msg.Seconds) * time.Second
-		if r.Paused {
+		if r.Reading {
+			r.readingDuration += delta
+		} else if r.Paused {
 			r.pausedRemaining += delta
 		} else {
 			r.QDeadline = r.QDeadline.Add(delta)
@@ -963,6 +1212,10 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		}
 		if msg.QuestionIndex != r.QIndex {
 			r.sendPlayerAck(p.ID, false, msg.QuestionIndex, msg.Choice, msg.Text, "wrong_question")
+			return
+		}
+		if r.Reading {
+			r.sendPlayerAck(p.ID, false, msg.QuestionIndex, msg.Choice, msg.Text, "reading")
 			return
 		}
 		if r.Paused {
@@ -1015,7 +1268,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			timeSec = 15
 		}
 		pts := 0
-		if isCorrect {
+		if isCorrect && !q.Practice {
 			newStreak := r.currentStreak(p) + 1
 			pts = CalculateScore(
 				r.Quiz.ScoringMode,
@@ -1043,6 +1296,40 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			r.transitionToReveal()
 		}
 	}
+}
+
+func (r *Room) isQuestionPractice(qIdx int) bool {
+	if qIdx < 0 || qIdx >= len(r.Quiz.Questions) {
+		return false
+	}
+	return r.Quiz.Questions[qIdx].Practice
+}
+
+func (r *Room) applyRoomConfig(waitForRead *bool, practiceCount *int, lang string) error {
+	if waitForRead != nil {
+		r.WaitForRead = *waitForRead
+	}
+	if practiceCount != nil && r.Phase == PhaseLobby && len(r.CompletedOrder) == 0 {
+		count := *practiceCount
+		if count < 0 {
+			count = 0
+		}
+		if count > 2 {
+			count = 2
+		}
+		baseCopy := *r.Quiz
+		baseCopy.Questions = slices.Clone(r.BaseQuestions)
+		updated := sheets.WithPracticeQuestions(&baseCopy, count, lang)
+		statuses := make([]QuestionStatus, len(updated.Questions))
+		for i := range statuses {
+			statuses[i] = QuestionUnplayed
+		}
+		r.Quiz = updated
+		r.PracticeCount = count
+		r.QuestionStatuses = statuses
+		r.QIndex = 0
+	}
+	return nil
 }
 
 func (r *Room) clearPause() {
@@ -1121,11 +1408,14 @@ func (r *Room) enterPodium() {
 }
 
 // currentStreak computes the player's trailing consecutive correct answers
-// across all completed questions in chronological CompletedOrder.
+// across all completed scored questions in chronological CompletedOrder.
 func (r *Room) currentStreak(p *PlayerState) int {
 	streak := 0
 	for i := len(r.CompletedOrder) - 1; i >= 0; i-- {
 		qIdx := r.CompletedOrder[i]
+		if r.isQuestionPractice(qIdx) {
+			continue
+		}
 		ans, ok := p.Answers[qIdx]
 		if !ok || !ans.Correct {
 			break
@@ -1145,7 +1435,14 @@ func (r *Room) recomputePlayerCompletedPoints(p *PlayerState) {
 		}
 		ans, ok := p.Answers[qIdx]
 		if !ok {
-			streak = 0
+			if !r.isQuestionPractice(qIdx) {
+				streak = 0
+			}
+			continue
+		}
+		if r.isQuestionPractice(qIdx) {
+			ans.Points = 0
+			p.Answers[qIdx] = ans
 			continue
 		}
 		if !ans.Correct {
@@ -1180,7 +1477,7 @@ func (r *Room) recomputeAllStats() {
 func (r *Room) recomputePlayerStats(p *PlayerState) {
 	total := 0
 	for qIdx, ans := range p.Answers {
-		if qIdx >= 0 && qIdx < len(r.QuestionStatuses) && r.QuestionStatuses[qIdx] == QuestionRevealed {
+		if qIdx >= 0 && qIdx < len(r.QuestionStatuses) && r.QuestionStatuses[qIdx] == QuestionRevealed && !r.isQuestionPractice(qIdx) {
 			total += ans.Points
 		}
 	}
@@ -1233,6 +1530,8 @@ func (r *Room) startQuestion(timer *time.Timer, forceReset bool) {
 		return
 	}
 	r.clearPause()
+	r.Reading = false
+	r.readingDuration = 0
 	q := r.Quiz.Questions[r.QIndex]
 	timeSec := q.TimeSec
 	if timeSec <= 0 {
@@ -1249,8 +1548,47 @@ func (r *Room) startQuestion(timer *time.Timer, forceReset bool) {
 	r.Phase = PhaseQuestionActive
 	r.recomputeAllStats()
 
+	stopTimer(timer)
+	dur := time.Duration(timeSec) * time.Second
+
+	if r.WaitForRead {
+		r.Reading = true
+		r.readingDuration = dur
+		r.QStart = time.Time{}
+		r.QDeadline = time.Time{}
+		r.broadcastStateSync()
+		return
+	}
+
 	r.QStart = time.Now().UTC()
-	r.QDeadline = r.QStart.Add(time.Duration(timeSec) * time.Second)
+	r.QDeadline = r.QStart.Add(dur)
+
+	if r.allConnectedAnswered() {
+		r.transitionToReveal()
+		return
+	}
+
+	timer.Reset(dur)
+	r.broadcastStateSync()
+}
+
+func (r *Room) beginQuestionTimer(timer *time.Timer) {
+	if r.Phase != PhaseQuestionActive || !r.Reading || r.QIndex < 0 || r.QIndex >= len(r.Quiz.Questions) {
+		return
+	}
+	dur := r.readingDuration
+	if dur <= 0 {
+		q := r.Quiz.Questions[r.QIndex]
+		timeSec := q.TimeSec
+		if timeSec <= 0 {
+			timeSec = 15
+		}
+		dur = time.Duration(timeSec) * time.Second
+	}
+	r.Reading = false
+	r.readingDuration = 0
+	r.QStart = time.Now().UTC()
+	r.QDeadline = r.QStart.Add(dur)
 	stopTimer(timer)
 
 	if r.allConnectedAnswered() {
@@ -1258,7 +1596,7 @@ func (r *Room) startQuestion(timer *time.Timer, forceReset bool) {
 		return
 	}
 
-	timer.Reset(time.Duration(timeSec) * time.Second)
+	timer.Reset(dur)
 	r.broadcastStateSync()
 }
 
@@ -1267,15 +1605,24 @@ func (r *Room) transitionToReveal() {
 		return
 	}
 	r.clearPause()
+	r.Reading = false
+	r.readingDuration = 0
 
 	// Snapshot pre-reveal ranks before adding this round's scores so RankDelta reflects this round's movement.
-	prevRanks := make(map[string]int, len(r.Players))
-	if len(r.CompletedOrder) > 0 {
-		for i, entry := range r.sortedLeaderboardRaw() {
-			prevRanks[entry.ID] = i + 1
+	if !r.isQuestionPractice(r.QIndex) {
+		prevRanks := make(map[string]int, len(r.Players))
+		for _, qIdx := range r.CompletedOrder {
+			if !r.isQuestionPractice(qIdx) {
+				for i, entry := range r.sortedLeaderboardRaw() {
+					prevRanks[entry.ID] = i + 1
+				}
+				break
+			}
 		}
+		r.prevRanks = prevRanks
+	} else {
+		r.prevRanks = make(map[string]int)
 	}
-	r.prevRanks = prevRanks
 
 	r.Phase = PhaseQuestionReveal
 	if r.QIndex >= 0 && r.QIndex < len(r.QuestionStatuses) {
@@ -1380,10 +1727,16 @@ func (r *Room) computeQuestionStats(qIdx int) *QuestionStats {
 }
 
 func (r *Room) computePodiumStats() *PodiumStats {
-	stats := &PodiumStats{
-		TotalQuestionsPlayed: len(r.CompletedOrder),
+	scoredPlayed := 0
+	for _, qIdx := range r.CompletedOrder {
+		if !r.isQuestionPractice(qIdx) {
+			scoredPlayed++
+		}
 	}
-	if len(r.CompletedOrder) == 0 || len(r.Players) == 0 {
+	stats := &PodiumStats{
+		TotalQuestionsPlayed: scoredPlayed,
+	}
+	if scoredPlayed == 0 || len(r.Players) == 0 {
 		return stats
 	}
 
@@ -1402,6 +1755,9 @@ func (r *Room) computePodiumStats() *PodiumStats {
 		var maxStreak int
 
 		for _, qIdx := range r.CompletedOrder {
+			if r.isQuestionPractice(qIdx) {
+				continue
+			}
 			ans, ok := p.Answers[qIdx]
 			if !ok {
 				curStreak = 0
@@ -1648,15 +2004,21 @@ type stateSyncWire struct {
 	Type            string            `json:"type"`
 	RoomCode        string            `json:"room_code"`
 	QuizTitle       string            `json:"quiz_title"`
+	QuizLang        string            `json:"quiz_lang,omitempty"`
 	ScoringMode     string            `json:"scoring_mode"`
 	Phase           Phase             `json:"phase"`
 	IsHost          bool              `json:"is_host"`
 	Locked          bool              `json:"locked,omitempty"`
 	Paused          bool              `json:"paused,omitempty"`
+	Reading         bool              `json:"reading,omitempty"`
+	WaitForRead     bool              `json:"wait_for_read,omitempty"`
+	PracticeCount   int               `json:"practice_count,omitempty"`
 	RemainingMs     int64             `json:"remaining_ms,omitempty"`
 	QuestionIndex   int               `json:"question_index"`
 	TotalQuestions  int               `json:"total_questions"`
 	CompletedCount  int               `json:"completed_count"`
+	ScoredTotal     int               `json:"scored_total,omitempty"`
+	ScoredCompleted int               `json:"scored_completed,omitempty"`
 	QuestionStatus  QuestionStatus    `json:"question_status,omitempty"`
 	Questions       []QuestionNavItem `json:"questions,omitempty"`
 	ServerNowUnixMs int64             `json:"server_now_unix_ms"`
@@ -1709,6 +2071,7 @@ func (r *Room) buildStateSyncSnapshot() stateSyncSnapshot {
 		pq := &PublicQuestion{
 			Index:            q.Index,
 			Type:             qType,
+			Practice:         q.Practice,
 			Prompt:           q.Prompt,
 			Options:          q.Options,
 			Tolerance:        q.Tolerance,
@@ -1803,6 +2166,7 @@ func (r *Room) buildQuestionSnapshot(idx int) (QuestionSnapshot, error) {
 		Index:        idx,
 		Total:        len(r.Quiz.Questions),
 		Type:         qType,
+		Practice:     q.Practice,
 		Prompt:       q.Prompt,
 		Options:      opts,
 		Tolerance:    q.Tolerance,
@@ -1844,6 +2208,7 @@ func (r *Room) hostQuestionNav() ([]QuestionNavItem, int) {
 		items = append(items, QuestionNavItem{
 			Index:         i,
 			Type:          qType,
+			Practice:      q.Practice,
 			Prompt:        q.Prompt,
 			Status:        st,
 			AnsweredCount: answeredCounts[i],
@@ -1862,19 +2227,39 @@ func (r *Room) sendStateSync(c *ClientConn) {
 	}
 }
 
+func (r *Room) scoredProgressCounts() (scoredTotal, scoredCompleted int) {
+	for i, q := range r.Quiz.Questions {
+		if q.Practice {
+			continue
+		}
+		scoredTotal++
+		if i < len(r.QuestionStatuses) && r.QuestionStatuses[i] == QuestionRevealed {
+			scoredCompleted++
+		}
+	}
+	return scoredTotal, scoredCompleted
+}
+
 func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot) bool {
+	scoredTotal, scoredCompleted := r.scoredProgressCounts()
 	wire := stateSyncWire{
 		Type:            "STATE_SYNC",
 		RoomCode:        r.Code,
 		QuizTitle:       r.Quiz.Title,
+		QuizLang:        r.Quiz.Lang,
 		ScoringMode:     r.Quiz.ScoringMode,
 		Phase:           r.Phase,
 		IsHost:          c.IsHost,
 		Locked:          r.Locked,
 		Paused:          r.Paused,
+		Reading:         r.Reading,
+		WaitForRead:     r.WaitForRead,
+		PracticeCount:   r.PracticeCount,
 		QuestionIndex:   r.QIndex,
 		TotalQuestions:  len(r.Quiz.Questions),
 		CompletedCount:  snap.completed,
+		ScoredTotal:     scoredTotal,
+		ScoredCompleted: scoredCompleted,
 		QuestionStatus:  snap.qStatus,
 		ServerNowUnixMs: snap.nowMs,
 		Players:         snap.playersJSON,
@@ -1897,7 +2282,9 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot)
 	}
 
 	if r.Phase == PhaseQuestionActive {
-		if r.Paused {
+		if r.Reading {
+			wire.RemainingMs = r.readingDuration.Milliseconds()
+		} else if r.Paused {
 			wire.RemainingMs = r.pausedRemaining.Milliseconds()
 		} else {
 			wire.EndsAtUnixMs = r.QDeadline.UnixMilli()
@@ -1912,6 +2299,7 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot)
 			lastChoice := -1
 			lastText := ""
 			lastDelta := 0
+			lastCorrect := false
 			revealedCurrent := r.Phase != PhaseQuestionActive &&
 				r.QIndex >= 0 && r.QIndex < len(r.QuestionStatuses) &&
 				r.QuestionStatuses[r.QIndex] == QuestionRevealed
@@ -1920,6 +2308,7 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot)
 				lastText = ans.Text
 				if revealedCurrent {
 					lastDelta = ans.Points
+					lastCorrect = ans.Correct
 				}
 			}
 			if r.Phase == PhaseQuestionActive {
@@ -1932,6 +2321,7 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot)
 				Score:       p.Score,
 				Streak:      p.Streak,
 				LastDelta:   lastDelta,
+				LastCorrect: lastCorrect,
 				Rank:        rank,
 				RankDelta:   rankDelta,
 				HasAnswered: hasAnswered,

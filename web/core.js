@@ -184,25 +184,72 @@ window.SheetQuiz = (() => {
     return ['A', 'B', 'C', 'D'][idx] || '?';
   }
 
+  const PLAYER_SESSIONS_KEY = 'sheetquiz_player_sessions';
+  const PLAYER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+  function readLocalPlayerSessions() {
+    try {
+      const raw = localStorage.getItem(PLAYER_SESSIONS_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      if (!parsed || typeof parsed !== 'object') return {};
+      const now = Date.now();
+      const cleaned = {};
+      for (const [code, entry] of Object.entries(parsed)) {
+        if (entry && entry.token && (!entry.savedAt || now - entry.savedAt < PLAYER_SESSION_TTL_MS)) {
+          cleaned[code] = entry;
+        }
+      }
+      return cleaned;
+    } catch (_) {
+      return {};
+    }
+  }
+
   function saveSession(data) {
     try {
       sessionStorage.setItem('sheetquiz_session', JSON.stringify(data));
     } catch (_) {}
-  }
-
-  function loadSession() {
-    try {
-      const raw = sessionStorage.getItem('sheetquiz_session');
-      return raw ? JSON.parse(raw) : null;
-    } catch (_) {
-      return null;
+    if (data && data.role === 'player' && data.room && data.token) {
+      try {
+        const all = readLocalPlayerSessions();
+        all[String(data.room).toUpperCase()] = { ...data, savedAt: Date.now() };
+        localStorage.setItem(PLAYER_SESSIONS_KEY, JSON.stringify(all));
+      } catch (_) {}
     }
   }
 
-  function clearSession() {
+  function loadSession(roomCode) {
+    let sess = null;
     try {
+      const raw = sessionStorage.getItem('sheetquiz_session');
+      sess = raw ? JSON.parse(raw) : null;
+    } catch (_) {}
+    if (sess && (!roomCode || (sess.room && sess.room.toUpperCase() === String(roomCode).toUpperCase()))) {
+      return sess;
+    }
+    if (roomCode) {
+      const all = readLocalPlayerSessions();
+      const key = String(roomCode).toUpperCase();
+      if (all[key]) return all[key];
+    }
+    return sess;
+  }
+
+  function clearSession(roomCode) {
+    let prev = null;
+    try {
+      const raw = sessionStorage.getItem('sheetquiz_session');
+      prev = raw ? JSON.parse(raw) : null;
       sessionStorage.removeItem('sheetquiz_session');
     } catch (_) {}
+    const targetRoom = roomCode || (prev && prev.role === 'player' ? prev.room : '');
+    if (targetRoom) {
+      try {
+        const all = readLocalPlayerSessions();
+        delete all[String(targetRoom).toUpperCase()];
+        localStorage.setItem(PLAYER_SESSIONS_KEY, JSON.stringify(all));
+      } catch (_) {}
+    }
   }
 
   function reconnectDelayWithJitter(currentDelay, maxDelay = 10000) {
@@ -359,6 +406,12 @@ window.SheetQuiz = (() => {
     document.documentElement.setAttribute('data-theme', valid || systemTheme());
   }
 
+  function isHolidaySeason(now = new Date()) {
+    const m = now.getMonth();
+    const d = now.getDate();
+    return m === 11 || (m === 0 && d <= 15);
+  }
+
   function applyStoredSeason() {
     let season = '';
     try {
@@ -372,7 +425,7 @@ window.SheetQuiz = (() => {
         const saved = localStorage.getItem('sheetquiz_season');
         if (saved === 'christmas' || saved === 'none') {
           season = saved;
-        } else if (new Date().getMonth() === 11) {
+        } else if (isHolidaySeason()) {
           season = 'christmas';
         }
       }
@@ -576,5 +629,6 @@ window.SheetQuiz = (() => {
     trapFocusInContainer,
     openImageLightbox,
     openShortcutsDialog,
+    isHolidaySeason,
   };
 })();

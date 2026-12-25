@@ -2577,3 +2577,133 @@ textarea {
     min-height: 44px;
   }
 }
+
+/* READING PHASE, PRACTICE WARM-UP, LOBBY CONFIG & DUPLICATE MERGE */
+.lobby-config-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.lobby-config-label {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.lobby-config-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.practice-pill {
+  border-color: var(--accent);
+  background: var(--badge-player-bg);
+  color: var(--badge-player-fg);
+}
+
+.reading-pill {
+  border-color: var(--gold);
+  background: var(--edition-bg);
+  color: var(--gold-fg);
+}
+
+.timer-fill.reading {
+  background: linear-gradient(90deg, var(--gold), var(--accent));
+  opacity: 0.82;
+}
+
+.player-reading-banner {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--edition-bg);
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  color: var(--edition-fg);
+  font-size: 0.9rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.player-practice-note {
+  margin: 8px 0 0;
+  font-size: 0.9rem;
+}
+
+.nav-q-practice {
+  font-size: 0.7rem;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--badge-player-bg);
+  color: var(--badge-player-fg);
+}
+
+.player-merge-btn {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-left: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.player-merge-btn:hover {
+  border-color: var(--gold);
+  color: var(--gold-fg);
+}
+
+.merge-target-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+
+.merge-target-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.merge-target-btn:hover {
+  border-color: var(--gold);
+}
+
+.merge-target-btn .dot.is-offline {
+  background: #64748b;
+}
+
+@media (max-width: 640px) {
+  .player-merge-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .lobby-config-chips .chip-pill {
+    min-height: 44px;
+  }
+}

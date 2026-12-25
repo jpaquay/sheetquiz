@@ -319,6 +319,7 @@ func buildAppHandler(
 	}
 	mux.Handle("POST /api/rooms", csrfOriginGuard(wsOrigins, rateLimitMiddleware(createLimiter, globalRateLimitMiddleware(globalCreateLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, pickerCfg, publicBaseURL)))))
 	mux.Handle("GET /api/rooms/{code}", rateLimitMiddleware(roomInfoLimiter, handleGetRoom(hub)))
+	mux.Handle("GET /api/rooms/{code}/session", rateLimitMiddleware(roomInfoLimiter, handleGetPlayerSession(hub, signer)))
 	mux.Handle("GET /api/rooms/{code}/qr", rateLimitMiddleware(qrLimiter, qr.Handler(hub, publicBaseURL)))
 	mux.Handle("GET /api/rooms/{code}/export.csv", rateLimitMiddleware(exportLimiter, globalRateLimitMiddleware(globalExportLimiter, handleExportRoomCSV(hub, signer))))
 	mux.Handle("POST /api/rooms/{code}/join", csrfOriginGuard(wsOrigins, rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer))))
@@ -632,6 +633,8 @@ type createRoomRequest struct {
 	Title             string `json:"title"`
 	ScoringMode       string `json:"scoring_mode"`
 	DefaultTimeSec    int    `json:"default_time_sec"`
+	WaitForRead       *bool  `json:"wait_for_read,omitempty"`
+	PracticeCount     int    `json:"practice_count,omitempty"`
 }
 
 func parseCreateRoomMultipart(w http.ResponseWriter, r *http.Request) (createRoomRequest, int, error) {
@@ -703,6 +706,16 @@ func parseCreateRoomMultipart(w http.ResponseWriter, r *http.Request) (createRoo
 	req.Lang = strings.TrimSpace(r.FormValue("lang"))
 	req.GoogleAccessToken = strings.TrimSpace(r.FormValue("google_access_token"))
 	req.Demo, _ = strconv.ParseBool(strings.TrimSpace(r.FormValue("demo")))
+	if rawWFR := strings.TrimSpace(r.FormValue("wait_for_read")); rawWFR != "" {
+		if b, err := strconv.ParseBool(rawWFR); err == nil {
+			req.WaitForRead = &b
+		}
+	}
+	if rawPC := strings.TrimSpace(r.FormValue("practice_count")); rawPC != "" {
+		if pc, err := strconv.Atoi(rawPC); err == nil {
+			req.PracticeCount = pc
+		}
+	}
 	return req, 0, nil
 }
 
@@ -850,6 +863,23 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 			return
 		}
 
+		var practicePtr *int
+		if req.PracticeCount > 0 {
+			pc := req.PracticeCount
+			if pc > 2 {
+				pc = 2
+			}
+			practicePtr = &pc
+		}
+		if req.WaitForRead != nil || practicePtr != nil {
+			_ = room.ConfigureRoom(r.Context(), req.WaitForRead, practicePtr, req.Lang)
+		}
+
+		questionCount := len(spec.Questions)
+		if info, err := room.Info(r.Context()); err == nil {
+			questionCount = info.QuestionCount
+		}
+
 		hostToken := signer.SignHost(room.Code)
 		auth.SetHostCookie(w, r, hostToken)
 
@@ -857,7 +887,7 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 			"room_code":      room.Code,
 			"host_token":     hostToken,
 			"title":          spec.Title,
-			"question_count": len(spec.Questions),
+			"question_count": questionCount,
 			"scoring_mode":   spec.ScoringMode,
 			"join_url":       qr.JoinURL(r, publicBaseURL, room.Code),
 		})
@@ -1008,6 +1038,46 @@ func handleExportRoomCSV(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 	}
 }
 
+func handleGetPlayerSession(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+		room, ok := hub.GetRoom(code)
+		if !ok {
+			writeError(w, http.StatusNotFound, "room not found")
+			return
+		}
+
+		cookie, err := r.Cookie(auth.PlayerCookieName)
+		if err != nil || strings.TrimSpace(cookie.Value) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"active": false})
+			return
+		}
+		role, playerID, ok := signer.Verify(cookie.Value, room.Code)
+		if !ok || role != auth.RolePlayer || playerID == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"active": false})
+			return
+		}
+
+		player, exists, err := room.PlayerSession(r.Context(), playerID)
+		if err != nil || !exists {
+			writeJSON(w, http.StatusOK, map[string]any{"active": false})
+			return
+		}
+
+		playerToken := signer.SignPlayer(room.Code, player.ID)
+		auth.SetPlayerCookie(w, r, playerToken)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"active":       true,
+			"room_code":    room.Code,
+			"player_id":    player.ID,
+			"name":         player.Name,
+			"score":        player.Score,
+			"connected":    player.Connected,
+			"player_token": playerToken,
+		})
+	}
+}
+
 func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
@@ -1028,7 +1098,14 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 		}
 		_ = rc.SetReadDeadline(time.Time{})
 
-		player, err := room.JoinPlayer(r.Context(), req.Name)
+		var cookiePlayerID string
+		if c, err := r.Cookie(auth.PlayerCookieName); err == nil {
+			if role, pid, ok := signer.Verify(c.Value, room.Code); ok && role == auth.RolePlayer {
+				cookiePlayerID = pid
+			}
+		}
+
+		player, reclaimed, err := room.JoinOrReclaimPlayer(r.Context(), req.Name, cookiePlayerID)
 		if err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, game.ErrRoomEnded) || errors.Is(err, game.ErrRoomClosed) || errors.Is(err, game.ErrRoomFull) || errors.Is(err, game.ErrRoomLocked) {
@@ -1041,11 +1118,16 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 		playerToken := signer.SignPlayer(room.Code, player.ID)
 		auth.SetPlayerCookie(w, r, playerToken)
 
-		writeJSON(w, http.StatusCreated, map[string]any{
+		status := http.StatusCreated
+		if reclaimed {
+			status = http.StatusOK
+		}
+		writeJSON(w, status, map[string]any{
 			"room_code":    room.Code,
 			"player_id":    player.ID,
 			"name":         player.Name,
 			"player_token": playerToken,
+			"reclaimed":    reclaimed,
 		})
 	}
 }
@@ -1056,8 +1138,8 @@ const (
 )
 
 var (
-	wsPingInterval = 30 * time.Second
-	wsPingTimeout  = 10 * time.Second
+	wsPingInterval = 20 * time.Second
+	wsPingTimeout  = 8 * time.Second
 )
 
 func isAllowedWSOrigin(r *http.Request, originPatterns []string) bool {

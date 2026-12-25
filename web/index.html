@@ -87,9 +87,9 @@
                 <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_view">Preview</a>
               </p>
               <p data-i18n="guide_tab1" data-i18n-html><strong>Tab 1: <code>Meta</code></strong> (Row 1 headers, Row 2 values)</p>
-              <code>title, default_time_sec, scoring_mode, webhook_url</code>
+              <code>title, default_time_sec, scoring_mode, lang, webhook_url</code>
               <p data-i18n="guide_tab2" data-i18n-html><strong>Tab 2: <code>Questions</code></strong> (Row 1 headers, Rows 2..N questions)</p>
-              <code>type, question, option_a, option_b, option_c, option_d, correct_option, correct_answer, tolerance, time_sec, image_url</code>
+              <code>type, practice, question, option_a, option_b, option_c, option_d, correct_option, correct_answer, tolerance, time_sec, image_url</code>
               <p class="muted small" data-i18n="guide_note" data-i18n-html>Leave <code>option_c</code> and <code>option_d</code> blank for True/False questions.</p>
             </div>
           </details>
@@ -195,6 +195,22 @@
     <div class="privacy-dialog-actions">
       <form method="dialog">
         <button type="submit" class="btn btn-primary btn-compact" autofocus data-i18n="privacy_close">Got it</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="merge-player-dialog" class="privacy-dialog merge-dialog" closedby="any" aria-labelledby="merge-dialog-title">
+    <div class="privacy-dialog-head">
+      <h2 id="merge-dialog-title" class="privacy-dialog-title" data-i18n="merge_dialog_title">Merge Duplicate Player</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn privacy-close-icon" id="merge-dialog-close-x" aria-label="Close">✕</button>
+      </form>
+    </div>
+    <p class="privacy-dialog-lead" id="merge-dialog-desc"></p>
+    <div class="merge-target-list" id="merge-target-list"></div>
+    <div class="privacy-dialog-actions">
+      <form method="dialog">
+        <button type="submit" class="btn btn-secondary btn-compact" data-i18n="merge_dialog_cancel">Cancel</button>
       </form>
     </div>
   </dialog>

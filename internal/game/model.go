@@ -29,17 +29,22 @@ const (
 
 // InboundMsg represents a WebSocket command received from a host or player connection.
 type InboundMsg struct {
-	PlayerID       string `json:"-"`
-	IsHost         bool   `json:"-"`
-	Type           string `json:"type"`
-	QuestionIndex  int    `json:"question_index"`
-	Choice         int    `json:"choice"`
-	Text           string `json:"text"`
-	Phase          Phase  `json:"phase"`
-	TargetPlayerID string `json:"target_player_id,omitempty"`
-	Locked         *bool  `json:"locked,omitempty"`
-	Seconds        int    `json:"seconds,omitempty"`
-	Correct        *bool  `json:"correct,omitempty"`
+	PlayerID              string `json:"-"`
+	IsHost                bool   `json:"-"`
+	Type                  string `json:"type"`
+	QuestionIndex         int    `json:"question_index"`
+	ExpectedQuestionIndex *int   `json:"expected_question_index,omitempty"`
+	Choice                int    `json:"choice"`
+	Text                  string `json:"text"`
+	Phase                 Phase  `json:"phase"`
+	TargetPlayerID        string `json:"target_player_id,omitempty"`
+	SourcePlayerID        string `json:"source_player_id,omitempty"`
+	Locked                *bool  `json:"locked,omitempty"`
+	Seconds               int    `json:"seconds,omitempty"`
+	Correct               *bool  `json:"correct,omitempty"`
+	WaitForRead           *bool  `json:"wait_for_read,omitempty"`
+	PracticeCount         *int   `json:"practice_count,omitempty"`
+	Lang                  string `json:"lang,omitempty"`
 }
 
 // RoundAnswer stores a player's immutable submission and earned points for one question.
@@ -56,6 +61,7 @@ type RoundAnswer struct {
 type QuestionNavItem struct {
 	Index         int            `json:"index"`
 	Type          string         `json:"type"`
+	Practice      bool           `json:"practice,omitempty"`
 	Prompt        string         `json:"prompt"`
 	Status        QuestionStatus `json:"status"`
 	AnsweredCount int            `json:"answered_count"`
@@ -107,6 +113,7 @@ type QuestionSnapshot struct {
 	Index         int
 	Total         int
 	Type          string
+	Practice      bool
 	Prompt        string
 	Options       []string
 	Tolerance     float64
@@ -119,19 +126,20 @@ type QuestionSnapshot struct {
 // PlayerState holds the server-authoritative state for a joined player.
 // When serialized in peer-visible lists, ID is replaced with the non-secret PublicID.
 type PlayerState struct {
-	ID            string              `json:"id"`
-	PublicID      string              `json:"-"`
-	Name          string              `json:"name"`
-	Score         int                 `json:"score"`
-	Streak        int                 `json:"streak"`
-	Connected     bool                `json:"connected"`
-	LastDelta     int                 `json:"last_delta"`
-	RankDelta     int                 `json:"rank_delta,omitempty"`
-	AnsweredRound int                 `json:"-"`
-	LastChoice    int                 `json:"-"`
-	LastText      string              `json:"-"`
-	LastCorrect   bool                `json:"-"`
-	Answers       map[int]RoundAnswer `json:"-"`
+	ID               string              `json:"id"`
+	PublicID         string              `json:"-"`
+	Name             string              `json:"name"`
+	Score            int                 `json:"score"`
+	Streak           int                 `json:"streak"`
+	Connected        bool                `json:"connected"`
+	HasEverConnected bool                `json:"-"`
+	LastDelta        int                 `json:"last_delta"`
+	RankDelta        int                 `json:"rank_delta,omitempty"`
+	AnsweredRound    int                 `json:"-"`
+	LastChoice       int                 `json:"-"`
+	LastText         string              `json:"-"`
+	LastCorrect      bool                `json:"-"`
+	Answers          map[int]RoundAnswer `json:"-"`
 }
 
 // OpenAnswerEntry represents a player's submitted open-ended answer shown during reveal.
@@ -147,6 +155,7 @@ type OpenAnswerEntry struct {
 type PublicQuestion struct {
 	Index            int      `json:"index"`
 	Type             string   `json:"type"`
+	Practice         bool     `json:"practice,omitempty"`
 	Prompt           string   `json:"prompt"`
 	Options          []string `json:"options,omitempty"`
 	Tolerance        float64  `json:"tolerance,omitempty"`
@@ -167,6 +176,7 @@ type PlayerSelfView struct {
 	Score       int    `json:"score"`
 	Streak      int    `json:"streak"`
 	LastDelta   int    `json:"last_delta"`
+	LastCorrect bool   `json:"last_correct,omitempty"`
 	Rank        int    `json:"rank"`
 	RankDelta   int    `json:"rank_delta,omitempty"`
 	HasAnswered bool   `json:"has_answered"`
@@ -179,15 +189,21 @@ type StateSyncMsg struct {
 	Type            string            `json:"type"`
 	RoomCode        string            `json:"room_code"`
 	QuizTitle       string            `json:"quiz_title"`
+	QuizLang        string            `json:"quiz_lang,omitempty"`
 	ScoringMode     string            `json:"scoring_mode"`
 	Phase           Phase             `json:"phase"`
 	IsHost          bool              `json:"is_host"`
 	Locked          bool              `json:"locked,omitempty"`
 	Paused          bool              `json:"paused,omitempty"`
+	Reading         bool              `json:"reading,omitempty"`
+	WaitForRead     bool              `json:"wait_for_read,omitempty"`
+	PracticeCount   int               `json:"practice_count,omitempty"`
 	RemainingMs     int64             `json:"remaining_ms,omitempty"`
 	QuestionIndex   int               `json:"question_index"`
 	TotalQuestions  int               `json:"total_questions"`
 	CompletedCount  int               `json:"completed_count"`
+	ScoredTotal     int               `json:"scored_total,omitempty"`
+	ScoredCompleted int               `json:"scored_completed,omitempty"`
 	QuestionStatus  QuestionStatus    `json:"question_status,omitempty"`
 	Questions       []QuestionNavItem `json:"questions,omitempty"`
 	ServerNowUnixMs int64             `json:"server_now_unix_ms"`

@@ -51,6 +51,7 @@ var (
 type QuizSpec struct {
 	SheetID        string
 	Title          string
+	Lang           string // "", "fr", or "en"
 	DefaultTimeSec int
 	ScoringMode    string // "speed" or "standard"
 	WebhookURL     string
@@ -62,6 +63,7 @@ type QuizSpec struct {
 type QuestionSpec struct {
 	Index            int      `json:"index"`
 	Type             string   `json:"type"` // "mcq", "text", or "number"
+	Practice         bool     `json:"practice,omitempty"`
 	Prompt           string   `json:"prompt"`
 	Options          []string `json:"options,omitempty"` // 2 to 4 options when Type == "mcq"
 	CorrectIndex     int      `json:"-"`                 // NEVER serialized to players during active round
@@ -73,6 +75,33 @@ type QuestionSpec struct {
 	TimeSec          int      `json:"time_sec"`
 	ImageURL         string   `json:"image_url,omitempty"`
 	ImageAlt         string   `json:"image_alt,omitempty"`
+}
+
+// NormalizeQuizLang normalizes an optional Meta lang value to "fr", "en", or "".
+func NormalizeQuizLang(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", nil
+	}
+	if v == "fr" || strings.HasPrefix(v, "fr-") || strings.HasPrefix(v, "fr_") || v == "french" || v == "français" || v == "francais" {
+		return "fr", nil
+	}
+	if v == "en" || strings.HasPrefix(v, "en-") || strings.HasPrefix(v, "en_") || v == "english" || v == "anglais" {
+		return "en", nil
+	}
+	return "", fmt.Errorf("Meta lang %q must be 'fr' or 'en'", raw)
+}
+
+func parsePracticeFlag(raw string) (bool, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "false", "0", "no", "non", "n":
+		return false, nil
+	case "true", "1", "yes", "oui", "y", "o":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid practice flag %q (expected true/false)", raw)
+	}
 }
 
 // ExtractSheetID extracts a Google Spreadsheet ID from a full URL or raw ID string.
@@ -288,6 +317,17 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			}
 			spec.WebhookURL = wh
 		}
+		rawLang := cell(row, headers, "lang")
+		if rawLang == "" {
+			rawLang = cell(row, headers, "language")
+		}
+		if rawLang != "" {
+			normLang, err := NormalizeQuizLang(rawLang)
+			if err != nil {
+				return nil, err
+			}
+			spec.Lang = normLang
+		}
 	}
 
 	if len(qRows) < 2 {
@@ -389,6 +429,21 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			pointsMult = v
 		}
 
+		rawPractice := cell(row, qHeaders, "practice")
+		if rawPractice == "" {
+			rawPractice = cell(row, qHeaders, "dry_run")
+		}
+		if rawPractice == "" {
+			rawPractice = cell(row, qHeaders, "warmup")
+		}
+		if rawPractice == "" {
+			rawPractice = cell(row, qHeaders, "essai")
+		}
+		isPractice, err := parsePracticeFlag(rawPractice)
+		if err != nil {
+			return nil, fmt.Errorf("row %d: %w", i+2, err)
+		}
+
 		switch rawType {
 		case QuestionTypeMCQ:
 			if len(indexedOpts) < 2 {
@@ -411,6 +466,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			spec.Questions = append(spec.Questions, QuestionSpec{
 				Index:            len(spec.Questions),
 				Type:             QuestionTypeMCQ,
+				Practice:         isPractice,
 				Prompt:           prompt,
 				Options:          opts,
 				CorrectIndex:     correctIdx,
@@ -462,6 +518,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			spec.Questions = append(spec.Questions, QuestionSpec{
 				Index:            len(spec.Questions),
 				Type:             rawType,
+				Practice:         isPractice,
 				Prompt:           prompt,
 				CorrectIndex:     -1,
 				AcceptedAnswers:  accepted,
@@ -568,6 +625,134 @@ func allASCIIDigits(s string) bool {
 	return true
 }
 
+// PracticeQuestionsForLang builds 0..2 unscored warm-up questions for players to test the UI.
+func PracticeQuestionsForLang(lang string, count int, hasOpenQuestions bool) []QuestionSpec {
+	if count <= 0 {
+		return nil
+	}
+	if count > 2 {
+		count = 2
+	}
+	isFR := strings.EqualFold(strings.TrimSpace(lang), "fr")
+
+	var out []QuestionSpec
+	if isFR {
+		out = append(out, QuestionSpec{
+			Type:         QuestionTypeMCQ,
+			Practice:     true,
+			Prompt:       "Échauffement (hors points) : Testez votre téléphone ! Appuyez sur « Vert ».",
+			Options:      []string{"Rouge", "Bleu", "Orange", "Vert"},
+			CorrectIndex: 3,
+			Explanation:  "Parfait ! Votre buzzer fonctionne — préparez-vous pour la vraie partie.",
+			TimeSec:      20,
+		})
+	} else {
+		out = append(out, QuestionSpec{
+			Type:         QuestionTypeMCQ,
+			Practice:     true,
+			Prompt:       "Warm-up (unscored): Test your buzzer! Tap \"Green\".",
+			Options:      []string{"Red", "Blue", "Orange", "Green"},
+			CorrectIndex: 3,
+			Explanation:  "Great! Your buzzer works — get ready for the real quiz.",
+			TimeSec:      20,
+		})
+	}
+
+	if count == 2 {
+		if hasOpenQuestions {
+			if isFR {
+				out = append(out, QuestionSpec{
+					Type:            QuestionTypeNumber,
+					Practice:        true,
+					Prompt:          "Échauffement (hors points) : Testez le clavier ! Combien font 1 + 1 ?",
+					CorrectIndex:    -1,
+					AcceptedAnswers: []string{"2"},
+					CorrectAnswer:   "2",
+					Tolerance:       0,
+					Explanation:     "Super ! Vous maîtrisez aussi les questions ouvertes.",
+					TimeSec:         25,
+				})
+			} else {
+				out = append(out, QuestionSpec{
+					Type:            QuestionTypeNumber,
+					Practice:        true,
+					Prompt:          "Warm-up (unscored): Try typing an answer! What is 1 + 1?",
+					CorrectIndex:    -1,
+					AcceptedAnswers: []string{"2"},
+					CorrectAnswer:   "2",
+					Tolerance:       0,
+					Explanation:     "Awesome! You are all set for open-ended questions too.",
+					TimeSec:         25,
+				})
+			}
+		} else {
+			if isFR {
+				out = append(out, QuestionSpec{
+					Type:         QuestionTypeMCQ,
+					Practice:     true,
+					Prompt:       "Échauffement (hors points) : Vrai ou Faux — Cette question compte-t-elle pour le classement final ?",
+					Options:      []string{"Vrai", "Faux"},
+					CorrectIndex: 1,
+					Explanation:  "Exact ! Les questions d'essai ne comptent jamais de points.",
+					TimeSec:      20,
+				})
+			} else {
+				out = append(out, QuestionSpec{
+					Type:         QuestionTypeMCQ,
+					Practice:     true,
+					Prompt:       "Warm-up (unscored): True or False — Do warm-up questions count toward the final podium?",
+					Options:      []string{"True", "False"},
+					CorrectIndex: 1,
+					Explanation:  "Exactly! Practice warm-ups never affect the leaderboard.",
+					TimeSec:      20,
+				})
+			}
+		}
+	}
+
+	return out
+}
+
+// WithPracticeQuestions returns a cloned QuizSpec with up to 2 unscored dry-run questions prepended.
+func WithPracticeQuestions(spec *QuizSpec, count int, lang string) *QuizSpec {
+	if spec == nil {
+		return nil
+	}
+	if count < 0 {
+		count = 0
+	}
+	if count > 2 {
+		count = 2
+	}
+	effectiveLang := strings.TrimSpace(lang)
+	if effectiveLang == "" {
+		effectiveLang = spec.Lang
+	}
+	if effectiveLang == "" {
+		effectiveLang = "en"
+	}
+
+	hasOpen := false
+	for _, q := range spec.Questions {
+		if q.Type == QuestionTypeText || q.Type == QuestionTypeNumber {
+			hasOpen = true
+			break
+		}
+	}
+
+	practice := PracticeQuestionsForLang(effectiveLang, count, hasOpen)
+	combined := make([]QuestionSpec, 0, len(practice)+len(spec.Questions))
+	combined = append(combined, practice...)
+	combined = append(combined, spec.Questions...)
+	for i := range combined {
+		combined[i].Index = i
+	}
+
+	cloned := *spec
+	cloned.Questions = combined
+	return &cloned
+}
+
 // DemoQuiz returns a built-in quiz for immediate local and cluster testing.
 func DemoQuiz() *QuizSpec {
 	return DemoQuizForLang("en")
@@ -579,6 +764,7 @@ func DemoQuizForLang(lang string) *QuizSpec {
 		return &QuizSpec{
 			SheetID:        "demo-fr",
 			Title:          "Quizz de culture générale (Démo)",
+			Lang:           "fr",
 			DefaultTimeSec: 15,
 			ScoringMode:    "speed",
 			Questions: []QuestionSpec{
@@ -631,6 +817,7 @@ func DemoQuizForLang(lang string) *QuizSpec {
 	return &QuizSpec{
 		SheetID:        "demo-en",
 		Title:          "General Knowledge Quiz (Demo)",
+		Lang:           "en",
 		DefaultTimeSec: 15,
 		ScoringMode:    "speed",
 		Questions: []QuestionSpec{

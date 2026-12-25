@@ -1769,3 +1769,246 @@ func BenchmarkAnswerBurst200Players(b *testing.B) {
 		}
 	}
 }
+
+func drainStateSync(t *testing.T, ch <-chan []byte, pred func(StateSyncMsg) bool) StateSyncMsg {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case raw := <-ch:
+			var env struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(raw, &env) != nil || env.Type != "STATE_SYNC" {
+				continue
+			}
+			var msg StateSyncMsg
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				t.Fatalf("unmarshal STATE_SYNC: %v", err)
+			}
+			if pred == nil || pred(msg) {
+				return msg
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for matching STATE_SYNC")
+			return StateSyncMsg{}
+		}
+	}
+}
+
+func TestWaitForReadAndPracticeQuestions(t *testing.T) {
+	quiz := &sheets.QuizSpec{
+		SheetID:        "test-practice",
+		Title:          "Family Quiz",
+		Lang:           "fr",
+		DefaultTimeSec: 15,
+		ScoringMode:    "standard",
+		Questions: []sheets.QuestionSpec{
+			{
+				Index:        0,
+				Type:         sheets.QuestionTypeMCQ,
+				Practice:     true,
+				Prompt:       "Question d'essai",
+				Options:      []string{"A", "B"},
+				CorrectIndex: 0,
+				TimeSec:      15,
+			},
+			{
+				Index:        1,
+				Type:         sheets.QuestionTypeMCQ,
+				Practice:     false,
+				Prompt:       "Vraie question",
+				Options:      []string{"C", "D"},
+				CorrectIndex: 1,
+				TimeSec:      15,
+			},
+		},
+	}
+
+	ctx := context.Background()
+	hub := NewHub(30*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(quiz)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	if err := room.SetWaitForRead(true); err != nil {
+		t.Fatalf("SetWaitForRead: %v", err)
+	}
+
+	p1, err := room.JoinPlayer(ctx, "Manon")
+	if err != nil {
+		t.Fatalf("JoinPlayer: %v", err)
+	}
+	hostConn := &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	p1Conn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(hostConn)
+	room.Register(p1Conn)
+	drainStateSync(t, hostConn.SendCh, nil)
+	drainStateSync(t, p1Conn.SendCh, nil)
+
+	// Start Q0 (practice + wait_for_read => Reading: true)
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
+	readingSync := drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool {
+		return m.Phase == PhaseQuestionActive && m.Reading
+	})
+	if readingSync.ScoredTotal != 1 || readingSync.ScoredCompleted != 0 || readingSync.QuizLang != "fr" {
+		t.Fatalf("unexpected readingSync fields: %+v", readingSync)
+	}
+
+	// Player answers during Reading => rejected with Reason "reading"
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 0})
+	var gotReadingErr bool
+	deadline := time.After(2 * time.Second)
+	for !gotReadingErr {
+		select {
+		case raw := <-p1Conn.SendCh:
+			var ack AnswerAckMsg
+			if json.Unmarshal(raw, &ack) == nil && ack.Type == "ANSWER_ACK" && !ack.Accepted && ack.Reason == "reading" {
+				gotReadingErr = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for reading ANSWER_ACK error")
+		}
+	}
+
+	// Wrong ExpectedQuestionIndex should NOT unlock timer
+	wrongIdx := 1
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_START_TIMER", ExpectedQuestionIndex: &wrongIdx})
+	// Next HOST_START_TIMER with ExpectedQuestionIndex == 0 still unlocks Reading (WaitForRead stayed true).
+	rightIdx := 0
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_START_TIMER", ExpectedQuestionIndex: &rightIdx})
+	activeSync := drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool {
+		return m.Phase == PhaseQuestionActive && m.QuestionIndex == 0 && !m.Reading
+	})
+	if !activeSync.WaitForRead {
+		t.Fatal("expected WaitForRead to be true on activeSync")
+	}
+	if activeSync.Question == nil || !activeSync.Question.Practice {
+		t.Fatalf("expected active Q0 to be marked Practice: %+v", activeSync.Question)
+	}
+
+	// Correct answer on Practice question awards 0 pts and keeps streak 0, auto-advances to Reveal
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 0})
+	_ = drainStateSync(t, p1Conn.SendCh, func(m StateSyncMsg) bool {
+		return m.Phase == PhaseQuestionReveal && m.Self != nil && m.Self.LastCorrect
+	})
+	revealHost := drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool {
+		return m.Phase == PhaseQuestionReveal
+	})
+	if len(revealHost.Players) != 1 || revealHost.Players[0].Score != 0 || revealHost.Players[0].Streak != 0 {
+		t.Fatalf("practice answer should not award points or streak: %+v", revealHost.Players)
+	}
+
+	// HOST_NEXT from practice reveal skips PhaseLeaderboard directly to Q1 (Reading: true)
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
+	q1Reading := drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool {
+		return m.Phase == PhaseQuestionActive && m.QuestionIndex == 1 && m.Reading
+	})
+	q1Idx := 1
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_START_TIMER", ExpectedQuestionIndex: &q1Idx})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool {
+		return m.Phase == PhaseQuestionActive && m.QuestionIndex == 1 && !m.Reading
+	})
+	_ = q1Reading
+
+	// Answer Q1 (scored) correctly => score > 0, streak 1, PodiumStats reflects only 1 scored question
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 1, Choice: 1})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool {
+		return m.Phase == PhaseQuestionReveal && m.QuestionIndex == 1
+	})
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_PHASE", Phase: PhasePodium})
+	podium := drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool {
+		return m.Phase == PhasePodium
+	})
+	if len(podium.Leaderboard) != 1 || podium.Leaderboard[0].Score != 1000 || podium.Leaderboard[0].Streak != 1 {
+		t.Fatalf("expected 1000 pts and streak 1 on scored Q1, got %+v", podium.Leaderboard)
+	}
+	if podium.PodiumStats == nil || podium.PodiumStats.TotalQuestionsPlayed != 1 || podium.PodiumStats.AvgAccuracyPct != 100 {
+		t.Fatalf("expected PodiumStats TotalQuestionsPlayed=1 AvgAccuracyPct=100 (excluding practice), got %+v", podium.PodiumStats)
+	}
+}
+
+func TestReclaimOfflineSeatAndHostMerge(t *testing.T) {
+	quiz := &sheets.QuizSpec{
+		SheetID:        "test-reclaim",
+		Title:          "Reclaim Quiz",
+		DefaultTimeSec: 20,
+		ScoringMode:    "standard",
+		Questions: []sheets.QuestionSpec{
+			{Index: 0, Type: sheets.QuestionTypeMCQ, Prompt: "Q1", Options: []string{"A", "B"}, CorrectIndex: 0, TimeSec: 20},
+			{Index: 1, Type: sheets.QuestionTypeMCQ, Prompt: "Q2", Options: []string{"A", "B"}, CorrectIndex: 1, TimeSec: 20},
+		},
+	}
+	ctx := context.Background()
+	hub := NewHub(30*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(quiz)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	p1, _, err := room.JoinOrReclaimPlayer(ctx, "Mamie", "")
+	if err != nil {
+		t.Fatalf("JoinOrReclaimPlayer: %v", err)
+	}
+	hostConn := &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	p1Conn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(hostConn)
+	room.Register(p1Conn)
+
+	// Start Q0, Mamie answers correctly, then disconnects and room locks.
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool { return m.Phase == PhaseQuestionActive })
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 0})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool { return m.Phase == PhaseQuestionReveal })
+
+	room.Unregister(p1Conn)
+	locked := true
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_LOCK", Locked: &locked})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool { return m.Locked })
+
+	// Offline nickname reclaim works even while room is locked and preserves ID & score.
+	reclaimed, isReclaimed, err := room.JoinOrReclaimPlayer(ctx, "mamie", "")
+	if err != nil || !isReclaimed || reclaimed.ID != p1.ID || reclaimed.Score != 1000 {
+		t.Fatalf("offline nickname reclaim failed: player=%+v reclaimed=%v err=%v", reclaimed, isReclaimed, err)
+	}
+	// Cookie token silent reclaim (empty name) also works while locked.
+	reclaimedCookie, isCookieReclaimed, err := room.JoinOrReclaimPlayer(ctx, "", p1.ID)
+	if err != nil || !isCookieReclaimed || reclaimedCookie.ID != p1.ID {
+		t.Fatalf("cookie reclaim failed: player=%+v reclaimed=%v err=%v", reclaimedCookie, isCookieReclaimed, err)
+	}
+
+	// Host duplicate merge: Mamie connects, a duplicate "Mamie #2" joins (after unlock), answers Q1, and host merges Mamie #2 -> Mamie.
+	unlocked := false
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_LOCK", Locked: &unlocked})
+	p1Reconn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(p1Reconn)
+	p2, _, err := room.JoinOrReclaimPlayer(ctx, "Mamie #2", "")
+	if err != nil {
+		t.Fatalf("Join duplicate: %v", err)
+	}
+	p2Conn := &ClientConn{ID: p2.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
+	room.Register(p2Conn)
+
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool { return m.Phase == PhaseLeaderboard })
+	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool { return m.Phase == PhaseQuestionActive && m.QuestionIndex == 1 })
+	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 1, Choice: 0})
+	room.SendInbound(InboundMsg{PlayerID: p2.ID, Type: "PLAYER_ANSWER", QuestionIndex: 1, Choice: 1})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool { return m.Phase == PhaseQuestionReveal && m.QuestionIndex == 1 })
+
+	room.SendInbound(InboundMsg{
+		IsHost:         true,
+		Type:           "HOST_MERGE_PLAYER",
+		SourcePlayerID: p2.ID,
+		TargetPlayerID: p1.ID,
+	})
+	mergedSync := drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool {
+		return len(m.Players) == 1 && m.Players[0].Score == 2100
+	})
+	if mergedSync.Players[0].Name != "Mamie" || (mergedSync.Players[0].ID != p1.ID && mergedSync.Players[0].ID != p1.PublicID) || mergedSync.Players[0].Streak != 2 {
+		t.Fatalf("expected merged score 2100 & streak 2 on Mamie (%q / %q), got %+v", p1.ID, p1.PublicID, mergedSync.Players)
+	}
+}

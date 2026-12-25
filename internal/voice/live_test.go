@@ -937,3 +937,125 @@ func TestVoiceSanitizeUnicodeBypassOriginBeforeRoomGlobalCapRateLimitAndClose(t 
 		t.Fatal("Service.Close() did not close active voice WS connection")
 	}
 }
+
+func TestVoiceFrenchAccentLockGenderOptionsAndUpstreamRotation(t *testing.T) {
+	if got := speechLanguageCode("fr"); got != "fr-FR" {
+		t.Fatalf("speechLanguageCode(fr) = %q, want fr-FR", got)
+	}
+	if got := speechLanguageCode("en"); got != "en-US" {
+		t.Fatalf("speechLanguageCode(en) = %q, want en-US", got)
+	}
+	if prompt := SystemInstructionForVoice("fr", "Aoede"); !strings.Contains(prompt, "animatrice") || !strings.Contains(prompt, "fr-FR") || !strings.Contains(prompt, "<quiz_content>") {
+		t.Fatalf("unexpected female FR prompt: %q", prompt)
+	}
+	if prompt := SystemInstructionForVoice("fr", "Puck"); !strings.Contains(prompt, "animateur") || !strings.Contains(prompt, "fr-FR") {
+		t.Fatalf("unexpected male FR prompt: %q", prompt)
+	}
+
+	mcq := game.QuestionSnapshot{
+		Index:   0,
+		Total:   3,
+		Type:    sheets.QuestionTypeMCQ,
+		Prompt:  "Où vit Manon ?",
+		Options: []string{"Bruxelles", "Anvers", "Gand", "Liège"},
+	}
+	withoutOpts := BuildQuestionScriptWithOptions(mcq, "fr", false)
+	if strings.Contains(withoutOpts, "Bruxelles") || !strings.Contains(withoutOpts, "Où vit Manon") {
+		t.Fatalf("BuildQuestionScriptWithOptions(false) should omit options: %q", withoutOpts)
+	}
+	practiceScript := BuildQuestionScriptWithOptions(game.QuestionSnapshot{
+		Index:    0,
+		Total:    4,
+		Type:     sheets.QuestionTypeMCQ,
+		Practice: true,
+		Prompt:   "Question d'essai",
+		Options:  []string{"Oui", "Non"},
+	}, "fr", true)
+	if !strings.Contains(practiceScript, "hors points") || !strings.Contains(practiceScript, "Option A : Oui") {
+		t.Fatalf("expected FR practice phrasing + options in script: %q", practiceScript)
+	}
+
+	// Verify upstream setup JSON includes speechConfig.languageCode = "fr-FR" and temperature = 0.8,
+	// and bridge rotates upstream WS connection after maxTurnsPerUpstreamConn (6) turns.
+	var setupCount int
+	var gotLangCode string
+	var gotTemp float64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "done")
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		_, setupBytes, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		setupCount++
+		var payload struct {
+			Setup struct {
+				GenerationConfig struct {
+					Temperature  float64 `json:"temperature"`
+					SpeechConfig struct {
+						LanguageCode string `json:"languageCode"`
+					} `json:"speechConfig"`
+				} `json:"generationConfig"`
+			} `json:"setup"`
+		}
+		if err := json.Unmarshal(setupBytes, &payload); err == nil {
+			gotLangCode = payload.Setup.GenerationConfig.SpeechConfig.LanguageCode
+			gotTemp = payload.Setup.GenerationConfig.Temperature
+		}
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"setupComplete":{}}`))
+		for {
+			_, _, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"serverContent":{"turnComplete":true}}`))
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := Config{
+		APIKey:   "test-key",
+		Endpoint: "ws" + strings.TrimPrefix(upstream.URL, "http"),
+		Model:    DefaultModel,
+		Voice:    "Puck",
+	}
+	ctrlCh := make(chan outFrame, 32)
+	audioCh := make(chan outFrame, 32)
+	writerDone := make(chan struct{})
+	defer close(writerDone)
+	b := newUpstreamBridge(cfg, ctrlCh, audioCh, writerDone)
+	defer b.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for i := 0; i < maxTurnsPerUpstreamConn+1; i++ {
+		if err := b.Speak(ctx, "fr", "Puck", "Bonjour", 0, int64(i+1)); err != nil {
+			t.Fatalf("Speak turn %d: %v", i, err)
+		}
+		var sawDone bool
+		for !sawDone {
+			select {
+			case frame := <-ctrlCh:
+				if strings.Contains(string(frame.data), `"TURN_COMPLETE"`) {
+					sawDone = true
+				}
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for TURN_COMPLETE on turn %d", i)
+			}
+		}
+	}
+	if setupCount != 2 {
+		t.Fatalf("upstream setupCount = %d after %d turns, want 2 (rotation every %d turns)", setupCount, maxTurnsPerUpstreamConn+1, maxTurnsPerUpstreamConn)
+	}
+	if gotLangCode != "fr-FR" {
+		t.Fatalf("setup speechConfig.languageCode = %q, want fr-FR", gotLangCode)
+	}
+	if gotTemp != 0.8 {
+		t.Fatalf("setup generationConfig.temperature = %v, want 0.8", gotTemp)
+	}
+}

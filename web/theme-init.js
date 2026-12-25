@@ -18,8 +18,11 @@
       const savedSeason = localStorage.getItem('sheetquiz_season');
       if (savedSeason === 'christmas' || savedSeason === 'none') {
         season = savedSeason;
-      } else if (new Date().getMonth() === 11) {
-        season = 'christmas';
+      } else {
+        const now = new Date();
+        if (now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() <= 15)) {
+          season = 'christmas';
+        }
       }
     }
     if (season === 'christmas') {

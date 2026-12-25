@@ -95,6 +95,9 @@
         via: new URLSearchParams(window.location.search).has('room') ? 'qr_link' : 'code',
         lang: i18n.getLang(),
       });
+      if (data.reclaimed) {
+        SQ.toast(t('reclaimed_welcome', { name: data.name }));
+      }
       startPlayerMode(data.room_code, data.player_token, data.name);
     } catch (_) {
       playerError.textContent = t('err_network_join');
@@ -140,7 +143,7 @@
         isKicked = true;
         cancelAnimationFrame(timerRaf);
         clearTimeout(reconnectTimer);
-        SQ.clearSession();
+        SQ.clearSession(roomCode);
         roomCode = '';
         wsConnState = 'offline';
         try { socket.close(); } catch (_) {}
@@ -196,6 +199,7 @@
           localLockedChoice = -1;
           localLockedText = '';
           const reasonMap = {
+            reading: 'answer_rejected_reading',
             paused: 'answer_rejected_paused',
             deadline_passed: 'answer_rejected_late',
             already_answered: 'answer_rejected_duplicate',
@@ -377,6 +381,21 @@
     const fill = document.getElementById('player-timer-fill');
     const secEl = document.getElementById('player-timer-sec');
 
+    if (s.reading) {
+      if (fill) {
+        fill.style.transform = 'scaleX(1)';
+        fill.classList.remove('urgent', 'paused');
+        fill.classList.add('reading');
+      }
+      if (secEl) {
+        secEl.textContent = `🔊 ${t('player_reading_pill')}`;
+        secEl.classList.remove('urgent', 'paused');
+      }
+      return;
+    }
+
+    if (fill) fill.classList.remove('reading');
+
     if (s.paused) {
       const rem = Math.max(0, s.remaining_ms || 0);
       const ratio = Math.max(0, Math.min(1, rem / totalMs));
@@ -428,12 +447,17 @@
     if (pausedBanner) {
       pausedBanner.classList.toggle('hidden', !s.paused);
     }
+    const readingBanner = document.getElementById('player-reading-banner');
+    if (readingBanner) {
+      readingBanner.classList.toggle('hidden', !s.reading);
+    }
+    const inputDisabled = Boolean(s.paused || s.reading);
     const openInput = document.getElementById('player-open-input');
     const openBtn = document.querySelector('#player-open-form button[type="submit"]');
-    if (openInput) openInput.disabled = Boolean(s.paused);
-    if (openBtn) openBtn.disabled = Boolean(s.paused);
+    if (openInput) openInput.disabled = inputDisabled;
+    if (openBtn) openBtn.disabled = inputDisabled;
     playerView.querySelectorAll('.pad-btn').forEach((btn) => {
-      btn.disabled = Boolean(s.paused);
+      btn.disabled = inputDisabled;
     });
     startPlayerTimer(s);
     return true;
@@ -493,14 +517,20 @@
       const imgHTML = safeImg
         ? `<div class="question-media"><button type="button" class="question-img-btn" id="player-question-img-btn" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="player-question-img" id="player-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" referrerpolicy="no-referrer" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="player-img-fallback">${SQ.esc(t('image_load_error'))}</p></div>`
         : '';
+      const practicePill = q.practice
+        ? `<span class="pill practice-pill">🎯 ${SQ.esc(t('practice_badge'))}</span>`
+        : '';
       const multBadge = q.points_multiplier && q.points_multiplier !== 1
         ? `<span class="pill multiplier-pill">${SQ.esc(t('points_multiplier_badge', { mult: q.points_multiplier }))}</span>`
         : '';
       const pausedPill = `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="player-paused-pill">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
+      const readingBanner = `<div class="player-reading-banner ${s.reading ? '' : 'hidden'}" id="player-reading-banner" role="status">🔊 ${SQ.esc(t('player_reading_banner'))}</div>`;
+      const inputDisabled = Boolean(s.paused || s.reading);
       const timerHeader = `
         <div class="host-header">
           <div class="host-header-actions">
             <span class="pill">Q${s.question_index + 1} / ${s.total_questions}</span>
+            ${practicePill}
             ${multBadge}
             ${pausedPill}
           </div>
@@ -510,6 +540,7 @@
           </div>
         </div>
         <div class="timer-track"><div class="timer-fill" id="player-timer-fill"></div></div>
+        ${readingBanner}
       `;
 
       if (locked) {
@@ -549,15 +580,15 @@
             ${tol}
             <form id="player-open-form" class="stack player-open-form">
               <label class="field">
-                <input id="player-open-input" type="text" inputmode="${inputMode}" enterkeyhint="send" maxlength="120" placeholder="${SQ.esc(t('open_placeholder'))}" autocomplete="off" ${s.paused ? 'disabled' : ''} required>
+                <input id="player-open-input" type="text" inputmode="${inputMode}" enterkeyhint="send" maxlength="120" placeholder="${SQ.esc(t('open_placeholder'))}" autocomplete="off" ${inputDisabled ? 'disabled' : ''} required>
               </label>
-              <button type="submit" class="btn btn-accent" ${s.paused ? 'disabled' : ''}>${SQ.esc(t('send_answer_btn'))}</button>
+              <button type="submit" class="btn btn-accent" ${inputDisabled ? 'disabled' : ''}>${SQ.esc(t('send_answer_btn'))}</button>
             </form>
           </div>
         `;
       } else {
         const buttons = (q.options || []).map((opt, idx) => `
-          <button type="button" class="pad-btn opt-${idx}" data-choice="${idx}" ${s.paused ? 'disabled' : ''}>
+          <button type="button" class="pad-btn opt-${idx}" data-choice="${idx}" ${inputDisabled ? 'disabled' : ''}>
             <span class="pad-badge">${SQ.shapeSVG(idx)}<span>${SQ.optionLetter(idx)}</span></span>
             <span class="pad-text">${SQ.esc(opt)}</span>
           </button>
@@ -574,10 +605,14 @@
       }
     } else if (s.phase === 'QUESTION_REVEAL') {
       const q = s.question;
-      const won = self.last_delta > 0;
-      const cls = won ? 'good' : 'bad';
-      const title = won ? t('correct_bang', { delta: self.last_delta }) : (self.has_answered ? t('incorrect') : t('times_up'));
-      const streakText = self.streak > 1 ? `<p class="pill streak-pill">🔥 ${SQ.esc(t('streak_row', { n: self.streak }))}</p>` : '';
+      const isPractice = Boolean(q && q.practice);
+      const won = isPractice ? Boolean(self.last_correct) : self.last_delta > 0;
+      const cls = isPractice ? (won ? 'good' : '') : (won ? 'good' : 'bad');
+      const title = isPractice
+        ? (won ? t('practice_correct') : t('practice_done'))
+        : (won ? t('correct_bang', { delta: self.last_delta }) : (self.has_answered ? t('incorrect') : t('times_up')));
+      const streakText = !isPractice && self.streak > 1 ? `<p class="pill streak-pill">🔥 ${SQ.esc(t('streak_row', { n: self.streak }))}</p>` : '';
+      const practicePill = isPractice ? `<div class="card-badge accent">🎯 ${SQ.esc(t('practice_badge'))}</div>` : '';
       const correctTxt = correctAnswerText(q);
       const ansLine = correctTxt
         ? `<p class="player-ans-correct">✓ ${SQ.esc(t('correct_answer_is', { ans: correctTxt }))}</p>`
@@ -597,12 +632,17 @@
         ? `<div class="player-context-box"><p class="player-context-prompt">${SQ.esc(q.prompt)}</p>${ansLine}${yourAnsLine}${explanationLine}</div>`
         : `${ansLine}${explanationLine}`;
 
+      const scoreFooter = isPractice
+        ? `<p class="muted player-practice-note">${SQ.esc(t('practice_no_points'))}</p>`
+        : `<p class="player-reveal-score">${SQ.esc(t('total_score'))} <strong>${SQ.esc(t('pts', { n: self.score }))}</strong>${self.rank ? ` &middot; ${SQ.esc(t('rank_hash', { rank: self.rank }))}` : ''} ${rankDeltaBadgeHTML(self.rank_delta)}</p>`;
+
       body = `
         <div class="status-banner ${cls}">
+          ${practicePill}
           <h2>${SQ.esc(title)}</h2>
           ${promptRecap}
           ${streakText}
-          <p class="player-reveal-score">${SQ.esc(t('total_score'))} <strong>${SQ.esc(t('pts', { n: self.score }))}</strong>${self.rank ? ` &middot; ${SQ.esc(t('rank_hash', { rank: self.rank }))}` : ''} ${rankDeltaBadgeHTML(self.rank_delta)}</p>
+          ${scoreFooter}
         </div>
       `;
     } else if (s.phase === 'LEADERBOARD') {
@@ -666,7 +706,7 @@
     const leaveBtn = document.getElementById('player-leave-btn');
     if (leaveBtn) {
       leaveBtn.addEventListener('click', () => {
-        SQ.clearSession();
+        SQ.clearSession(roomCode);
         roomCode = '';
         if (ws) ws.close();
         window.location.href = './';
@@ -719,20 +759,45 @@
     }
   });
 
+  window.addEventListener('beforeunload', (e) => {
+    if (roomCode && playerState && playerState.phase !== 'PODIUM' && !isKicked) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
   const params = new URLSearchParams(window.location.search);
   const urlRoom = (params.get('room') || '').trim().toUpperCase();
-  const saved = SQ.loadSession();
+  const saved = SQ.loadSession(urlRoom);
 
-  if (urlRoom) {
-    if (saved && saved.role === 'player' && saved.room === urlRoom && saved.token) {
-      startPlayerMode(saved.room, saved.token, saved.name);
-    } else {
+  async function initPlayerBoot() {
+    if (urlRoom) {
+      if (saved && saved.role === 'player' && saved.room === urlRoom && saved.token) {
+        startPlayerMode(saved.room, saved.token, saved.name);
+        return;
+      }
+      try {
+        const resp = await fetch(SQ.apiUrl(`api/rooms/${encodeURIComponent(urlRoom)}/session`), { cache: 'no-store' });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.active && data.player_token) {
+            SQ.toast(t('reclaimed_welcome', { name: data.name }));
+            startPlayerMode(data.room_code, data.player_token, data.name);
+            return;
+          }
+        }
+      } catch (_) {}
       codeInput.value = urlRoom;
       if (hostCard) hostCard.classList.add('hidden');
       previewRoom(urlRoom);
       setTimeout(() => nameInput.focus(), 50);
+      return;
     }
-  } else if (saved && saved.role === 'player' && saved.room && saved.token && window.location.hash !== '#host') {
-    startPlayerMode(saved.room, saved.token, saved.name);
+
+    if (saved && saved.role === 'player' && saved.room && saved.token && window.location.hash !== '#host') {
+      startPlayerMode(saved.room, saved.token, saved.name);
+    }
   }
+
+  initPlayerBoot();
 })();

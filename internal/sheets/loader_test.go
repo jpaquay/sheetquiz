@@ -706,3 +706,49 @@ func TestNormalizeImageURL(t *testing.T) {
 		})
 	}
 }
+
+func TestMetaLangPracticeColumnAndWarmupGeneration(t *testing.T) {
+	metaCSV := "title,default_time_sec,scoring_mode,lang\nQuiz Famille,20,speed,fr-FR\n"
+	qCSV := "type,question,option_a,option_b,option_c,option_d,correct_option,correct_answer,tolerance,time_sec,image_url,practice\n" +
+		"mcq,Question essai ?,Oui,Non,,,A,,,,,true\n" +
+		"mcq,Capitale ?,Lyon,Paris,Marseille,Lille,B,,,,,false\n" +
+		"text,Prénom ?,,,,,,Jean,,,,oui\n"
+
+	spec, err := ParseCSV("sheet-1", strings.NewReader(metaCSV), strings.NewReader(qCSV))
+	if err != nil {
+		t.Fatalf("ParseCSV valid lang+practice: %v", err)
+	}
+	if spec.Lang != "fr" {
+		t.Fatalf("spec.Lang = %q, want fr", spec.Lang)
+	}
+	if len(spec.Questions) != 3 {
+		t.Fatalf("len(Questions) = %d, want 3", len(spec.Questions))
+	}
+	if !spec.Questions[0].Practice || spec.Questions[1].Practice || !spec.Questions[2].Practice {
+		t.Fatalf("unexpected Practice flags: [%v, %v, %v]", spec.Questions[0].Practice, spec.Questions[1].Practice, spec.Questions[2].Practice)
+	}
+
+	// Invalid Meta.lang
+	if _, err := ParseCSV("sheet-1", strings.NewReader("title,lang\nTest,klingon\n"), strings.NewReader("type,question,option_a,option_b,correct_option\nmcq,Q,A,B,A\n")); err == nil {
+		t.Fatal("expected error for unsupported Meta.lang")
+	}
+	// Invalid Questions.practice
+	if _, err := ParseCSV("sheet-1", strings.NewReader("title,lang\nTest,en\n"), strings.NewReader("type,question,option_a,option_b,correct_option,practice\nmcq,Q,A,B,A,maybe\n")); err == nil {
+		t.Fatal("expected error for invalid Questions.practice")
+	}
+
+	// PracticeQuestionsForLang & WithPracticeQuestions
+	frPractice := PracticeQuestionsForLang("fr", 2, true)
+	if len(frPractice) != 2 || !frPractice[0].Practice || !frPractice[1].Practice {
+		t.Fatalf("unexpected PracticeQuestionsForLang: %+v", frPractice)
+	}
+	base := DemoQuizForLang("en")
+	origLen := len(base.Questions)
+	withP := WithPracticeQuestions(base, 2, "en")
+	if len(base.Questions) != origLen {
+		t.Fatalf("WithPracticeQuestions mutated base slice len: %d vs %d", len(base.Questions), origLen)
+	}
+	if len(withP.Questions) != origLen+2 || !withP.Questions[0].Practice || !withP.Questions[1].Practice || withP.Questions[2].Practice {
+		t.Fatalf("WithPracticeQuestions order/practice flags invalid: len=%d", len(withP.Questions))
+	}
+}
