@@ -765,7 +765,7 @@ func TestAPIHealthzWSOriginBeforeRoomCSPAndClientIPHardening(t *testing.T) {
 		t.Fatal("GET /api/healthz tiny response should not be gzipped")
 	}
 
-	// 2. CSP omits ws: and style-src 'unsafe-inline' on HTTPS without Picker, and includes form-action 'self' and upgrade-insecure-requests.
+	// 2. CSP omits ws: on HTTPS, splits style-src-elem (zero 'unsafe-inline') + style-src-attr 'unsafe-inline', and includes form-action 'self' and upgrade-insecure-requests.
 	csp := hResp.Header.Get("Content-Security-Policy")
 	if !strings.Contains(csp, "form-action 'self'") {
 		t.Fatalf("CSP missing form-action 'self': %q", csp)
@@ -776,8 +776,14 @@ func TestAPIHealthzWSOriginBeforeRoomCSPAndClientIPHardening(t *testing.T) {
 	if strings.Contains(csp, " ws:") {
 		t.Fatalf("HTTPS CSP should not allow insecure ws:: %q", csp)
 	}
-	if strings.Contains(csp, "style-src 'self' 'unsafe-inline'") {
-		t.Fatalf("non-picker CSP should not include style-src 'unsafe-inline': %q", csp)
+	if !strings.Contains(csp, "style-src-elem 'self' https://fonts.googleapis.com;") {
+		t.Fatalf("CSP missing hardened style-src-elem: %q", csp)
+	}
+	if !strings.Contains(csp, "style-src-attr 'unsafe-inline';") {
+		t.Fatalf("CSP missing style-src-attr 'unsafe-inline': %q", csp)
+	}
+	if strings.Contains(csp, "style-src ") {
+		t.Fatalf("CSP should use Level 3 style-src-elem/style-src-attr instead of legacy style-src: %q", csp)
 	}
 	if localCSP := buildContentSecurityPolicy(false, false, true); !strings.Contains(localCSP, "connect-src 'self' wss: ws:") {
 		t.Fatalf("local HTTP CSP missing ws:: %q", localCSP)

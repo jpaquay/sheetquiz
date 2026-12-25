@@ -162,6 +162,15 @@ test("evaluateSecurityHeaders requires Permissions-Policy and strict CSP directi
   const inlineRes = evaluateSecurityHeaders(new Headers(unsafeInline), true).find((r) => r.id === "header.csp");
   assert.equal(inlineRes.ok, false);
   assert.match(inlineRes.detail, /'unsafe-inline'/);
+
+  const unsafeStyleElem = {
+    ...STRICT_HEADERS,
+    "Content-Security-Policy":
+      "default-src 'self'; script-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+  };
+  const styleElemRes = evaluateSecurityHeaders(new Headers(unsafeStyleElem), true).find((r) => r.id === "header.csp");
+  assert.equal(styleElemRes.ok, false);
+  assert.match(styleElemRes.detail, /style-src-elem/);
 });
 
 test("auditLiveSite auto-detects IAP mode and passes all checks", async () => {

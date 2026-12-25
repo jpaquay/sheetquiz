@@ -529,6 +529,7 @@
     playerView.classList.add('hidden');
     hostView.classList.remove('hidden');
     navRoot.classList.remove('hidden');
+    navRoot.inert = false;
     if (voice) {
       voice.setRoom(roomCode, hostToken);
       voice.init();
@@ -826,6 +827,7 @@
     if (drawer) {
       drawer.classList.toggle('open', navOpen);
       drawer.setAttribute('aria-hidden', navOpen ? 'false' : 'true');
+      drawer.inert = !navOpen;
     }
     if (backdrop) {
       backdrop.classList.toggle('open', navOpen);
@@ -869,7 +871,7 @@
         <span class="nav-tab-count" id="nav-tab-count"></span>
       </button>
       <div class="host-nav-backdrop" id="host-nav-backdrop"></div>
-      <aside class="host-nav-drawer" id="host-nav-drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="host-nav-title">
+      <aside class="host-nav-drawer" id="host-nav-drawer" role="dialog" aria-modal="true" aria-hidden="true" inert aria-labelledby="host-nav-title">
         <div class="host-nav-head">
           <div>
             <div class="card-badge" id="host-nav-progress-badge"></div>
@@ -892,10 +894,12 @@
   function renderNavDrawer() {
     if (!hostState || hostView.classList.contains('hidden')) {
       navRoot.classList.add('hidden');
+      navRoot.inert = true;
       document.body.classList.remove('host-nav-docked');
       return;
     }
     navRoot.classList.remove('hidden');
+    navRoot.inert = false;
     ensureNavShell();
     setNavOpen(navOpen, { skipFocus: true });
 

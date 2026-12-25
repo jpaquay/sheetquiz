@@ -257,4 +257,83 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     i18n.setLang('en');
     assert.equal(i18n.t('kicked_title'), 'Removed from Room');
   });
+
+  it('hidden-but-focusable regression check: closed drawers and hidden containers cannot be focused via Tab', () => {
+    const html = readWeb('index.html');
+    const hostJs = readWeb('host.js');
+    const playerJs = readWeb('player.js');
+    const coreJs = readWeb('core.js');
+    const css = readWeb('styles.css');
+
+    assert.match(
+      html,
+      /<div\b[^>]*id="host-nav-root"[^>]*class="[^"]*\bhidden\b[^"]*"[^>]*\binert\b/,
+      'index.html #host-nav-root must carry inert while hidden'
+    );
+    assert.match(
+      hostJs,
+      /<aside\b[^>]*id="host-nav-drawer"[^>]*\baria-hidden="true"[^>]*\binert\b/,
+      'host.js must render #host-nav-drawer with aria-hidden="true" and inert when closed'
+    );
+    assert.match(
+      hostJs,
+      /drawer\.inert\s*=\s*!navOpen/,
+      'host.js setNavOpen() must sync drawer.inert = !navOpen'
+    );
+    assert.match(
+      hostJs,
+      /navRoot\.inert\s*=\s*true/,
+      'host.js renderNavDrawer() must set navRoot.inert = true when hiding navRoot'
+    );
+    assert.match(
+      css,
+      /\.hidden\s*\{[^}]*display:\s*none\s*!important;/s,
+      'styles.css .hidden must use display: none !important'
+    );
+    assert.match(
+      css,
+      /\.host-nav-drawer\s*\{[^}]*visibility:\s*hidden;/s,
+      'styles.css .host-nav-drawer must set visibility: hidden when closed'
+    );
+    assert.match(
+      css,
+      /\.host-nav-drawer\.open\s*\{[^}]*visibility:\s*visible;/s,
+      'styles.css .host-nav-drawer.open must restore visibility: visible'
+    );
+    assert.match(
+      css,
+      /\.host-nav-backdrop\s*\{[^}]*visibility:\s*hidden;/s,
+      'styles.css .host-nav-backdrop must set visibility: hidden when closed'
+    );
+
+    // Ensure no aria-hidden="true" block in HTML/JS templates contains interactive elements without inert/hidden.
+    const interactiveTagRe = /<(?:a\b[^>]*href=|button\b|input\b|select\b|textarea\b)/i;
+    for (const [fname, src] of [
+      ['index.html', html],
+      ['host.js', hostJs],
+      ['player.js', playerJs],
+      ['core.js', coreJs],
+    ]) {
+      const ariaHiddenOpeners = [...src.matchAll(/<([a-z0-9-]+)\b([^>]*\baria-hidden="true"[^>]*)>/gi)];
+      for (const m of ariaHiddenOpeners) {
+        const tag = m[1].toLowerCase();
+        const attrs = m[2];
+        if (tag === 'svg' || tag === 'span' || tag === 'div' || tag === 'i') {
+          const closeTag = `</${tag}>`;
+          const start = m.index + m[0].length;
+          const end = src.indexOf(closeTag, start);
+          if (end !== -1 && !/\binert\b/.test(attrs) && !/\bhidden\b/.test(attrs)) {
+            const inner = src.slice(start, end);
+            assert.equal(
+              interactiveTagRe.test(inner),
+              false,
+              `${fname} has interactive control inside non-inert aria-hidden="true" <${tag}>`
+            );
+          }
+        } else if (tag === 'aside') {
+          assert.ok(/\binert\b/.test(attrs), `${fname} aria-hidden="true" <aside> must have inert`);
+        }
+      }
+    }
+  });
 });

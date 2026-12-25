@@ -1427,9 +1427,9 @@ func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool, allowInsec
 		scriptSrc += " https://apis.google.com https://accounts.google.com"
 	}
 
-	styleSrc := "'self'"
+	styleSrcElem := "'self' https://fonts.googleapis.com"
 	if pickerEnabled {
-		styleSrc += " 'unsafe-inline' https://accounts.google.com"
+		styleSrcElem += " https://accounts.google.com"
 	}
 
 	imgSrc := "'self' https:"
@@ -1449,7 +1449,8 @@ func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool, allowInsec
 	}
 
 	csp := "default-src 'self'; script-src " + scriptSrc +
-		"; style-src " + styleSrc +
+		"; style-src-elem " + styleSrcElem +
+		"; style-src-attr 'unsafe-inline'" +
 		"; img-src " + imgSrc +
 		"; media-src 'self' blob:; connect-src " + connectSrc +
 		"; font-src 'self' data:"

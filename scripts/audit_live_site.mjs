@@ -265,6 +265,10 @@ export function evaluateSecurityHeaders(headers, isHttps = true) {
         .join(", ");
       problems.push(`insecure script-src (${bad})`);
     }
+    const styleElemTokens = directives.get("style-src-elem");
+    if (styleElemTokens && hasToken(styleElemTokens, "'unsafe-inline'")) {
+      problems.push("insecure style-src-elem ('unsafe-inline')");
+    }
     if (!hasToken(directives.get("object-src"), "'none'")) {
       problems.push("missing object-src 'none'");
     }

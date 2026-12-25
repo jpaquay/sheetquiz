@@ -815,19 +815,24 @@ func TestGooglePickerConfigAuthMeCreateRoomAndCSP(t *testing.T) {
 		t.Fatalf("expected no picker_api_key leaked to unauthenticated IAP caller")
 	}
 
-	// 4. Picker CSP emits required script, connect, style, and frame origins.
+	// 4. Picker CSP emits required script, connect, style-src-elem (no 'unsafe-inline'), style-src-attr, and frame origins.
 	pickerCSP := buildContentSecurityPolicy(true, true)
 	for _, wantCSP := range []string{
 		"https://apis.google.com",
 		"https://accounts.google.com",
 		"https://docs.google.com",
 		"https://www.googleapis.com",
+		"style-src-elem 'self' https://fonts.googleapis.com https://accounts.google.com;",
+		"style-src-attr 'unsafe-inline';",
 		"frame-src 'self' https://docs.google.com https://accounts.google.com;",
 		"https://www.googletagmanager.com",
 	} {
 		if !strings.Contains(pickerCSP, wantCSP) {
 			t.Fatalf("picker CSP missing %q: %q", wantCSP, pickerCSP)
 		}
+	}
+	if strings.Contains(pickerCSP, "style-src-elem 'self' https://fonts.googleapis.com https://accounts.google.com 'unsafe-inline'") || strings.Contains(pickerCSP, "style-src ") {
+		t.Fatalf("picker CSP must not allow 'unsafe-inline' in style-src-elem: %q", pickerCSP)
 	}
 
 	// 5. LoadFromURLWithOAuthAndBase sends Bearer token and maps 401 -> ErrOAuthTokenExpired.

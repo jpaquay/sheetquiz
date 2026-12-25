@@ -1554,13 +1554,16 @@ html[data-season="christmas"] .edition-pill {
   background: rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(3px);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.2s ease, visibility 0.2s step-end;
 }
 
 .host-nav-backdrop.open {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
+  transition: opacity 0.2s ease, visibility 0s;
 }
 
 .host-nav-drawer {
@@ -1578,12 +1581,15 @@ html[data-season="christmas"] .edition-pill {
   border-left: 1px solid var(--border);
   box-shadow: -14px 0 40px rgba(0, 0, 0, 0.45);
   transform: translateX(102%);
-  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  visibility: hidden;
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0.22s step-end;
   overscroll-behavior: contain;
 }
 
 .host-nav-drawer.open {
   transform: translateX(0);
+  visibility: visible;
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s;
 }
 
 @media (min-width: 1100px) {
