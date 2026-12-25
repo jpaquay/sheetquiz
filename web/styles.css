@@ -398,40 +398,59 @@ html[data-season="christmas"] .edition-pill {
 
 .site-footer p {
   margin: 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
 }
 
-.site-footer .footer-link {
-  color: var(--link-fg);
-  font-weight: 700;
-  text-decoration: none;
-  border-bottom: 1px dotted currentColor;
-  padding-bottom: 1px;
+.footer-sep {
+  opacity: 0.45;
 }
 
-.site-footer .footer-link:hover {
-  border-bottom-style: solid;
+.footer-consent-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
 }
 
+.footer-consent-wrap.hidden {
+  display: none;
+}
+
+.footer-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.site-footer .footer-link,
 .footer-consent-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 0.32rem;
   appearance: none;
   background: none;
   border: none;
-  border-bottom: 1px dotted currentColor;
-  padding: 0 0 1px;
+  padding: 0;
   font: inherit;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--muted);
+  text-decoration: none;
   cursor: pointer;
+  transition: color 0.15s ease;
 }
 
+.site-footer .footer-link:hover,
 .footer-consent-btn:hover {
-  color: var(--link-fg);
-  border-bottom-style: solid;
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
+.site-footer .footer-link:focus-visible,
 .footer-consent-btn:focus-visible {
   outline: 2px solid var(--link-fg);
   outline-offset: 2px;
