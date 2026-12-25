@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for SheetQuiz (multi-arch static Go binary)
 ARG TARGETARCH=amd64
-FROM --platform=${BUILDPLATFORM:-linux/amd64} golang:1.24-alpine AS builder
+FROM --platform=${BUILDPLATFORM:-linux/amd64} golang:1.26-alpine AS builder
 ARG TARGETARCH=amd64
 
 RUN apk add --no-cache ca-certificates tzdata
