@@ -509,6 +509,11 @@ html[data-season="christmas"] .edition-pill {
     min-height: 44px;
   }
 
+  .starter-btn {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+
   .field input {
     min-height: 48px;
   }
@@ -702,10 +707,31 @@ html[data-season="christmas"] .edition-pill {
 
 .field-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.starter-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.starter-btn {
+  padding: 5px 10px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border-radius: 9px;
+  line-height: 1.2;
+  text-decoration: none;
+}
+
+.starter-btn:hover {
+  border-color: var(--link-fg);
+  color: var(--link-fg);
 }
 
 .inline-link {
@@ -754,6 +780,7 @@ html[data-season="christmas"] .edition-pill {
   font-weight: 700;
   cursor: pointer;
   color: #fff;
+  text-decoration: none;
   touch-action: manipulation;
   transition: transform 0.08s ease, background-color 0.15s ease, opacity 0.15s ease;
 }
@@ -800,6 +827,10 @@ html[data-season="christmas"] .edition-pill {
   color: var(--text);
   border: 1px solid var(--border);
 }
+.btn-secondary:hover:not(:disabled) {
+  border-color: var(--link-fg);
+  color: var(--link-fg);
+}
 
 .btn-accent {
   background: var(--accent);
@@ -835,7 +866,15 @@ html[data-season="christmas"] .edition-pill {
 }
 
 .guide-template {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
   margin: 0 0 10px;
+}
+
+.guide-template-item {
+  white-space: nowrap;
 }
 
 .guide-body code {

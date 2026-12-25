@@ -62,7 +62,10 @@
             <div class="field">
               <div class="field-head">
                 <label for="sheet-url-input" data-i18n="sheet_url_label">Google Sheet URL or ID</label>
-                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="starter_sheet_link">Copy starter sheet ↗</a>
+                <div class="starter-links" role="group" aria-label="Starter templates (FR / EN)">
+                  <a class="btn btn-secondary starter-btn" id="starter-sheet-fr-btn" href="https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/copy" target="_blank" rel="noopener noreferrer" data-i18n="starter_sheet_fr_btn">Copier le modèle FR ↗</a>
+                  <a class="btn btn-secondary starter-btn" id="starter-sheet-en-btn" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="starter_sheet_en_btn">Copy EN template ↗</a>
+                </div>
               </div>
               <input id="sheet-url-input" type="text" data-i18n-placeholder="sheet_url_placeholder" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off">
             </div>
@@ -80,12 +83,18 @@
           <details class="guide" id="host-guide">
             <summary data-i18n="guide_summary">Google Sheet Format Guide (Meta &amp; Questions tabs)</summary>
             <div class="guide-body">
-              <p class="guide-template">
+              <div class="guide-template">
                 <span data-i18n="guide_template_prefix">Fastest start:</span>
-                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_copy">Make a copy of the starter Google Sheet</a>
+                <span class="guide-template-item">
+                  <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/copy" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_fr_copy">Copier le modèle FR</a>
+                  (<a class="inline-link" href="https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/edit?usp=sharing" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_view">Preview</a>)
+                </span>
                 &middot;
-                <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_view">Preview</a>
-              </p>
+                <span class="guide-template-item">
+                  <a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_en_copy">Copy EN template</a>
+                  (<a class="inline-link" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing" target="_blank" rel="noopener noreferrer" data-i18n="guide_template_view">Preview</a>)
+                </span>
+              </div>
               <p data-i18n="guide_tab1" data-i18n-html><strong>Tab 1: <code>Meta</code></strong> (Row 1 headers, Row 2 values)</p>
               <code>title, default_time_sec, scoring_mode, lang, webhook_url</code>
               <p data-i18n="guide_tab2" data-i18n-html><strong>Tab 2: <code>Questions</code></strong> (Row 1 headers, Rows 2..N questions)</p>

@@ -351,4 +351,41 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
       }
     }
   });
+
+  it('starter template buttons expose separate FR and EN Google Sheet copy and preview links', () => {
+    const html = readWeb('index.html');
+    const i18nSrc = readWeb('i18n.js');
+    const frId = '1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0';
+    const enId = '1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y';
+
+    assert.match(
+      html,
+      new RegExp(`<a\\b[^>]*id="starter-sheet-fr-btn"[^>]*href="https://docs\\.google\\.com/spreadsheets/d/${frId}/copy"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-i18n="starter_sheet_fr_btn"`),
+      'index.html must expose #starter-sheet-fr-btn pointing to FR /copy URL'
+    );
+    assert.match(
+      html,
+      new RegExp(`<a\\b[^>]*id="starter-sheet-en-btn"[^>]*href="https://docs\\.google\\.com/spreadsheets/d/${enId}/copy"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-i18n="starter_sheet_en_btn"`),
+      'index.html must expose #starter-sheet-en-btn pointing to EN /copy URL'
+    );
+    const guideMatch = html.match(/<details\b[^>]*id="host-guide"[\s\S]*?<\/details>/);
+    assert.ok(guideMatch, 'index.html must contain #host-guide');
+    const guideHtml = guideMatch[0];
+    for (const [label, url] of [
+      ['FR copy', `https://docs.google.com/spreadsheets/d/${frId}/copy`],
+      ['FR preview', `https://docs.google.com/spreadsheets/d/${frId}/edit?usp=sharing`],
+      ['EN copy', `https://docs.google.com/spreadsheets/d/${enId}/copy`],
+      ['EN preview', `https://docs.google.com/spreadsheets/d/${enId}/edit?usp=sharing`],
+    ]) {
+      assert.ok(guideHtml.includes(`href="${url}"`), `#host-guide must include ${label} link (${url})`);
+    }
+
+    const enMatch = i18nSrc.match(/en:\s*\{([\s\S]*?)\n\s*\},\s*\n\s*fr:/);
+    const frMatch = i18nSrc.match(/fr:\s*\{([\s\S]*?)\n\s*\},?\s*\n\s*\}/);
+    assert.ok(enMatch && frMatch, 'Expected both en and fr dictionaries in i18n.js');
+    for (const key of ['starter_sheet_fr_btn', 'starter_sheet_en_btn', 'guide_template_fr_copy', 'guide_template_en_copy']) {
+      assert.match(enMatch[1], new RegExp(`^\\s*${key}:`, 'm'), `i18n en missing ${key}`);
+      assert.match(frMatch[1], new RegExp(`^\\s*${key}:`, 'm'), `i18n fr missing ${key}`);
+    }
+  });
 });

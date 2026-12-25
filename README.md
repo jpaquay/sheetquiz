@@ -11,7 +11,7 @@
 
 **SheetQuiz** is a lean, single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded zero-build frontend, zero-auth Google Sheets CSV + least-privilege Drive Picker (`drive.file`) or OAuth ingestion, a deterministic per-room WebSocket actor state machine, QR-code player onboarding, and optional **Gemini Live** 24kHz PCM AI voice narration.
 
-> 🚀 **Live Demo:** [quiz.netdev.be](https://quiz.netdev.be) · 📋 **Starter Sheet:** [Make a copy](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([preview](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing))
+> 🚀 **Live Demo:** [quiz.netdev.be](https://quiz.netdev.be) · 📋 **Starter Templates:** [Copier le modèle FR](https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/copy) ([aperçu](https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/edit?usp=sharing)) · [Copy EN template](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([preview](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing))
 
 ---
 
@@ -29,7 +29,7 @@
 
 ## ⚡ First Quiz in 30 Seconds
 
-1. **[Make a copy of the Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy)** ([view sample](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)) with pre-formatted `Meta` and `Questions` tabs.
+1. Make a copy of a starter Google Sheet with pre-formatted `Meta` and `Questions` tabs (`Meta.lang` + 2 unscored dry-run warm-ups): **[Copier le modèle FR](https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/copy)** ([aperçu](https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/edit?usp=sharing)) or **[Copy EN template](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy)** ([preview](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)).
 2. Edit your questions (`mcq`, `text`, or `number`) and set **Share → Anyone with the link (Viewer)** — or keep the Sheet private and use **Browse Google Drive** (`drive.file` Picker) or server-side Google OAuth.
 3. Open **[quiz.netdev.be](https://quiz.netdev.be)** (or your self-hosted instance), paste the Sheet URL or pick it from Drive, and click **Launch Quiz Lobby** — or click **Try Demo Quiz** to test immediately.
 
@@ -127,9 +127,9 @@ Create a Google Sheet with two tabs (`Meta` and `Questions`):
   - `image_url`: Optional `https://` image URL displayed with the question (automatically normalizes Google Drive `/file/d/...`, `/open`, `/uc`, `/thumbnail`, and `drive.usercontent.google.com` links, GCS `gs://` & `storage.cloud.google.com` URLs while preserving signed `storage.googleapis.com` URLs, Dropbox `/s/` & `/scl/fi/` share links, and `=IMAGE(...)` formulas).
   - `practice`: Optional `true`/`false` (`1`/`0`, `yes`/`oui`) flag marking the question as an unscored warm-up / dry-run item excluded from points, streaks, and podium statistics.
 
-Start from the [Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([view](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)), or import one of the language-specific starter packs (each preloaded with **2 unscored dry-run warm-up questions**, `Meta.lang`, and `mcq`/`text`/`number` examples):
-- **English starter**: 2-tab workbook [`docs/sheetquiz-template-en.xlsx`](./docs/sheetquiz-template-en.xlsx) (one-step `File → Import` in Google Sheets), or CSVs [`docs/sample-meta-en.csv`](./docs/sample-meta-en.csv) & [`docs/sample-questions-en.csv`](./docs/sample-questions-en.csv) (also synced with [`docs/sample-meta.csv`](./docs/sample-meta.csv) & [`docs/sample-questions.csv`](./docs/sample-questions.csv)).
-- **French starter (`lang=fr`)**: 2-tab workbook [`docs/sheetquiz-template-fr.xlsx`](./docs/sheetquiz-template-fr.xlsx) (one-step `Fichier → Importer` in Google Sheets), or CSVs [`docs/sample-meta-fr.csv`](./docs/sample-meta-fr.csv) & [`docs/sample-questions-fr.csv`](./docs/sample-questions-fr.csv).
+Start from a ready-to-copy Google Sheet or import one of the language-specific starter packs (each preloaded with **2 unscored dry-run warm-up questions**, `Meta.lang`, and `mcq`/`text`/`number` examples):
+- **French starter (`lang=fr`)**: [Copier le modèle FR](https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/copy) ([aperçu](https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/edit?usp=sharing)), 2-tab workbook [`docs/sheetquiz-template-fr.xlsx`](./docs/sheetquiz-template-fr.xlsx) (one-step `Fichier → Importer` in Google Sheets), or CSVs [`docs/sample-meta-fr.csv`](./docs/sample-meta-fr.csv) & [`docs/sample-questions-fr.csv`](./docs/sample-questions-fr.csv).
+- **English starter (`lang=en`)**: [Copy EN template](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([preview](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)), 2-tab workbook [`docs/sheetquiz-template-en.xlsx`](./docs/sheetquiz-template-en.xlsx) (one-step `File → Import` in Google Sheets), or CSVs [`docs/sample-meta-en.csv`](./docs/sample-meta-en.csv) & [`docs/sample-questions-en.csv`](./docs/sample-questions-en.csv) (also synced with [`docs/sample-meta.csv`](./docs/sample-meta.csv) & [`docs/sample-questions.csv`](./docs/sample-questions.csv)).
 
 ---
 
