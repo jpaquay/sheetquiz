@@ -56,8 +56,8 @@
           <div class="card-badge" data-i18n="host_badge">Host Projector</div>
           <h2 id="host-card-title" data-i18n="host_title">Launch a Quiz Room</h2>
           <p class="muted" id="host-desc" data-i18n="host_desc" data-i18n-html>Share your Google Sheet as <strong>Anyone with the link can view</strong> and paste its URL or ID below.</p>
-          <div id="host-auth-box" class="host-auth-box hidden"></div>
-          <div id="host-signin-compact" class="host-signin-compact hidden"></div>
+          <div id="host-auth-box" class="host-auth-box hidden" hidden inert></div>
+          <div id="host-signin-compact" class="host-signin-compact hidden" hidden inert></div>
           <form id="host-create-form" class="stack">
             <div class="field">
               <div class="field-head">
@@ -66,9 +66,9 @@
               </div>
               <input id="sheet-url-input" type="text" data-i18n-placeholder="sheet_url_placeholder" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off">
             </div>
-            <div id="drive-picker-row" class="drive-picker-row hidden">
-              <button type="button" class="btn btn-secondary btn-compact" id="drive-picker-btn" data-i18n="drive_picker_btn">📂 Browse Google Drive</button>
-              <span id="drive-picker-status" class="drive-picker-status hidden"></span>
+            <div id="drive-picker-row" class="drive-picker-row hidden" hidden inert>
+              <button type="button" class="btn btn-secondary btn-compact" id="drive-picker-btn" data-i18n="drive_picker_btn" disabled>📂 Browse Google Drive</button>
+              <span id="drive-picker-status" class="drive-picker-status hidden" hidden inert></span>
             </div>
             <div class="btn-row">
               <button type="submit" class="btn btn-primary" id="launch-btn" data-i18n="launch_btn">Launch Quiz Lobby</button>
@@ -114,17 +114,17 @@
         </article>
       </div>
 
-      <div id="guest-join-toggle-wrap" class="guest-join-toggle hidden">
+      <div id="guest-join-toggle-wrap" class="guest-join-toggle hidden" hidden inert>
         <span class="muted small" data-i18n="guest_join_toggle">Joining a room as a player instead?</span>
         <button type="button" class="btn btn-secondary btn-compact" id="toggle-guest-join-btn" data-i18n="guest_join_btn">Enter room code</button>
       </div>
     </section>
 
     <!-- HOST PROJECTOR VIEW -->
-    <section id="view-host" class="view hidden"></section>
+    <section id="view-host" class="view hidden" hidden inert></section>
 
     <!-- PLAYER MOBILE CONTROLLER VIEW -->
-    <section id="view-player" class="view hidden"></section>
+    <section id="view-player" class="view hidden" hidden inert></section>
     <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   </main>
 

@@ -111,9 +111,9 @@
     playerToken = token || '';
     playerName = name || '';
     SQ.saveSession({ role: 'player', room: roomCode, token: playerToken, name: playerName });
-    landingView.classList.add('hidden');
-    hostView.classList.add('hidden');
-    playerView.classList.remove('hidden');
+    SQ.setVisible(landingView, false);
+    SQ.setVisible(hostView, false);
+    SQ.setVisible(playerView, true);
     connectWS();
   }
 

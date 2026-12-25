@@ -271,6 +271,21 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
       'index.html #host-nav-root must carry inert while hidden'
     );
     assert.match(
+      html,
+      /<div\b[^>]*id="drive-picker-row"[^>]*class="[^"]*\bhidden\b[^"]*"[^>]*\bhidden\b[^>]*\binert\b/,
+      'index.html #drive-picker-row must carry hidden and inert until picker is configured'
+    );
+    assert.match(
+      html,
+      /<button\b[^>]*id="drive-picker-btn"[^>]*\bdisabled\b/,
+      'index.html #drive-picker-btn must start disabled while hidden'
+    );
+    assert.match(
+      hostJs,
+      /SQ\.setVisible\(drivePickerRow,\s*show\)/,
+      'host.js syncDrivePickerUI() must toggle hidden & inert on #drive-picker-row'
+    );
+    assert.match(
       hostJs,
       /<aside\b[^>]*id="host-nav-drawer"[^>]*\baria-hidden="true"[^>]*\binert\b/,
       'host.js must render #host-nav-drawer with aria-hidden="true" and inert when closed'

@@ -84,7 +84,7 @@
 
   function syncGuestJoinUI() {
     if (!landingPlayerCard || !toggleGuestJoinBtn) return;
-    landingPlayerCard.classList.toggle('hidden', !guestJoinExpanded);
+    SQ.setVisible(landingPlayerCard, guestJoinExpanded);
     toggleGuestJoinBtn.textContent = guestJoinExpanded ? t('guest_join_hide') : t('guest_join_btn');
     toggleGuestJoinBtn.setAttribute('aria-expanded', guestJoinExpanded ? 'true' : 'false');
   }
@@ -109,7 +109,7 @@
 
   function syncDrivePickerUI() {
     const show = Boolean(authInfo && authInfo.picker_configured && !(authInfo.iap_required && !authInfo.is_admin));
-    if (drivePickerRow) drivePickerRow.classList.toggle('hidden', !show);
+    SQ.setVisible(drivePickerRow, show);
     if (drivePickerBtn) {
       drivePickerBtn.disabled = !show || pickerBusy || isCreatingRoom || hostBlockedByIAP;
       drivePickerBtn.textContent = pickerBusy ? t('drive_picker_loading') : t('drive_picker_btn');
@@ -117,10 +117,10 @@
     if (drivePickerStatus) {
       if (pickerToken && pickerSheetID) {
         drivePickerStatus.textContent = t('drive_picker_selected', { name: pickerSheetName || pickerSheetID });
-        drivePickerStatus.classList.remove('hidden');
+        SQ.setVisible(drivePickerStatus, true);
       } else {
         drivePickerStatus.textContent = '';
-        drivePickerStatus.classList.add('hidden');
+        SQ.setVisible(drivePickerStatus, false);
       }
     }
   }
@@ -277,7 +277,7 @@
     if (!hostAuthBox) return;
 
     if (hasRoomQuery) {
-      if (guestJoinWrap) guestJoinWrap.classList.add('hidden');
+      SQ.setVisible(guestJoinWrap, false);
       if (landingGrid) {
         landingGrid.classList.remove('mode-host-primary', 'mode-player-primary');
         landingGrid.classList.add('mode-player-only');
@@ -288,7 +288,7 @@
     if (authLoadError && !authInfo) {
       hostBlockedByIAP = false;
       if (iapBadge) iapBadge.classList.add('hidden');
-      if (hostSigninCompact) hostSigninCompact.classList.add('hidden');
+      SQ.setVisible(hostSigninCompact, false);
       if (landingHostCard) landingHostCard.classList.remove('card-host-compact');
       if (createForm) createForm.classList.remove('hidden');
       if (hostDesc) hostDesc.classList.remove('hidden');
@@ -297,13 +297,14 @@
         landingGrid.classList.toggle('mode-host-primary', isHostRoute);
         landingGrid.classList.remove('mode-player-primary');
       }
-      if (guestJoinWrap) guestJoinWrap.classList.toggle('hidden', !isHostRoute);
+      SQ.setVisible(guestJoinWrap, isHostRoute);
       if (isHostRoute) {
         syncGuestJoinUI();
       } else if (landingPlayerCard) {
-        landingPlayerCard.classList.remove('hidden');
+        SQ.setVisible(landingPlayerCard, true);
       }
 
+      SQ.setVisible(hostAuthBox, true);
       hostAuthBox.className = 'host-auth-box warn';
       hostAuthBox.innerHTML = `
         <span>${SQ.esc(t('auth_check_failed'))}</span>
@@ -341,14 +342,15 @@
 
     if (showCompactPublicHostCard) {
       if (landingHostCard) landingHostCard.classList.add('card-host-compact');
-      if (landingPlayerCard) landingPlayerCard.classList.remove('hidden');
-      if (guestJoinWrap) guestJoinWrap.classList.add('hidden');
-      if (createForm) createForm.classList.add('hidden');
-      if (hostDesc) hostDesc.classList.add('hidden');
-      if (hostGuide) hostGuide.classList.add('hidden');
+      SQ.setVisible(landingPlayerCard, true);
+      SQ.setVisible(guestJoinWrap, false);
+      SQ.setVisible(createForm, false);
+      SQ.setVisible(hostDesc, false);
+      SQ.setVisible(hostGuide, false);
       if (hostError) hostError.textContent = '';
       hostAuthBox.className = 'host-auth-box hidden';
       hostAuthBox.innerHTML = '';
+      SQ.setVisible(hostAuthBox, false);
 
       if (hostCardTitle) hostCardTitle.textContent = t('host_signin_compact_title');
       if (hostSigninCompact) {
@@ -356,7 +358,7 @@
         const msgText = (info.authenticated && info.email)
           ? t('iap_unauthorized_email', { email: info.email })
           : t('host_signin_compact_desc');
-        hostSigninCompact.classList.remove('hidden');
+        SQ.setVisible(hostSigninCompact, true);
         hostSigninCompact.innerHTML = `
           <p class="muted compact-signin-copy">${SQ.esc(msgText)}</p>
           <a class="btn btn-secondary auth-action-btn" href="${SQ.esc(hostLoginUrl)}">${SQ.esc(t('iap_signin_btn'))}</a>
@@ -370,27 +372,28 @@
     if (landingHostCard) landingHostCard.classList.remove('card-host-compact');
     if (hostCardTitle) hostCardTitle.textContent = t('host_title');
     if (hostSigninCompact) {
-      hostSigninCompact.classList.add('hidden');
+      SQ.setVisible(hostSigninCompact, false);
       hostSigninCompact.innerHTML = '';
     }
-    if (createForm) createForm.classList.remove('hidden');
+    SQ.setVisible(createForm, true);
     if (hostDesc) {
-      hostDesc.classList.remove('hidden');
+      SQ.setVisible(hostDesc, true);
       hostDesc.innerHTML = info.google_connected ? t('host_desc_oauth') : t('host_desc');
     }
-    if (hostGuide) hostGuide.classList.remove('hidden');
+    SQ.setVisible(hostGuide, true);
 
     if (prioritizeHostView) {
-      if (guestJoinWrap) guestJoinWrap.classList.remove('hidden');
+      SQ.setVisible(guestJoinWrap, true);
       syncGuestJoinUI();
     } else {
-      if (guestJoinWrap) guestJoinWrap.classList.add('hidden');
-      if (landingPlayerCard) landingPlayerCard.classList.remove('hidden');
+      SQ.setVisible(guestJoinWrap, false);
+      SQ.setVisible(landingPlayerCard, true);
     }
 
     setCreateLoading(isCreatingRoom, activeCreateAction);
 
     if (hostBlockedByIAP) {
+      SQ.setVisible(hostAuthBox, true);
       hostAuthBox.className = 'host-auth-box warn';
       if (info.authenticated && info.email) {
         hostAuthBox.innerHTML = `<span>${SQ.esc(t('iap_unauthorized_email', { email: info.email }))}</span>`;
@@ -405,6 +408,7 @@
     }
 
     if (info.oauth_configured) {
+      SQ.setVisible(hostAuthBox, true);
       if (info.google_connected) {
         hostAuthBox.className = 'host-auth-box ok';
         hostAuthBox.innerHTML = `
@@ -435,6 +439,7 @@
 
     hostAuthBox.className = 'host-auth-box hidden';
     hostAuthBox.innerHTML = '';
+    SQ.setVisible(hostAuthBox, false);
   }
 
   async function checkAuthStatus() {
@@ -525,11 +530,10 @@
     navOpen = isDesktopLayout();
     SQ.saveSession({ role: 'host', room: code, token: hostToken });
     window.location.hash = 'host';
-    landingView.classList.add('hidden');
-    playerView.classList.add('hidden');
-    hostView.classList.remove('hidden');
-    navRoot.classList.remove('hidden');
-    navRoot.inert = false;
+    SQ.setVisible(landingView, false);
+    SQ.setVisible(playerView, false);
+    SQ.setVisible(hostView, true);
+    SQ.setVisible(navRoot, true);
     if (voice) {
       voice.setRoom(roomCode, hostToken);
       voice.init();

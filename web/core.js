@@ -607,10 +607,18 @@ window.SheetQuiz = (() => {
   i18n.applyStaticTranslations();
   syncControls();
 
+  function setVisible(el, visible) {
+    if (!el) return;
+    el.classList.toggle('hidden', !visible);
+    el.hidden = !visible;
+    el.inert = !visible;
+  }
+
   return {
     apiUrl,
     wsUrl,
     esc,
+    setVisible,
     unwrapImageInput,
     safeImageUrl,
     imageFallbackUrl,
