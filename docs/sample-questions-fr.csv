@@ -1,0 +1,7 @@
+type,question,option_a,option_b,option_c,option_d,correct_option,correct_answer,tolerance,time_sec,image_url,explanation,practice
+mcq,Essai à blanc (hors points) : Quelle est la couleur d'un ciel dégagé en journée ?,Vert,Bleu,Violet,Orange,B,,,15,,Question d'essai pour tester les boutons de réponse avant que les points ne comptent !,true
+text,Essai à blanc (hors points) : Écrivez le nom de notre capitale européenne (Bruxelles).,,,,,,Bruxelles|Brussels|Brussel,,20,,Question d'essai idéale pour tester la saisie texte sur téléphone sans impact sur le classement.,true
+mcq,Quelle est la troisième planète du système solaire en partant du Soleil ?,Vénus,Mercure,Terre,Mars,C,,,20,,"Ordre depuis le Soleil : Mercure, Vénus, Terre, Mars.",false
+number,Combien de minutes y a-t-il dans une heure ?,,,,,,60,0,15,,Une heure compte 60 minutes.,false
+mcq,Vrai ou Faux : L'eau gèle à 0 degré Celsius à pression normale.,Vrai,Faux,,,A,,,15,,"À pression atmosphérique normale, l'eau pure gèle à 0 °C.",false
+text,Quelle ville est traversée par la Seine et connue comme la Ville Lumière ?,,,,,,Paris,,20,,Paris est traversée par la Seine.,false

@@ -1,0 +1,7 @@
+type,question,option_a,option_b,option_c,option_d,correct_option,correct_answer,tolerance,time_sec,image_url,explanation,practice
+mcq,Warm-up (Dry Run): What color is a clear daytime sky?,Green,Blue,Purple,Orange,B,,,15,,Dry-run warm-up: everyone gets to test the answer buttons before points count!,true
+text,Warm-up (Dry Run): Type the name of our planet (Earth).,,,,,,Earth|Terra,,20,,Dry-run warm-up: great for testing open text answers without affecting your score.,true
+mcq,Which planet is closest to the Sun?,Venus,Mercury,Earth,Mars,B,,,20,,Mercury orbits closest to the Sun.,false
+number,How many minutes are in one hour?,,,,,,60,0,15,,1 hour equals 60 minutes.,false
+mcq,True or False: Water freezes at 0 degrees Celsius.,True,False,,,A,,,15,,"At standard atmospheric pressure, pure water freezes at 0 °C.",false
+text,What is the capital city of Belgium?,,,,,,Brussels|Bruxelles|Brussel,,20,,Brussels is the capital of Belgium.,false

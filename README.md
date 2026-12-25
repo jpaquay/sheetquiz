@@ -127,7 +127,9 @@ Create a Google Sheet with two tabs (`Meta` and `Questions`):
   - `image_url`: Optional `https://` image URL displayed with the question (automatically normalizes Google Drive `/file/d/...`, `/open`, `/uc`, `/thumbnail`, and `drive.usercontent.google.com` links, GCS `gs://` & `storage.cloud.google.com` URLs while preserving signed `storage.googleapis.com` URLs, Dropbox `/s/` & `/scl/fi/` share links, and `=IMAGE(...)` formulas).
   - `practice`: Optional `true`/`false` (`1`/`0`, `yes`/`oui`) flag marking the question as an unscored warm-up / dry-run item excluded from points, streaks, and podium statistics.
 
-Start from the [Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([view](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)), or import [`docs/sample-meta.csv`](./docs/sample-meta.csv) and [`docs/sample-questions.csv`](./docs/sample-questions.csv).
+Start from the [Companion Google Sheet](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([view](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing)), or import one of the language-specific starter packs (each preloaded with **2 unscored dry-run warm-up questions**, `Meta.lang`, and `mcq`/`text`/`number` examples):
+- **English starter**: 2-tab workbook [`docs/sheetquiz-template-en.xlsx`](./docs/sheetquiz-template-en.xlsx) (one-step `File → Import` in Google Sheets), or CSVs [`docs/sample-meta-en.csv`](./docs/sample-meta-en.csv) & [`docs/sample-questions-en.csv`](./docs/sample-questions-en.csv) (also synced with [`docs/sample-meta.csv`](./docs/sample-meta.csv) & [`docs/sample-questions.csv`](./docs/sample-questions.csv)).
+- **French starter (`lang=fr`)**: 2-tab workbook [`docs/sheetquiz-template-fr.xlsx`](./docs/sheetquiz-template-fr.xlsx) (one-step `Fichier → Importer` in Google Sheets), or CSVs [`docs/sample-meta-fr.csv`](./docs/sample-meta-fr.csv) & [`docs/sample-questions-fr.csv`](./docs/sample-questions-fr.csv).
 
 ---
 

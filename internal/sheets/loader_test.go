@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -750,5 +752,37 @@ func TestMetaLangPracticeColumnAndWarmupGeneration(t *testing.T) {
 	}
 	if len(withP.Questions) != origLen+2 || !withP.Questions[0].Practice || !withP.Questions[1].Practice || withP.Questions[2].Practice {
 		t.Fatalf("WithPracticeQuestions order/practice flags invalid: len=%d", len(withP.Questions))
+	}
+}
+
+func TestStarterSamplesENAndFRParseCleanly(t *testing.T) {
+	cases := []struct {
+		meta string
+		q    string
+		lang string
+	}{
+		{"sample-meta.csv", "sample-questions.csv", "en"},
+		{"sample-meta-en.csv", "sample-questions-en.csv", "en"},
+		{"sample-meta-fr.csv", "sample-questions-fr.csv", "fr"},
+	}
+	for _, tc := range cases {
+		metaBytes, err := os.ReadFile(filepath.Join("..", "..", "docs", tc.meta))
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.meta, err)
+		}
+		qBytes, err := os.ReadFile(filepath.Join("..", "..", "docs", tc.q))
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.q, err)
+		}
+		spec, err := ParseCSV(tc.meta, strings.NewReader(string(metaBytes)), strings.NewReader(string(qBytes)))
+		if err != nil {
+			t.Fatalf("ParseCSV %s: %v", tc.meta, err)
+		}
+		if spec.Lang != tc.lang {
+			t.Fatalf("%s spec.Lang = %q, want %q", tc.meta, spec.Lang, tc.lang)
+		}
+		if len(spec.Questions) != 6 || !spec.Questions[0].Practice || !spec.Questions[1].Practice || spec.Questions[2].Practice {
+			t.Fatalf("%s expected 2 leading practice questions out of 6, got len=%d", tc.meta, len(spec.Questions))
+		}
 	}
 }
