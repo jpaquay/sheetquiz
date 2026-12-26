@@ -325,9 +325,9 @@ func TestIPRateLimiterCapEvictionAndRoutes(t *testing.T) {
 		}
 	}
 
-	assertRateLimited("GET /api/rooms/{code}", "/api/rooms/"+room.Code, "203.0.113.10", 245)
-	assertRateLimited("GET /api/rooms/{code}/qr", "/api/rooms/"+room.Code+"/qr", "203.0.113.11", 65)
-	assertRateLimited("GET /api/oauth/google/start", "/api/oauth/google/start", "203.0.113.12", 25)
+	assertRateLimited("GET /api/rooms/{code}", "/api/rooms/"+room.Code, "203.0.113.10", 300)
+	assertRateLimited("GET /api/rooms/{code}/qr", "/api/rooms/"+room.Code+"/qr", "203.0.113.11", 100)
+	assertRateLimited("GET /api/oauth/google/start", "/api/oauth/google/start", "203.0.113.12", 30)
 }
 
 func TestCSVUploadAndHostOnlyExportCSV(t *testing.T) {
