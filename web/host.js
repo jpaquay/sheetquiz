@@ -102,14 +102,19 @@
 
   function extractSheetID(raw) {
     const s = String(raw || '').trim();
-    const m = s.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+    const m = s.match(/\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9-_]+)/);
     if (m) return m[1];
+    const idParam = s.match(/[?&]id=([a-zA-Z0-9-_]{20,})/);
+    if (idParam) return idParam[1];
     return /^[a-zA-Z0-9-_]{20,}$/.test(s) ? s : '';
   }
 
   function syncDrivePickerUI() {
     const show = Boolean(authInfo && authInfo.picker_configured && !(authInfo.iap_required && !authInfo.is_admin));
     SQ.setVisible(drivePickerRow, show);
+    if (show && !(window.google && window.google.accounts && window.google.accounts.oauth2 && window.google.picker && window.google.picker.PickerBuilder)) {
+      ensurePickerReady().catch(() => {});
+    }
     if (drivePickerBtn) {
       drivePickerBtn.disabled = !show || pickerBusy || isCreatingRoom || hostBlockedByIAP;
       drivePickerBtn.textContent = pickerBusy ? t('drive_picker_loading') : t('drive_picker_btn');
@@ -169,62 +174,84 @@
     }
   }
 
+  function requestPickerTokenAndShow() {
+    const tokenClient = window.google.accounts.oauth2.initTokenClient({
+      client_id: authInfo.picker_client_id,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+      callback: (resp) => {
+        if (!resp || resp.error || !resp.access_token) {
+          pickerBusy = false;
+          syncDrivePickerUI();
+          if (resp && resp.error && resp.error !== 'access_denied') {
+            hostError.textContent = t('drive_picker_load_err');
+          }
+          return;
+        }
+        const accessToken = resp.access_token;
+        const view = new window.google.picker.View(window.google.picker.ViewId.SPREADSHEETS);
+        if (typeof view.setMimeTypes === 'function') {
+          view.setMimeTypes('application/vnd.google-apps.spreadsheet');
+        }
+        const picker = new window.google.picker.PickerBuilder()
+          .addView(view)
+          .setLocale(i18n.getLang())
+          .setOAuthToken(accessToken)
+          .setDeveloperKey(authInfo.picker_api_key)
+          .setAppId(authInfo.picker_app_id)
+          .setOrigin(window.location.origin)
+          .setCallback((data) => {
+            if (data && data.action === window.google.picker.Action.PICKED && data.docs && data.docs[0]) {
+              const doc = data.docs[0];
+              pickerToken = accessToken;
+              pickerSheetID = doc.id || extractSheetID(doc.url || '');
+              pickerSheetName = doc.name || pickerSheetID;
+              if (sheetInput && pickerSheetID) {
+                sheetInput.value = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(pickerSheetID)}/edit`;
+              }
+              syncDrivePickerUI();
+              if (launchBtn) launchBtn.focus();
+            } else if (data && data.action === window.google.picker.Action.CANCEL) {
+              if (drivePickerBtn) drivePickerBtn.focus();
+            }
+          })
+          .build();
+        pickerBusy = false;
+        syncDrivePickerUI();
+        picker.setVisible(true);
+      },
+      error_callback: (err) => {
+        pickerBusy = false;
+        syncDrivePickerUI();
+        if (err && err.type === 'popup_failed_to_open') {
+          hostError.textContent = t('drive_picker_popup_err');
+        } else {
+          hostError.textContent = t('drive_picker_load_err');
+        }
+      },
+    });
+    tokenClient.requestAccessToken({ prompt: '' });
+  }
+
   function openGoogleDrivePicker() {
     if (!authInfo || !authInfo.picker_configured || pickerBusy) return;
     hostError.textContent = '';
     pickerBusy = true;
     syncDrivePickerUI();
 
+    if (window.google && window.google.accounts && window.google.accounts.oauth2 && window.google.picker && window.google.picker.PickerBuilder) {
+      try {
+        requestPickerTokenAndShow();
+      } catch (_) {
+        pickerBusy = false;
+        syncDrivePickerUI();
+        hostError.textContent = t('drive_picker_load_err');
+      }
+      return;
+    }
+
     ensurePickerReady()
       .then(() => {
-        const tokenClient = window.google.accounts.oauth2.initTokenClient({
-          client_id: authInfo.picker_client_id,
-          scope: 'https://www.googleapis.com/auth/drive.file',
-          callback: (resp) => {
-            if (!resp || resp.error || !resp.access_token) {
-              pickerBusy = false;
-              syncDrivePickerUI();
-              if (resp && resp.error && resp.error !== 'access_denied') {
-                hostError.textContent = t('drive_picker_load_err');
-              }
-              return;
-            }
-            const accessToken = resp.access_token;
-            const view = new window.google.picker.View(window.google.picker.ViewId.SPREADSHEETS);
-            const picker = new window.google.picker.PickerBuilder()
-              .addView(view)
-              .setLocale(i18n.getLang())
-              .setOAuthToken(accessToken)
-              .setDeveloperKey(authInfo.picker_api_key)
-              .setAppId(authInfo.picker_app_id)
-              .setOrigin(window.location.origin)
-              .setCallback((data) => {
-                if (data && data.action === window.google.picker.Action.PICKED && data.docs && data.docs[0]) {
-                  const doc = data.docs[0];
-                  pickerToken = accessToken;
-                  pickerSheetID = doc.id || '';
-                  pickerSheetName = doc.name || doc.id || '';
-                  if (sheetInput) {
-                    sheetInput.value = doc.url || `https://docs.google.com/spreadsheets/d/${encodeURIComponent(pickerSheetID)}`;
-                  }
-                  syncDrivePickerUI();
-                  if (launchBtn) launchBtn.focus();
-                }
-              })
-              .build();
-            pickerBusy = false;
-            syncDrivePickerUI();
-            picker.setVisible(true);
-          },
-          error_callback: (err) => {
-            pickerBusy = false;
-            syncDrivePickerUI();
-            if (err && err.type === 'popup_failed_to_open') {
-              hostError.textContent = t('drive_picker_popup_err');
-            }
-          },
-        });
-        tokenClient.requestAccessToken({ prompt: '' });
+        requestPickerTokenAndShow();
       })
       .catch(() => {
         pickerBusy = false;

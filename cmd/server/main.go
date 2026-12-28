@@ -1445,7 +1445,12 @@ func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool, allowInsec
 		connectSrc += " https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com"
 	}
 	if pickerEnabled {
-		connectSrc += " https://apis.google.com https://accounts.google.com https://docs.google.com https://www.googleapis.com"
+		connectSrc += " https://apis.google.com https://accounts.google.com https://docs.google.com https://www.googleapis.com https://content.googleapis.com"
+	}
+
+	formAction := "'self'"
+	if pickerEnabled {
+		formAction += " https://docs.google.com"
 	}
 
 	csp := "default-src 'self'; script-src " + scriptSrc +
@@ -1455,9 +1460,9 @@ func buildContentSecurityPolicy(analyticsEnabled, pickerEnabled bool, allowInsec
 		"; media-src 'self' blob:; connect-src " + connectSrc +
 		"; font-src 'self' data:"
 	if pickerEnabled {
-		csp += "; frame-src 'self' https://docs.google.com https://accounts.google.com"
+		csp += "; frame-src 'self' https://docs.google.com https://accounts.google.com https://content.googleapis.com https://apis.google.com"
 	}
-	csp += "; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+	csp += "; object-src 'none'; base-uri 'self'; form-action " + formAction + "; frame-ancestors 'none'; upgrade-insecure-requests"
 	return csp
 }
 

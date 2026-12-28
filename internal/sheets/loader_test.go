@@ -786,3 +786,87 @@ func TestStarterSamplesENAndFRParseCleanly(t *testing.T) {
 		}
 	}
 }
+
+func TestHomemadeFrenchAliasesMultiAccountAndOAuthFallback(t *testing.T) {
+	// 1. Multi-account Google Sheets URL extraction (/spreadsheets/u/0/d/... and /u/2/d/...).
+	const wantID = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+	for _, raw := range []string{
+		"https://docs.google.com/spreadsheets/u/0/d/" + wantID + "/edit",
+		"https://docs.google.com/spreadsheets/u/2/d/" + wantID + "/edit?gid=123#gid=123",
+	} {
+		got, err := ExtractSheetID(raw)
+		if err != nil || got != wantID {
+			t.Fatalf("ExtractSheetID(%q) = (%q, %v), want %q", raw, got, err, wantID)
+		}
+	}
+
+	// 2. French/Belgian homemade aliases: scoring_mode=vitesse, type=qcm/texte/nombre,
+	// localized booleans VRAI/FAUX/WAAR/ONWAAR, and flexible correct_option formats.
+	metaCSV := "title,default_time_sec,scoring_mode,lang\nQuiz Maison Manon,20,vitesse,fr\n"
+	qCSV := "type,question,option_a,option_b,option_c,option_d,correct_option,correct_answer,tolerance,time_sec,practice\n" +
+		"qcm,Essai QCM,Vert,Bleu,Rouge,Jaune,Option B,,,,VRAI\n" +
+		"texte,Essai Texte,,,,,,Bruxelles,,,WAAR\n" +
+		"nombre,Combien de planètes ?,,,,,,8,0,,FAUX\n" +
+		"qcm,Capitale de la Belgique ?,Anvers,Gand,Bruxelles,Liège,C),,,15,ONWAAR\n" +
+		"vrai_faux,Le Soleil est une étoile,Vrai,Faux,,,1,,,10,false\n" +
+		"qcm,Couleur du chocolat noir ?,Blanc,Noir,,,Noir,,,10,non\n" +
+		"qcm,Fallback correct_answer ?,Oui,Non,,,,B,,10,non\n"
+
+	spec, err := ParseCSV("homemade", strings.NewReader(metaCSV), strings.NewReader(qCSV))
+	if err != nil {
+		t.Fatalf("ParseCSV homemade French: %v", err)
+	}
+	if spec.ScoringMode != "speed" || spec.Lang != "fr" {
+		t.Fatalf("unexpected Meta: scoring=%q lang=%q", spec.ScoringMode, spec.Lang)
+	}
+	if len(spec.Questions) != 7 {
+		t.Fatalf("len(Questions) = %d, want 7", len(spec.Questions))
+	}
+	if !spec.Questions[0].Practice || !spec.Questions[1].Practice || spec.Questions[2].Practice || spec.Questions[3].Practice {
+		t.Fatalf("unexpected practice flags: %+v", spec.Questions[:4])
+	}
+	wantIdx := []int{1, -1, -1, 2, 0, 1, 1}
+	for i, w := range wantIdx {
+		if spec.Questions[i].CorrectIndex != w {
+			t.Fatalf("Q%d CorrectIndex = %d, want %d", i, spec.Questions[i].CorrectIndex, w)
+		}
+	}
+
+	// 3. OAuth fallback: single-tab homemade Google Sheet ("Feuille 1", no Meta tab).
+	singleTabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/values:batchGet") && strings.Contains(r.URL.RawQuery, "ranges=Meta&ranges=Questions"):
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Unable to parse range: Meta","status":"INVALID_ARGUMENT"}}`))
+		case strings.Contains(r.URL.Path, "/values:batchGet"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"valueRanges":[{"values":[["question","option_a","option_b","correct_option"],[" Homemade Q1?","Yes","No","A"]]}]}`))
+		case strings.HasPrefix(r.URL.Path, "/v4/spreadsheets/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"properties":{"title":"Manon Quiz"},"sheets":[{"properties":{"title":"Feuille 1"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer singleTabSrv.Close()
+
+	singleSpec, err := LoadFromURLWithOAuthAndBase(context.Background(), wantID, "tok", singleTabSrv.URL)
+	if err != nil {
+		t.Fatalf("single-tab OAuth fallback failed: %v", err)
+	}
+	if singleSpec.Title != "Manon Quiz" || len(singleSpec.Questions) != 1 || singleSpec.Questions[0].CorrectIndex != 0 {
+		t.Fatalf("unexpected single-tab spec: %+v", singleSpec)
+	}
+
+	// 4. OAuth friendly error when Drive Picker picks a non-native .xlsx file.
+	xlsxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":400,"message":"This operation is not supported for this document","status":"FAILED_PRECONDITION"}}`))
+	}))
+	defer xlsxSrv.Close()
+
+	_, err = LoadFromURLWithOAuthAndBase(context.Background(), wantID, "tok", xlsxSrv.URL)
+	if err == nil || !strings.Contains(err.Error(), "not a native Google Sheet") {
+		t.Fatalf("expected friendly .xlsx error, got: %v", err)
+	}
+}

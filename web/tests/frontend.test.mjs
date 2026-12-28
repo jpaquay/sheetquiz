@@ -388,4 +388,25 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
       assert.match(frMatch[1], new RegExp(`^\\s*${key}:`, 'm'), `i18n fr missing ${key}`);
     }
   });
+
+  it('Google Picker styles and multi-account URL extraction keep strict CSP and Sheets MIME filtering', () => {
+    const css = readWeb('styles.css');
+    for (const cls of ['.picker-dialog-frame', '.picker-dialog-bg', '.picker-dialog', '.picker-dialog-content']) {
+      assert.ok(css.includes(cls), `styles.css must define ${cls} for strict CSP Google Picker rendering`);
+    }
+
+    const hostJs = readWeb('host.js');
+    assert.ok(
+      hostJs.includes("setMimeTypes('application/vnd.google-apps.spreadsheet')"),
+      'host.js must filter Google Picker SPREADSHEETS view to native Google Sheets MIME type'
+    );
+    assert.ok(
+      hostJs.includes('(?:u\\/\\d+\\/)?d\\/'),
+      'host.js extractSheetID must support /spreadsheets/u/<index>/d/<id> URLs'
+    );
+    assert.ok(
+      hostJs.includes('requestPickerTokenAndShow()'),
+      'host.js openGoogleDrivePicker must call requestPickerTokenAndShow synchronously when ready'
+    );
+  });
 });

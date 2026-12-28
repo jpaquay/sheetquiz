@@ -35,7 +35,7 @@ const (
 )
 
 var (
-	sheetIDRegex       = regexp.MustCompile(`/spreadsheets/d/([a-zA-Z0-9-_]+)`)
+	sheetIDRegex       = regexp.MustCompile(`/spreadsheets/(?:u/\d+/)?d/([a-zA-Z0-9-_]+)`)
 	rawIDRegex         = regexp.MustCompile(`^[a-zA-Z0-9-_]{20,}$`)
 	driveFilePathRegex = regexp.MustCompile(`^/file/(?:u/\d+/)?d/([a-zA-Z0-9_-]{10,})(?:/|$)`)
 	driveFileIDRegex   = regexp.MustCompile(`^[a-zA-Z0-9_-]{10,}$`)
@@ -95,9 +95,9 @@ func NormalizeQuizLang(raw string) (string, error) {
 func parsePracticeFlag(raw string) (bool, error) {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
-	case "", "false", "0", "no", "non", "n":
+	case "", "false", "0", "no", "non", "n", "faux", "onwaar", "nee":
 		return false, nil
-	case "true", "1", "yes", "oui", "y", "o":
+	case "true", "1", "yes", "oui", "y", "o", "vrai", "waar", "ja":
 		return true, nil
 	default:
 		return false, fmt.Errorf("invalid practice flag %q (expected true/false)", raw)
@@ -190,7 +190,12 @@ func loadFromURLWithOAuthClient(ctx context.Context, rawURL, accessToken, apiBas
 	case http.StatusNotFound:
 		return nil, errors.New("Google Sheet not found (verify URL/ID)")
 	case http.StatusBadRequest:
-		return nil, errors.New("Google Sheets API rejected request; ensure 'Meta' and 'Questions' tabs exist")
+		errBody, _ := readBounded(resp.Body, 64<<10)
+		lowerErr := strings.ToLower(string(errBody))
+		if strings.Contains(lowerErr, "not supported for this document") || strings.Contains(lowerErr, "failed_precondition") {
+			return nil, errors.New("selected Drive file is not a native Google Sheet (e.g. .xlsx) — open it in Google Sheets and choose File → Save as Google Sheets")
+		}
+		return resolveOAuthTabsAndFetch(ctx, client, apiBaseURL, sheetID, accessToken)
 	default:
 		return nil, fmt.Errorf("Google Sheets API error (status %d)", resp.StatusCode)
 	}
@@ -214,6 +219,150 @@ func loadFromURLWithOAuthClient(ctx context.Context, rawURL, accessToken, apiBas
 
 	metaRows := anyMatrixToStrings(body.ValueRanges[0].Values)
 	qRows := anyMatrixToStrings(body.ValueRanges[1].Values)
+	return ParseRows(sheetID, metaRows, qRows)
+}
+
+func quoteSheetRange(tabName string) string {
+	return "'" + strings.ReplaceAll(tabName, "'", "''") + "'"
+}
+
+func resolveOAuthTabsAndFetch(ctx context.Context, client *http.Client, apiBaseURL, sheetID, accessToken string) (*QuizSpec, error) {
+	base := strings.TrimRight(apiBaseURL, "/")
+	metaEndpoint := fmt.Sprintf(
+		"%s/v4/spreadsheets/%s?fields=properties.title,sheets.properties.title",
+		base,
+		url.PathEscape(sheetID),
+	)
+	metaReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaEndpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	metaReq.Header.Set("Authorization", "Bearer "+accessToken)
+	metaReq.Header.Set("User-Agent", "SheetQuiz/1.0")
+
+	metaResp, err := client.Do(metaReq)
+	if err != nil {
+		return nil, err
+	}
+	defer metaResp.Body.Close()
+
+	if metaResp.StatusCode == http.StatusUnauthorized {
+		return nil, ErrOAuthTokenExpired
+	}
+	if metaResp.StatusCode == http.StatusForbidden {
+		return nil, ErrSheetForbidden
+	}
+	if metaResp.StatusCode != http.StatusOK {
+		return nil, errors.New("Google Sheets API rejected request; ensure 'Meta' and 'Questions' tabs exist")
+	}
+
+	rawMeta, err := readBounded(metaResp.Body, MaxCSVBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read spreadsheet metadata: %w", err)
+	}
+	var ssMeta struct {
+		Properties struct {
+			Title string `json:"title"`
+		} `json:"properties"`
+		Sheets []struct {
+			Properties struct {
+				Title string `json:"title"`
+			} `json:"properties"`
+		} `json:"sheets"`
+	}
+	if err := json.Unmarshal(rawMeta, &ssMeta); err != nil {
+		return nil, fmt.Errorf("decode spreadsheet metadata: %w", err)
+	}
+
+	var metaTab, qTab, firstNonMeta string
+	for _, sh := range ssMeta.Sheets {
+		tName := strings.TrimSpace(sh.Properties.Title)
+		if tName == "" {
+			continue
+		}
+		switch strings.ToLower(tName) {
+		case "meta":
+			if metaTab == "" {
+				metaTab = sh.Properties.Title
+			}
+		case "questions", "question":
+			if qTab == "" {
+				qTab = sh.Properties.Title
+			}
+		default:
+			if firstNonMeta == "" {
+				firstNonMeta = sh.Properties.Title
+			}
+		}
+	}
+	if qTab == "" {
+		qTab = firstNonMeta
+	}
+	if qTab == "" {
+		return nil, errors.New("Google Sheets API rejected request; ensure a 'Questions' tab exists")
+	}
+
+	vals := url.Values{}
+	if metaTab != "" {
+		vals.Add("ranges", quoteSheetRange(metaTab))
+	}
+	vals.Add("ranges", quoteSheetRange(qTab))
+	vals.Set("valueRenderOption", "FORMATTED_VALUE")
+
+	batchEndpoint := fmt.Sprintf("%s/v4/spreadsheets/%s/values:batchGet?%s", base, url.PathEscape(sheetID), vals.Encode())
+	batchReq, err := http.NewRequestWithContext(ctx, http.MethodGet, batchEndpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	batchReq.Header.Set("Authorization", "Bearer "+accessToken)
+	batchReq.Header.Set("User-Agent", "SheetQuiz/1.0")
+
+	batchResp, err := client.Do(batchReq)
+	if err != nil {
+		return nil, err
+	}
+	defer batchResp.Body.Close()
+
+	if batchResp.StatusCode == http.StatusUnauthorized {
+		return nil, ErrOAuthTokenExpired
+	}
+	if batchResp.StatusCode == http.StatusForbidden {
+		return nil, ErrSheetForbidden
+	}
+	if batchResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Google Sheets API error (status %d)", batchResp.StatusCode)
+	}
+
+	rawBatch, err := readBounded(batchResp.Body, MaxCSVBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read Google Sheets API response: %w", err)
+	}
+	var body struct {
+		ValueRanges []struct {
+			Values [][]any `json:"values"`
+		} `json:"valueRanges"`
+	}
+	if err := json.Unmarshal(rawBatch, &body); err != nil {
+		return nil, fmt.Errorf("decode Google Sheets API response: %w", err)
+	}
+
+	var metaRows, qRows [][]string
+	if metaTab != "" {
+		if len(body.ValueRanges) < 2 {
+			return nil, errors.New("Google Sheets API response missing Meta or Questions range")
+		}
+		metaRows = anyMatrixToStrings(body.ValueRanges[0].Values)
+		qRows = anyMatrixToStrings(body.ValueRanges[1].Values)
+	} else {
+		if len(body.ValueRanges) < 1 {
+			return nil, errors.New("Google Sheets API response missing Questions range")
+		}
+		title := strings.TrimSpace(ssMeta.Properties.Title)
+		if title != "" {
+			metaRows = [][]string{{"title"}, {title}}
+		}
+		qRows = anyMatrixToStrings(body.ValueRanges[0].Values)
+	}
 	return ParseRows(sheetID, metaRows, qRows)
 }
 
@@ -279,7 +428,47 @@ func ParseCSV(sheetID string, metaCSV, questionsCSV io.Reader) (*QuizSpec, error
 	return ParseRows(sheetID, metaRows, qRows)
 }
 
-// ParseRows validates parsed Meta and Questions cell matrices into a QuizSpec.
+type indexedOpt struct {
+	letter byte
+	text   string
+}
+
+func resolveMCQCorrectIndex(raw string, indexedOpts []indexedOpt) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(indexedOpts) == 0 {
+		return -1
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"option ", "choix ", "choice "} {
+		if strings.HasPrefix(lower, prefix) {
+			trimmed = strings.TrimSpace(trimmed[len(prefix):])
+			break
+		}
+	}
+	cleaned := strings.TrimSpace(strings.TrimRight(trimmed, ".:)"))
+	upper := strings.ToUpper(cleaned)
+	if len(upper) == 1 && upper[0] >= 'A' && upper[0] <= 'D' {
+		for idx, o := range indexedOpts {
+			if o.letter == upper[0] {
+				return idx
+			}
+		}
+	}
+	if len(cleaned) == 1 && cleaned[0] >= '1' && cleaned[0] <= '4' {
+		pos := int(cleaned[0] - '1')
+		if pos >= 0 && pos < len(indexedOpts) {
+			return pos
+		}
+	}
+	for idx, o := range indexedOpts {
+		if strings.EqualFold(strings.TrimSpace(o.text), trimmed) {
+			return idx
+		}
+	}
+	return -1
+}
+
+// ParseRows validates parsed Meta and Questions cell matrices into a validated QuizSpec.
 func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 
 	spec := &QuizSpec{
@@ -306,6 +495,9 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			spec.DefaultTimeSec = v
 		}
 		if v := strings.ToLower(cell(row, headers, "scoring_mode")); v != "" {
+			if v == "vitesse" {
+				v = "speed"
+			}
 			if v != "standard" && v != "speed" {
 				return nil, fmt.Errorf("Meta scoring_mode %q must be 'speed' or 'standard'", v)
 			}
@@ -344,10 +536,6 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 		return nil, errors.New("Questions tab requires 'correct_option' or 'correct_answer' column")
 	}
 
-	type indexedOpt struct {
-		letter byte
-		text   string
-	}
 	optCols := []struct {
 		name   string
 		letter byte
@@ -383,10 +571,14 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 		}
 
 		rawType := strings.ToLower(cell(row, qHeaders, "type"))
-		if rawType == "open" {
+		switch rawType {
+		case "open", "texte", "short_text":
 			rawType = QuestionTypeText
-		}
-		if rawType == "" {
+		case "qcm", "multiple_choice", "choice", "tf", "vf", "true_false", "vrai_faux":
+			rawType = QuestionTypeMCQ
+		case "nombre", "num", "numeric", "chiffre":
+			rawType = QuestionTypeNumber
+		case "":
 			if len(opts) > 0 {
 				rawType = QuestionTypeMCQ
 			} else {
@@ -449,19 +641,13 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			if len(indexedOpts) < 2 {
 				return nil, fmt.Errorf("row %d: need at least 2 options", i+2)
 			}
-			ansLetter := strings.ToUpper(cell(row, qHeaders, "correct_option"))
-			if len(ansLetter) != 1 || ansLetter[0] < 'A' || ansLetter[0] > 'D' {
-				return nil, fmt.Errorf("row %d: invalid correct_option %q (expected A..D)", i+2, ansLetter)
+			rawOpt := cell(row, qHeaders, "correct_option")
+			if rawOpt == "" {
+				rawOpt = cell(row, qHeaders, "correct_answer")
 			}
-			correctIdx := -1
-			for idx, o := range indexedOpts {
-				if o.letter == ansLetter[0] {
-					correctIdx = idx
-					break
-				}
-			}
+			correctIdx := resolveMCQCorrectIndex(rawOpt, indexedOpts)
 			if correctIdx < 0 {
-				return nil, fmt.Errorf("row %d: correct_option %q refers to an empty or missing option", i+2, ansLetter)
+				return nil, fmt.Errorf("row %d: invalid correct_option %q (expected A..D matching non-empty options)", i+2, rawOpt)
 			}
 			spec.Questions = append(spec.Questions, QuestionSpec{
 				Index:            len(spec.Questions),

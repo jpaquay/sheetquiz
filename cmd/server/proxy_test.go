@@ -815,16 +815,18 @@ func TestGooglePickerConfigAuthMeCreateRoomAndCSP(t *testing.T) {
 		t.Fatalf("expected no picker_api_key leaked to unauthenticated IAP caller")
 	}
 
-	// 4. Picker CSP emits required script, connect, style-src-elem (no 'unsafe-inline'), style-src-attr, and frame origins.
+	// 4. Picker CSP emits required script, connect, style-src-elem (no 'unsafe-inline'), style-src-attr, frame, and form-action origins.
 	pickerCSP := buildContentSecurityPolicy(true, true)
 	for _, wantCSP := range []string{
 		"https://apis.google.com",
 		"https://accounts.google.com",
 		"https://docs.google.com",
 		"https://www.googleapis.com",
+		"https://content.googleapis.com",
 		"style-src-elem 'self' https://fonts.googleapis.com https://accounts.google.com;",
 		"style-src-attr 'unsafe-inline';",
-		"frame-src 'self' https://docs.google.com https://accounts.google.com;",
+		"frame-src 'self' https://docs.google.com https://accounts.google.com https://content.googleapis.com https://apis.google.com;",
+		"form-action 'self' https://docs.google.com;",
 		"https://www.googletagmanager.com",
 	} {
 		if !strings.Contains(pickerCSP, wantCSP) {
