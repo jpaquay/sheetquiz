@@ -15,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -26,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -294,15 +296,18 @@ func buildAppHandler(
 	joinLimiter := newIPRateLimiter(120, time.Minute)
 	roomInfoLimiter := newIPRateLimiter(240, time.Minute)
 	qrLimiter := newIPRateLimiter(60, time.Minute)
+	globalQRLimiter := newIPRateLimiter(300, time.Minute)
 	exportLimiter := newIPRateLimiter(20, time.Minute)
 	globalExportLimiter := newIPRateLimiter(60, time.Minute)
 	oauthLimiter := newIPRateLimiter(20, time.Minute)
 	wsLimiter := newIPRateLimiter(120, time.Minute)
 	authMeLimiter := newIPRateLimiter(120, time.Minute)
+	wsTracker := &wsConnTracker{limit: &maxGlobalWSConns}
 
 	cleanGAID := validGAMeasurementID(gaMeasurementID)
 	cleanGADomain := validGACookieDomain(gaCookieDomain)
-	indexHandler := handleIndexPage(renderIndexHTML(cleanGAID, cleanGADomain))
+	assetStore := buildStaticAssetStore(renderIndexHTML(cleanGAID, cleanGADomain), web.Assets)
+	indexHandler := assetStore.handleIndex()
 	mux.HandleFunc("GET /{$}", indexHandler)
 	mux.HandleFunc("GET /index.html", indexHandler)
 	mux.HandleFunc("GET /host", indexHandler)
@@ -320,12 +325,13 @@ func buildAppHandler(
 	mux.Handle("POST /api/rooms", csrfOriginGuard(wsOrigins, rateLimitMiddleware(createLimiter, globalRateLimitMiddleware(globalCreateLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, pickerCfg, publicBaseURL)))))
 	mux.Handle("GET /api/rooms/{code}", rateLimitMiddleware(roomInfoLimiter, handleGetRoom(hub)))
 	mux.Handle("GET /api/rooms/{code}/session", rateLimitMiddleware(roomInfoLimiter, handleGetPlayerSession(hub, signer)))
-	mux.Handle("GET /api/rooms/{code}/qr", rateLimitMiddleware(qrLimiter, qr.Handler(hub, publicBaseURL)))
+	mux.Handle("GET /api/rooms/{code}/qr", rateLimitMiddleware(qrLimiter, globalRateLimitMiddleware(globalQRLimiter, qr.Handler(hub, publicBaseURL))))
 	mux.Handle("GET /api/rooms/{code}/export.csv", rateLimitMiddleware(exportLimiter, globalRateLimitMiddleware(globalExportLimiter, handleExportRoomCSV(hub, signer))))
 	mux.Handle("POST /api/rooms/{code}/join", csrfOriginGuard(wsOrigins, rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer))))
-	mux.Handle("GET /ws", rateLimitMiddleware(wsLimiter, handleWS(hub, signer, wsOrigins)))
+	mux.Handle("GET /ws", rateLimitMiddleware(wsLimiter, handleWS(hub, signer, wsOrigins, wsTracker)))
 	mux.HandleFunc("GET /.well-known/security.txt", handleSecurityTxt)
-	mux.Handle("GET /", http.FileServerFS(web.Assets))
+	mux.HandleFunc("GET /robots.txt", handleRobotsTxt)
+	mux.Handle("GET /", assetStore.handleFS(web.Assets))
 
 	allowInsecureWS := isLocalHTTPMode(publicBaseURL, hostBaseURL)
 	return securityHeadersMiddleware(buildContentSecurityPolicy(cleanGAID != "", pickerCfg.Enabled(), allowInsecureWS), cacheControlMiddleware(gzipMiddleware(mux)))
@@ -393,11 +399,20 @@ const sheetquizSecurityTxt = "Contact: mailto:security@netdev.be\n" +
 	"Canonical: https://quiz.netdev.be/.well-known/security.txt\n" +
 	"Policy: https://github.com/jpaquay/sheetquiz/blob/main/SECURITY.md\n"
 
+const sheetquizRobotsTxt = "User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /ws\n"
+
 func handleSecurityTxt(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, sheetquizSecurityTxt)
+}
+
+func handleRobotsTxt(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, sheetquizRobotsTxt)
 }
 
 func handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -470,11 +485,157 @@ func renderIndexHTML(gaID, gaCookieDomain string) []byte {
 	return []byte(rewriteAssetURLs(html, assetHashes))
 }
 
-func handleIndexPage(indexHTML []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(indexHTML)
+type staticAssetEntry struct {
+	raw         []byte
+	gz          []byte
+	contentType string
+	etag        string
+}
+
+type staticAssetStore struct {
+	index *staticAssetEntry
+	files map[string]*staticAssetEntry
+}
+
+func isCompressibleContentType(ct string) bool {
+	lower := strings.ToLower(ct)
+	return strings.HasPrefix(lower, "text/") ||
+		strings.Contains(lower, "application/json") ||
+		strings.Contains(lower, "javascript") ||
+		strings.Contains(lower, "image/svg+xml") ||
+		strings.Contains(lower, "image/x-icon") ||
+		strings.Contains(lower, "vnd.microsoft.icon")
+}
+
+func contentTypeForPath(name string, raw []byte) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".png":
+		return "image/png"
+	case ".ico":
+		return "image/x-icon"
+	}
+	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
+		return ct
+	}
+	return http.DetectContentType(raw)
+}
+
+func newStaticAssetEntry(name string, raw []byte) *staticAssetEntry {
+	ct := contentTypeForPath(name, raw)
+	sum := sha256.Sum256(raw)
+	etag := `"` + hex.EncodeToString(sum[:12]) + `"`
+
+	var gzBytes []byte
+	if isCompressibleContentType(ct) && len(raw) >= 128 {
+		var buf bytes.Buffer
+		if gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression); err == nil {
+			if _, err := gw.Write(raw); err == nil {
+				if err := gw.Close(); err == nil && buf.Len() < len(raw) {
+					gzBytes = buf.Bytes()
+				}
+			}
+		}
+	}
+
+	return &staticAssetEntry{
+		raw:         raw,
+		gz:          gzBytes,
+		contentType: ct,
+		etag:        etag,
+	}
+}
+
+func buildStaticAssetStore(indexHTML []byte, assets fs.FS) *staticAssetStore {
+	store := &staticAssetStore{
+		index: newStaticAssetEntry("index.html", indexHTML),
+		files: make(map[string]*staticAssetEntry),
+	}
+	_ = fs.WalkDir(assets, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || name == "index.html" {
+			return nil
+		}
+		data, err := fs.ReadFile(assets, name)
+		if err != nil {
+			return nil
+		}
+		store.files[name] = newStaticAssetEntry(name, data)
+		return nil
+	})
+	return store
+}
+
+func ifNoneMatchMatches(headerVal, etag string) bool {
+	raw := strings.TrimSpace(headerVal)
+	if raw == "" || etag == "" {
+		return false
+	}
+	if raw == "*" {
+		return true
+	}
+	for _, part := range strings.Split(raw, ",") {
+		cand := strings.TrimSpace(part)
+		cand = strings.TrimPrefix(cand, "W/")
+		if cand == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func serveStaticEntry(w http.ResponseWriter, r *http.Request, name string, entry *staticAssetEntry) {
+	if r.Header.Get("Range") != "" {
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(entry.raw))
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", entry.contentType)
+	h.Set("ETag", entry.etag)
+	if len(entry.gz) > 0 {
+		h.Add("Vary", "Accept-Encoding")
+	}
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), entry.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	payload := entry.raw
+	if len(entry.gz) > 0 && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		h.Set("Content-Encoding", "gzip")
+		payload = entry.gz
+	}
+	h.Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(payload)
+	}
+}
+
+func (s *staticAssetStore) handleIndex() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		serveStaticEntry(w, r, "index.html", s.index)
+	}
+}
+
+func (s *staticAssetStore) handleFS(assets fs.FS) http.HandlerFunc {
+	fallback := http.FileServerFS(assets)
+	return func(w http.ResponseWriter, r *http.Request) {
+		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if clean == "" || clean == "." {
+			serveStaticEntry(w, r, "index.html", s.index)
+			return
+		}
+		if entry, ok := s.files[clean]; ok {
+			serveStaticEntry(w, r, clean, entry)
+			return
+		}
+		fallback.ServeHTTP(w, r)
 	}
 }
 
@@ -934,9 +1095,6 @@ func authenticateHostRequest(r *http.Request, signer *auth.Signer, roomCode stri
 			return http.StatusOK, true
 		}
 	}
-	if checkToken(r.URL.Query().Get("token")) {
-		return http.StatusOK, true
-	}
 	if c, err := r.Cookie(auth.HostCookieName); err == nil {
 		if checkToken(c.Value) {
 			return http.StatusOK, true
@@ -1138,9 +1296,41 @@ const (
 )
 
 var (
-	wsPingInterval = 20 * time.Second
-	wsPingTimeout  = 8 * time.Second
+	wsPingInterval         = 20 * time.Second
+	wsPingTimeout          = 8 * time.Second
+	maxGlobalWSConns int32 = 1000
 )
+
+type wsConnTracker struct {
+	limit  *int32
+	active atomic.Int32
+}
+
+func (t *wsConnTracker) acquire() bool {
+	if t == nil || t.limit == nil {
+		return true
+	}
+	max := atomic.LoadInt32(t.limit)
+	if max <= 0 {
+		return true
+	}
+	for {
+		cur := t.active.Load()
+		if cur >= max {
+			return false
+		}
+		if t.active.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (t *wsConnTracker) release() {
+	if t == nil {
+		return
+	}
+	t.active.Add(-1)
+}
 
 func isAllowedWSOrigin(r *http.Request, originPatterns []string) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -1208,7 +1398,7 @@ func (l *wsMsgRateLimiter) allow() bool {
 	return true
 }
 
-func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.HandlerFunc {
+func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string, tracker *wsConnTracker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedWSOrigin(r, originPatterns) {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
@@ -1226,6 +1416,14 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.
 		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+
+		if tracker != nil && !tracker.acquire() {
+			http.Error(w, "service busy, too many active connections", http.StatusServiceUnavailable)
+			return
+		}
+		if tracker != nil {
+			defer tracker.release()
 		}
 
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -1343,19 +1541,35 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string) http.
 }
 
 func authenticateWS(r *http.Request, signer *auth.Signer, roomCode string) (auth.Role, string, bool) {
+	roleHint := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
+	matchesHint := func(role auth.Role) bool {
+		switch roleHint {
+		case "host":
+			return role == auth.RoleHost
+		case "player":
+			return role == auth.RolePlayer
+		default:
+			return true
+		}
+	}
+
 	if tok := strings.TrimSpace(r.URL.Query().Get("token")); tok != "" {
-		if role, pid, ok := signer.Verify(tok, roomCode); ok {
+		if role, pid, ok := signer.Verify(tok, roomCode); ok && matchesHint(role) {
 			return role, pid, true
 		}
 	}
-	if c, err := r.Cookie(auth.HostCookieName); err == nil {
-		if role, pid, ok := signer.Verify(c.Value, roomCode); ok {
-			return role, pid, true
+	if roleHint != "player" {
+		if c, err := r.Cookie(auth.HostCookieName); err == nil {
+			if role, pid, ok := signer.Verify(c.Value, roomCode); ok && matchesHint(role) {
+				return role, pid, true
+			}
 		}
 	}
-	if c, err := r.Cookie(auth.PlayerCookieName); err == nil {
-		if role, pid, ok := signer.Verify(c.Value, roomCode); ok {
-			return role, pid, true
+	if roleHint != "host" {
+		if c, err := r.Cookie(auth.PlayerCookieName); err == nil {
+			if role, pid, ok := signer.Verify(c.Value, roomCode); ok && matchesHint(role) {
+				return role, pid, true
+			}
 		}
 	}
 	return "", "", false
@@ -1878,18 +2092,7 @@ func globalRateLimitMiddleware(limiter *ipRateLimiter, next http.Handler) http.H
 }
 
 func isTrustedProxyAddr(remoteAddr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
-	if err != nil {
-		host = strings.TrimSpace(remoteAddr)
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	return auth.IsTrustedProxyAddr(remoteAddr)
 }
 
 func normalizeRateLimitIP(ip net.IP) string {

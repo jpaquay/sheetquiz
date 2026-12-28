@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -174,10 +175,35 @@ func setCookie(w http.ResponseWriter, r *http.Request, name, value string) {
 	})
 }
 
-// IsHTTPS detects HTTPS directly or via reverse-proxy headers.
+var _, trustedCGNATCIDR, _ = net.ParseCIDR("100.64.0.0/10")
+
+// IsTrustedProxyAddr reports whether remoteAddr belongs to a local, private,
+// link-local, or Cloud Run/CGNAT reverse proxy hop whose X-Forwarded-* headers may be trusted.
+func IsTrustedProxyAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || trustedCGNATCIDR.Contains(ip)
+}
+
+// IsHTTPS detects HTTPS directly or via trusted reverse-proxy headers.
 func IsHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
 	if r.TLS != nil {
 		return true
+	}
+	if r.RemoteAddr != "" && !IsTrustedProxyAddr(r.RemoteAddr) {
+		return false
 	}
 	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 	if idx := strings.Index(proto, ","); idx != -1 {

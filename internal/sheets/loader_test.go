@@ -870,3 +870,24 @@ func TestHomemadeFrenchAliasesMultiAccountAndOAuthFallback(t *testing.T) {
 		t.Fatalf("expected friendly .xlsx error, got: %v", err)
 	}
 }
+
+func TestSafeClientStripsAuthOnCrossHostRedirectAndOAuthRejectsRedirect(t *testing.T) {
+	pubClient := NewSafeHTTPClient(5 * time.Second)
+	originReq, _ := http.NewRequest(http.MethodGet, "https://docs.google.com/spreadsheets/d/123", nil)
+	redirReq, _ := http.NewRequest(http.MethodGet, "https://cdn.example.com/export.csv", nil)
+	redirReq.Header.Set("Authorization", "Bearer secret-tok")
+	redirReq.Header.Set("Cookie", "session=secret")
+	if err := pubClient.CheckRedirect(redirReq, []*http.Request{originReq}); err != nil {
+		t.Fatalf("unexpected error on public cross-host redirect: %v", err)
+	}
+	if redirReq.Header.Get("Authorization") != "" || redirReq.Header.Get("Cookie") != "" {
+		t.Fatalf("expected Authorization/Cookie stripped on cross-host redirect, got %v", redirReq.Header)
+	}
+
+	oauthClient := newSafeOAuthHTTPClient(5 * time.Second)
+	oauthOrigin, _ := http.NewRequest(http.MethodGet, "https://sheets.googleapis.com/v4/spreadsheets/123", nil)
+	oauthOffHost, _ := http.NewRequest(http.MethodGet, "https://evil.example.com/steal", nil)
+	if err := oauthClient.CheckRedirect(oauthOffHost, []*http.Request{oauthOrigin}); err == nil {
+		t.Fatal("expected OAuth client to block redirect off sheets.googleapis.com")
+	}
+}

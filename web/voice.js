@@ -34,6 +34,7 @@
   let roomCode = '';
   let hostToken = '';
   let ws = null;
+  let wsUseTokenFallback = false;
   let connectPromise = null;
   let pingTimer = 0;
 
@@ -281,7 +282,7 @@
   }
 
   function voiceWsUrl() {
-    const u = new URL(SQ.wsUrl(roomCode, hostToken));
+    const u = new URL(SQ.wsUrl(roomCode, wsUseTokenFallback ? hostToken : '', 'host'));
     u.pathname = u.pathname.replace(/\/ws$/, '/ws/voice');
     return u.toString();
   }
@@ -316,6 +317,7 @@
 
     connectPromise = new Promise((resolve, reject) => {
       let settled = false;
+      let didOpen = false;
       const socket = new WebSocket(voiceWsUrl());
       socket.binaryType = 'arraybuffer';
       ws = socket;
@@ -332,6 +334,7 @@
       const onOpen = () => {
         if (settled) return;
         settled = true;
+        didOpen = true;
         clearTimeout(timeoutId);
         connectPromise = null;
         startPingTimer(socket);
@@ -460,6 +463,9 @@
           clearPingTimer();
           if (!settled) {
             settled = true;
+            if (!didOpen && !wsUseTokenFallback && hostToken) {
+              wsUseTokenFallback = true;
+            }
             reject(new Error('Voice WebSocket closed'));
             return;
           }
@@ -583,6 +589,7 @@
   function setRoom(code, token) {
     if (roomCode !== code || hostToken !== token) {
       disconnect();
+      wsUseTokenFallback = false;
       roomCode = code || '';
       hostToken = token || '';
     }

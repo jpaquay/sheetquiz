@@ -75,6 +75,7 @@
   let readingFailsafeTimer = 0;
 
   let ws = null;
+  let wsUseTokenFallback = false;
   let roomCode = '';
   let hostToken = '';
   let timerRaf = 0;
@@ -352,10 +353,12 @@
     const info = authInfo;
 
     if (info.iap_required && info.authenticated && info.email && info.is_admin) {
-      iapBadge.textContent = t('admin_verified', { email: info.email });
-      iapBadge.classList.remove('hidden');
+      if (iapBadge) {
+        iapBadge.textContent = t('admin_verified', { email: info.email });
+        SQ.setVisible(iapBadge, true);
+      }
     } else if (iapBadge) {
-      iapBadge.classList.add('hidden');
+      SQ.setVisible(iapBadge, false);
     }
 
     hostBlockedByIAP = Boolean(info.iap_required && !info.is_admin);
@@ -554,6 +557,7 @@
   function startHostMode(code, token) {
     roomCode = code;
     hostToken = token || '';
+    wsUseTokenFallback = false;
     navOpen = isDesktopLayout();
     SQ.saveSession({ role: 'host', room: code, token: hostToken });
     window.location.hash = 'host';
@@ -574,10 +578,12 @@
       try { ws.close(); } catch (_) {}
     }
     wsConnState = 'connecting';
-    const socket = new WebSocket(SQ.wsUrl(roomCode, hostToken));
+    let didOpen = false;
+    const socket = new WebSocket(SQ.wsUrl(roomCode, wsUseTokenFallback ? hostToken : '', 'host'));
     ws = socket;
 
     socket.addEventListener('open', () => {
+      didOpen = true;
       reconnectDelay = 500;
       wsConnState = 'connected';
       if (hostState) syncHostConnUI();
@@ -599,6 +605,11 @@
         wsConnState = 'offline';
         roomCode = '';
         if (hostState) syncHostConnUI();
+        return;
+      }
+      if (!didOpen && !wsUseTokenFallback && hostToken) {
+        wsUseTokenFallback = true;
+        connectWS();
         return;
       }
       wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
@@ -906,7 +917,7 @@
         <div class="host-nav-head">
           <div>
             <div class="card-badge" id="host-nav-progress-badge"></div>
-            <h3 id="host-nav-title"></h3>
+            <h2 id="host-nav-title"></h2>
           </div>
           <button type="button" class="icon-btn" id="host-nav-close" aria-label="Close">✕</button>
         </div>
@@ -1369,7 +1380,11 @@
       });
     });
 
+    const opener = document.activeElement;
     SQ.wireDialogBackdrop(dlg);
+    dlg.addEventListener('close', () => {
+      if (opener && typeof opener.focus === 'function') opener.focus();
+    }, { once: true });
     dlg.showModal();
   }
 
@@ -1459,20 +1474,29 @@
     if (secEl) secEl.classList.remove('paused');
     if (!s.ends_at_unix_ms) return;
 
+    let lastShownSec = -1;
+    let lastUrgent = null;
     const tick = () => {
       if (!fill && !secEl) return;
       const serverNow = Date.now() + clockOffsetMs;
       const rem = Math.max(0, s.ends_at_unix_ms - serverNow);
       const ratio = Math.max(0, Math.min(1, rem / totalMs));
       const secLeft = Math.ceil(rem / 1000);
+      const isUrgent = secLeft <= 5 && rem > 0;
       if (fill) {
         fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
-        fill.classList.toggle('urgent', secLeft <= 5 && rem > 0);
+        if (isUrgent !== lastUrgent) {
+          fill.classList.toggle('urgent', isUrgent);
+        }
       }
-      if (secEl) {
+      if (secEl && (secLeft !== lastShownSec || isUrgent !== lastUrgent)) {
         secEl.textContent = `⏱ ${t('player_seconds_left', { s: secLeft })}`;
-        secEl.classList.toggle('urgent', secLeft <= 5 && rem > 0);
+        if (isUrgent !== lastUrgent) {
+          secEl.classList.toggle('urgent', isUrgent);
+        }
       }
+      lastShownSec = secLeft;
+      lastUrgent = isUrgent;
       if (secLeft > 0 && secLeft <= 5 && secLeft !== lastTickSec) {
         lastTickSec = secLeft;
         audio.playTick(secLeft <= 2);
@@ -1567,7 +1591,7 @@
   function renderHost() {
     cancelAnimationFrame(timerRaf);
     if (!hostState) {
-      hostView.innerHTML = `<div id="host-ws-banner-slot">${wsBannerHTML()}</div><div class="card"><p>${SQ.esc(t('connecting'))}</p></div>`;
+      hostView.innerHTML = `<div id="host-ws-banner-slot">${wsBannerHTML()}</div><div class="card"><h1 class="view-title">${SQ.esc(t('connecting'))}</h1></div>`;
       wireHostRetryBtn();
       return;
     }
@@ -1596,7 +1620,7 @@
         <div class="host-lobby">
           <div class="qr-panel">
             <div class="card-badge">${SQ.esc(t('scan_to_join'))}</div>
-            <button type="button" class="room-code-big room-code-copy-trigger" id="copy-room-code-big" data-copy-code="${SQ.esc(s.room_code)}" title="${SQ.esc(t('copy_code_btn'))}">${SQ.esc(s.room_code)}</button>
+            <button type="button" class="room-code-big room-code-copy-trigger" id="copy-room-code-big" data-copy-code="${SQ.esc(s.room_code)}" aria-label="${SQ.esc(t('copy_code_btn'))}: ${SQ.esc(s.room_code)}" title="${SQ.esc(t('copy_code_btn'))}">${SQ.esc(s.room_code)}</button>
             <div class="qr-frame" id="host-qr-frame">
               <img id="host-qr-img" src="${SQ.esc(qrSrc)}" alt="${SQ.esc(t('qr_alt', { code: s.room_code }))}" decoding="async">
             </div>
@@ -1611,13 +1635,13 @@
             <div class="host-header">
               <div>
                 <div class="card-badge">${SQ.esc(t('mode_questions', { mode: modeLabel, count: s.total_questions }))}</div>
-                <h2>🎯 ${SQ.esc(s.quiz_title)}</h2>
+                <h1 class="view-title">🎯 ${SQ.esc(s.quiz_title)}</h1>
               </div>
               <div class="host-header-actions">
                 ${lockedPillHTML}
                 ${lockBtnHTML}
                 ${navInlineBtnHTML(s)}
-                <button class="btn btn-primary" id="host-next-btn">${SQ.esc(t('start_quiz_btn'))}</button>
+                <button type="button" class="btn btn-primary" id="host-next-btn">${SQ.esc(t('start_quiz_btn'))}</button>
               </div>
             </div>
             ${renderVoiceBarHTML(s)}
@@ -1745,12 +1769,12 @@
               ${activeControls}
               ${lockBtnHTML}
               ${navInlineBtnHTML(s)}
-              <button class="btn btn-primary" id="host-next-btn">${SQ.esc(nextLabel)}</button>
+              <button type="button" class="btn btn-primary" id="host-next-btn">${SQ.esc(nextLabel)}</button>
             </div>
           </div>
           ${renderVoiceBarHTML(s)}
-          ${isReveal ? '' : '<div class="timer-track"><div class="timer-fill" id="host-timer-fill"></div></div>'}
-          <div class="question-prompt">${SQ.esc(q.prompt)}</div>
+          ${isReveal ? '' : '<div class="timer-track" aria-hidden="true"><div class="timer-fill" id="host-timer-fill"></div></div>'}
+          <h1 class="question-prompt">${SQ.esc(q.prompt)}</h1>
           ${imgHTML}
           ${bodyHTML}
           ${explanationHTML}
@@ -1780,13 +1804,13 @@
           <div class="host-header">
             <div>
               <div class="card-badge">${SQ.esc(t('after_question', { idx: s.question_index + 1, total: s.total_questions }))}</div>
-              <h2>${SQ.esc(t('leaderboard_top5'))}</h2>
+              <h1 class="view-title">${SQ.esc(t('leaderboard_top5'))}</h1>
             </div>
             <div class="host-header-actions">
               ${lockedPillHTML}
               ${lockBtnHTML}
               ${navInlineBtnHTML(s)}
-              <button class="btn btn-primary" id="host-next-btn">${SQ.esc(isLast ? t('show_podium_btn') : t('next_question_btn'))}</button>
+              <button type="button" class="btn btn-primary" id="host-next-btn">${SQ.esc(isLast ? t('show_podium_btn') : t('next_question_btn'))}</button>
             </div>
           </div>
           <div class="lb-list">${rows}</div>
@@ -1824,12 +1848,12 @@
           <div class="host-header">
             <div>
               <div class="card-badge">${SQ.esc(t('final_results'))}</div>
-              <h2>🏆 ${SQ.esc(s.quiz_title)}</h2>
+              <h1 class="view-title">🏆 ${SQ.esc(s.quiz_title)}</h1>
             </div>
             <div class="host-header-actions">
               ${navInlineBtnHTML(s)}
               <button type="button" class="btn btn-secondary" id="host-export-csv-btn">⬇ ${SQ.esc(t('host_export_csv_btn'))}</button>
-              <button class="btn btn-secondary" id="host-reset-btn">${SQ.esc(t('new_quiz_btn'))}</button>
+              <button type="button" class="btn btn-secondary" id="host-reset-btn">${SQ.esc(t('new_quiz_btn'))}</button>
             </div>
           </div>
           <div class="podium-grid">${top3 || `<p class="muted">${SQ.esc(t('no_players_joined'))}</p>`}</div>

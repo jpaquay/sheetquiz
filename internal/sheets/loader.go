@@ -118,7 +118,7 @@ func ExtractSheetID(raw string) (string, error) {
 
 // LoadFromURL fetches the Meta and Questions tabs from a public Google Sheet via gviz CSV.
 func LoadFromURL(ctx context.Context, rawURL string) (*QuizSpec, error) {
-	return loadFromURLWithClient(ctx, rawURL, "https://docs.google.com", NewSafeHTTPClient(10*time.Second))
+	return loadFromURLWithClient(ctx, rawURL, "https://docs.google.com", defaultSafePublicClient)
 }
 
 // LoadFromURLWithBase fetches the Meta and Questions tabs using a configurable base URL (for testing).
@@ -146,7 +146,7 @@ func loadFromURLWithClient(ctx context.Context, rawURL, baseURL string, client *
 
 // LoadFromURLWithOAuth fetches Meta and Questions tabs via the Google Sheets API v4 using a user OAuth token.
 func LoadFromURLWithOAuth(ctx context.Context, rawURL, accessToken string) (*QuizSpec, error) {
-	return loadFromURLWithOAuthClient(ctx, rawURL, accessToken, "https://sheets.googleapis.com", NewSafeHTTPClient(10*time.Second))
+	return loadFromURLWithOAuthClient(ctx, rawURL, accessToken, "https://sheets.googleapis.com", defaultSafeOAuthClient)
 }
 
 // LoadFromURLWithOAuthAndBase fetches Meta and Questions tabs via Sheets API v4 using a configurable base URL (for testing).
@@ -1189,20 +1189,52 @@ func safeDialWithDeps(
 	return nil, lastErr
 }
 
-// NewSafeHTTPClient returns an HTTP client whose transport blocks SSRF destinations on dial
-// and restricts redirects to safe https:// destinations.
+var (
+	safeHTTPTransport = func() *http.Transport {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.DialContext = SafeDialContext
+		tr.MaxIdleConns = 32
+		tr.MaxIdleConnsPerHost = 8
+		tr.IdleConnTimeout = 90 * time.Second
+		tr.TLSHandshakeTimeout = 5 * time.Second
+		return tr
+	}()
+	defaultSafePublicClient = NewSafeHTTPClient(10 * time.Second)
+	defaultSafeOAuthClient  = newSafeOAuthHTTPClient(10 * time.Second)
+)
+
+// NewSafeHTTPClient returns an HTTP client whose transport blocks SSRF destinations on dial,
+// restricts redirects to safe https:// destinations, and strips sensitive auth headers across hosts.
 func NewSafeHTTPClient(timeout time.Duration) *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.DialContext = SafeDialContext
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: tr,
+		Transport: safeHTTPTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
 			}
 			if err := validateHTTPSURL(req.URL.String(), true); err != nil {
 				return fmt.Errorf("blocked redirect destination: %w", err)
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+			}
+			return nil
+		},
+	}
+}
+
+func newSafeOAuthHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: safeHTTPTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if err := validateHTTPSURL(req.URL.String(), true); err != nil {
+				return fmt.Errorf("blocked redirect destination: %w", err)
+			}
+			if !strings.EqualFold(req.URL.Hostname(), "sheets.googleapis.com") {
+				return errors.New("blocked OAuth redirect off sheets.googleapis.com")
 			}
 			return nil
 		},

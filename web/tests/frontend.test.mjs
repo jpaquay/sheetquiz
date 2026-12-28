@@ -409,4 +409,88 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
       'host.js openGoogleDrivePicker must call requestPickerTokenAndShow synchronously when ready'
     );
   });
+
+  it('WCAG 2.2 AA contrast ratios >= 4.5:1 across all 4 CSS themes and reduced-motion/skip-link rules hold', () => {
+    const css = readWeb('styles.css');
+    const hexToRgb = (hex) => {
+      const clean = hex.replace('#', '');
+      const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+      return [
+        parseInt(full.slice(0, 2), 16) / 255,
+        parseInt(full.slice(2, 4), 16) / 255,
+        parseInt(full.slice(4, 6), 16) / 255,
+      ];
+    };
+    const luminance = (hex) => {
+      const [r, g, b] = hexToRgb(hex).map((v) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (hex1, hex2) => {
+      const l1 = luminance(hex1);
+      const l2 = luminance(hex2);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const extractBlock = (marker) => {
+      const idx = css.indexOf(marker);
+      assert.notEqual(idx, -1, `Missing theme selector ${marker}`);
+      const start = css.indexOf('{', idx);
+      const end = css.indexOf('}', start);
+      const vars = {};
+      for (const m of css.slice(start, end).matchAll(/(--[a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6})\s*;/g)) {
+        vars[m[1]] = m[2];
+      }
+      return vars;
+    };
+
+    const baseDark = extractBlock(':root,\n[data-theme="dark"]');
+    const baseLight = extractBlock('[data-theme="light"] {');
+    const xmasDark = { ...baseDark, ...extractBlock('[data-theme="dark"][data-season="christmas"]') };
+    const xmasLight = { ...baseLight, ...extractBlock('[data-theme="light"][data-season="christmas"]') };
+
+    for (const [name, vars] of [
+      ['dark', baseDark],
+      ['light', baseLight],
+      ['christmas-dark', xmasDark],
+      ['christmas-light', xmasLight],
+    ]) {
+      assert.ok(contrast(vars['--text'], vars['--bg']) >= 4.5, `${name}: skip-link / text vs bg contrast < 4.5`);
+      assert.ok(contrast(vars['--primary'], '#ffffff') >= 4.5, `${name}: --primary vs #fff contrast < 4.5`);
+      assert.ok(contrast(vars['--accent'], '#ffffff') >= 4.5, `${name}: --accent vs #fff contrast < 4.5`);
+      assert.ok(contrast(vars['--gold-btn-bg'], vars['--gold-btn-fg']) >= 4.5, `${name}: --gold-btn-bg vs --gold-btn-fg contrast < 4.5`);
+      for (let i = 0; i <= 3; i++) {
+        assert.ok(contrast(vars[`--opt-${i}`], '#ffffff') >= 4.5, `${name}: --opt-${i} vs #fff contrast < 4.5`);
+      }
+    }
+    assert.ok(css.includes('outline: 2px solid transparent;'), 'styles.css .field input must preserve forced-colors focus outline');
+    assert.ok(css.includes('.snowflakes {\n    display: none !important;'), 'prefers-reduced-motion must disable snowflakes');
+  });
+
+  it('adversarial security, a11y, and perf contracts hold across index/analytics/core/host/player', () => {
+    const html = readWeb('index.html');
+    const analytics = readWeb('analytics.js');
+    const core = readWeb('core.js');
+    const host = readWeb('host.js');
+    const player = readWeb('player.js');
+
+    // Performance: body scripts deferred, 60fps timers gate textContent writes cleanly.
+    for (const scriptName of ['i18n.js', 'sound.js', 'core.js', 'voice.js', 'host.js', 'player.js']) {
+      assert.ok(html.includes(`<script defer src="./${scriptName}">`), `${scriptName} must be loaded with defer`);
+    }
+    assert.ok(host.includes('lastShownSec') && player.includes('lastShownSec'), 'timer loops must only update DOM textContent when integer seconds change');
+
+    // Privacy: fail-closed consent state.
+    assert.ok(analytics.includes("return getCookie(CONSENT_COOKIE) === 'granted' ? 'granted' : 'denied';"), 'analytics.js getConsentState must fail closed to denied');
+
+    // Security: cookie-first WS URLs with role isolation (token omitted until fallback).
+    assert.ok(core.includes("if (role) u.searchParams.set('role', role);"), 'core.js wsUrl must support role hint');
+    assert.ok(host.includes("SQ.wsUrl(roomCode, wsUseTokenFallback ? hostToken : '', 'host')"), 'host.js must prefer cookie auth over ?token= WS URL');
+    assert.ok(player.includes("SQ.wsUrl(roomCode, wsUseTokenFallback ? playerToken : '', 'player')"), 'player.js must prefer cookie auth over ?token= WS URL');
+
+    // Accessibility: lang aria-pressed sync, backdrop guard, open input sr-only label, inert landing host card, H1 headings.
+    assert.ok(core.includes("frBtn.setAttribute('aria-pressed'"), 'core.js must sync aria-pressed on language buttons');
+    assert.ok(core.includes("dialogEl.dataset?.backdropWired === '1'"), 'core.js wireDialogBackdrop must be idempotent');
+    assert.ok(player.includes('<span class="sr-only">${SQ.esc(t(\'open_placeholder\'))}</span>'), 'player.js open-ended input must have an accessible label');
+    assert.ok(player.includes('SQ.setVisible(hostCard, false)'), 'player.js must use SQ.setVisible(hostCard, false) on room link landing');
+    assert.ok(host.includes('<h1 class="view-title">') && player.includes('<h1 class="view-title">'), 'host and player views must expose top-level H1 headings');
+  });
 });

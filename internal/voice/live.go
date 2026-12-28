@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -679,7 +680,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 					defer close(done)
 					if err := bridge.Speak(ctx, l, v, sc, qIdx, c.RequestID); err != nil {
 						if !errors.Is(err, context.Canceled) {
-							bridge.sendError(err.Error())
+							bridge.sendError(sanitizeClientVoiceError(err))
 						}
 					}
 				}(speakCtx, speakDone, cmd, script, lang, voice, snap.Index)
@@ -722,6 +723,8 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 
 type upstreamBridge struct {
 	cfg        Config
+	ctx        context.Context
+	cancel     context.CancelFunc
 	ctrlCh     chan outFrame
 	audioCh    chan outFrame
 	writerDone <-chan struct{}
@@ -740,8 +743,11 @@ type upstreamBridge struct {
 }
 
 func newUpstreamBridge(cfg Config, ctrlCh, audioCh chan outFrame, writerDone <-chan struct{}) *upstreamBridge {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &upstreamBridge{
 		cfg:        cfg,
+		ctx:        ctx,
+		cancel:     cancel,
 		ctrlCh:     ctrlCh,
 		audioCh:    audioCh,
 		writerDone: writerDone,
@@ -837,6 +843,7 @@ func (b *upstreamBridge) Close() {
 	b.turnActive = false
 	b.mu.Unlock()
 	if !alreadyClosed {
+		b.cancel()
 		close(b.doneCh)
 	}
 	if conn != nil {
@@ -1070,6 +1077,18 @@ func (b *upstreamBridge) dialAndSetup(ctx context.Context, lang, voice, resumeHa
 	return conn, nil
 }
 
+func sanitizeClientVoiceError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "gemini live error") && !strings.Contains(msg, "http") && !strings.Contains(msg, "key") {
+		return msg
+	}
+	log.Printf("voice bridge internal error: %v", err)
+	return "voice service temporarily unavailable"
+}
+
 func formatGeminiError(e *geminiErrorPayload) error {
 	msg := strings.TrimSpace(e.Message)
 	if msg == "" {
@@ -1110,7 +1129,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 	}
 	var pcmCarry []byte
 	for {
-		readCtx, cancel := context.WithTimeout(context.Background(), idleTimeout)
+		readCtx, cancel := context.WithTimeout(b.ctx, idleTimeout)
 		_, raw, err := conn.Read(readCtx)
 		cancel()
 		if err != nil {

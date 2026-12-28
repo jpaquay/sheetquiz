@@ -5,6 +5,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -133,5 +135,33 @@ func TestSignerRejectsPipeInPlayerID(t *testing.T) {
 	tok := payload + "|" + s.macHex(payload)
 	if _, _, ok := s.Verify(tok, "ROOM1"); ok {
 		t.Fatal("expected Verify to reject malformed pipe-delimited token")
+	}
+}
+
+func TestIsHTTPSTrustedProxyBoundary(t *testing.T) {
+	// Trusted proxy RemoteAddrs (loopback, RFC1918, CGNAT/Cloud Run Envoy, link-local) honor X-Forwarded-Proto.
+	for _, remote := range []string{"127.0.0.1:8080", "[::1]:443", "10.0.0.5:1234", "172.16.0.9:4321", "192.168.1.10:80", "100.64.1.2:8080", "169.254.1.1:80"} {
+		req := httptest.NewRequest(http.MethodGet, "http://quiz.netdev.be/", nil)
+		req.RemoteAddr = remote
+		req.Header.Set("X-Forwarded-Proto", "https")
+		if !IsTrustedProxyAddr(remote) {
+			t.Fatalf("expected IsTrustedProxyAddr(%q) = true", remote)
+		}
+		if !IsHTTPS(req) {
+			t.Fatalf("expected IsHTTPS=true for trusted proxy %q", remote)
+		}
+	}
+
+	// Untrusted public RemoteAddr cannot spoof X-Forwarded-Proto: https.
+	for _, remote := range []string{"198.51.100.44:12345", "203.0.113.10:5000", "2606:4700:4700::1111:443"} {
+		req := httptest.NewRequest(http.MethodGet, "http://quiz.netdev.be/", nil)
+		req.RemoteAddr = remote
+		req.Header.Set("X-Forwarded-Proto", "https")
+		if IsTrustedProxyAddr(remote) {
+			t.Fatalf("expected IsTrustedProxyAddr(%q) = false", remote)
+		}
+		if IsHTTPS(req) {
+			t.Fatalf("expected IsHTTPS=false for untrusted remote %q spoofing X-Forwarded-Proto", remote)
+		}
 	}
 }

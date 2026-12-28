@@ -5,10 +5,11 @@ window.SheetQuiz = (() => {
     return new URL(String(path).replace(/^\/+/, ''), baseDir).toString();
   }
 
-  function wsUrl(room, token) {
+  function wsUrl(room, token, role) {
     const u = new URL('ws', baseDir);
     u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
     u.searchParams.set('room', room);
+    if (role) u.searchParams.set('role', role);
     if (token) u.searchParams.set('token', token);
     return u.toString();
   }
@@ -332,7 +333,8 @@ window.SheetQuiz = (() => {
   }
 
   function wireDialogBackdrop(dialogEl) {
-    if (!dialogEl || 'closedBy' in HTMLDialogElement.prototype) return;
+    if (!dialogEl || dialogEl.dataset?.backdropWired === '1' || 'closedBy' in HTMLDialogElement.prototype) return;
+    if (dialogEl.dataset) dialogEl.dataset.backdropWired = '1';
     let pressedOutside = false;
     const isOutside = (e) => {
       const r = dialogEl.getBoundingClientRect();
@@ -440,7 +442,9 @@ window.SheetQuiz = (() => {
   function syncControls() {
     const lang = i18n.getLang();
     frBtn.classList.toggle('active', lang === 'fr');
+    frBtn.setAttribute('aria-pressed', lang === 'fr' ? 'true' : 'false');
     enBtn.classList.toggle('active', lang === 'en');
+    enBtn.setAttribute('aria-pressed', lang === 'en' ? 'true' : 'false');
 
     const isDark = document.documentElement.getAttribute('data-theme') !== 'light';
     themeBtn.innerHTML = isDark ? ICON_SUN : ICON_MOON;

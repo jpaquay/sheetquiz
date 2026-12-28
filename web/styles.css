@@ -17,10 +17,13 @@
   --link-fg: #93c5fd;
   --primary: #4f46e5;
   --primary-hover: #4338ca;
-  --accent: #059669;
-  --accent-hover: #047857;
+  --accent: #047857;
+  --accent-hover: #065f46;
   --gold: #d97706;
   --gold-hover: #b45309;
+  --gold-btn-bg: #f59e0b;
+  --gold-btn-hover: #d97706;
+  --gold-btn-fg: #0b1020;
   --gold-fg: #fbbf24;
   --danger-fg: #fda4af;
   --success-fg: #34d399;
@@ -36,8 +39,8 @@
   --glow-3: rgba(245, 158, 11, 0.12);
   --opt-0: #dc2626;
   --opt-1: #2563eb;
-  --opt-2: #d97706;
-  --opt-3: #16a34a;
+  --opt-2: #b45309;
+  --opt-3: #15803d;
   --radius: 16px;
 }
 
@@ -55,10 +58,13 @@
   --link-fg: #4338ca;
   --primary: #4f46e5;
   --primary-hover: #4338ca;
-  --accent: #059669;
-  --accent-hover: #047857;
+  --accent: #047857;
+  --accent-hover: #065f46;
   --gold: #b45309;
   --gold-hover: #92400e;
+  --gold-btn-bg: #b45309;
+  --gold-btn-hover: #92400e;
+  --gold-btn-fg: #ffffff;
   --gold-fg: #92400e;
   --danger-fg: #be123c;
   --success-fg: #047857;
@@ -74,8 +80,8 @@
   --glow-3: rgba(245, 158, 11, 0.08);
   --opt-0: #dc2626;
   --opt-1: #2563eb;
-  --opt-2: #d97706;
-  --opt-3: #16a34a;
+  --opt-2: #b45309;
+  --opt-3: #15803d;
   --radius: 16px;
 }
 
@@ -97,6 +103,9 @@
   --accent-hover: #166534;
   --gold: #d97706;
   --gold-hover: #b45309;
+  --gold-btn-bg: #f59e0b;
+  --gold-btn-hover: #d97706;
+  --gold-btn-fg: #071612;
   --gold-fg: #fbbf24;
   --badge-host-bg: rgba(220, 38, 38, 0.24);
   --badge-host-fg: #fecaca;
@@ -127,6 +136,9 @@
   --accent-hover: #166534;
   --gold: #b45309;
   --gold-hover: #92400e;
+  --gold-btn-bg: #b45309;
+  --gold-btn-hover: #92400e;
+  --gold-btn-fg: #ffffff;
   --gold-fg: #92400e;
   --badge-host-bg: rgba(200, 30, 30, 0.12);
   --badge-host-fg: #991b1b;
@@ -176,8 +188,8 @@ body {
   z-index: 200;
   padding: 8px 14px;
   border-radius: 999px;
-  background: var(--gold);
-  color: #0b1120;
+  background: var(--text);
+  color: var(--bg);
   font-weight: 700;
   font-size: 0.85rem;
   text-decoration: none;
@@ -185,7 +197,7 @@ body {
 
 .skip-link:focus {
   left: 12px;
-  outline: 2px solid var(--text);
+  outline: 2px solid var(--gold);
   outline-offset: 2px;
 }
 
@@ -625,7 +637,8 @@ html[data-season="christmas"] .edition-pill {
   box-shadow: var(--shadow);
 }
 
-.card h2 {
+.card h2,
+.card .view-title {
   margin: 10px 0 6px;
   font-size: 1.35rem;
 }
@@ -753,12 +766,17 @@ html[data-season="christmas"] .edition-pill {
   background: var(--surface-2);
   color: var(--text);
   font-size: 1rem;
-  outline: none;
+  outline: 2px solid transparent;
 }
 
 .field input:focus {
   border-color: var(--gold);
   box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.22);
+}
+
+.field input:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
 }
 
 .btn-row {
@@ -816,10 +834,11 @@ html[data-season="christmas"] .edition-pill {
 }
 
 .btn-gold {
-  background: var(--gold);
+  background: var(--gold-btn-bg);
+  color: var(--gold-btn-fg);
 }
 .btn-gold:hover:not(:disabled) {
-  background: var(--gold-hover);
+  background: var(--gold-btn-hover);
 }
 
 .btn-secondary {
@@ -1530,7 +1549,8 @@ html[data-season="christmas"] .edition-pill {
   background: rgba(244, 63, 94, 0.14);
 }
 
-.status-banner h2 {
+.status-banner h2,
+.status-banner .view-title {
   margin: 0 0 8px;
   font-size: 1.65rem;
 }
@@ -1681,6 +1701,14 @@ html[data-season="christmas"] .edition-pill {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .snowflakes {
+    display: none !important;
+  }
+
   html,
   body,
   .container,
@@ -1713,6 +1741,7 @@ html[data-season="christmas"] .edition-pill {
   padding: 16px 16px 10px;
 }
 
+.host-nav-head h2,
 .host-nav-head h3 {
   margin: 6px 0 0;
   font-size: 1.1rem;

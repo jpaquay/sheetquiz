@@ -1968,20 +1968,27 @@ func TestReclaimOfflineSeatAndHostMerge(t *testing.T) {
 	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_LOCK", Locked: &locked})
 	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool { return m.Locked })
 
-	// Offline nickname reclaim works even while room is locked and preserves ID & score.
-	reclaimed, isReclaimed, err := room.JoinOrReclaimPlayer(ctx, "mamie", "")
-	if err != nil || !isReclaimed || reclaimed.ID != p1.ID || reclaimed.Score != 1000 {
-		t.Fatalf("offline nickname reclaim failed: player=%+v reclaimed=%v err=%v", reclaimed, isReclaimed, err)
-	}
-	// Cookie token silent reclaim (empty name) also works while locked.
+	// Cookie token silent reclaim succeeds even while room is locked and preserves ID & score.
 	reclaimedCookie, isCookieReclaimed, err := room.JoinOrReclaimPlayer(ctx, "", p1.ID)
-	if err != nil || !isCookieReclaimed || reclaimedCookie.ID != p1.ID {
-		t.Fatalf("cookie reclaim failed: player=%+v reclaimed=%v err=%v", reclaimedCookie, isCookieReclaimed, err)
+	if err != nil || !isCookieReclaimed || reclaimedCookie.ID != p1.ID || reclaimedCookie.Score != 1000 {
+		t.Fatalf("cookie reclaim failed while locked: player=%+v reclaimed=%v err=%v", reclaimedCookie, isCookieReclaimed, err)
 	}
 
-	// Host duplicate merge: Mamie connects, a duplicate "Mamie #2" joins (after unlock), answers Q1, and host merges Mamie #2 -> Mamie.
+	// Unauthenticated (cookieless) nickname reclaim MUST be rejected while room is locked.
+	if _, _, err := room.JoinOrReclaimPlayer(ctx, "mamie", ""); !errors.Is(err, ErrRoomLocked) {
+		t.Fatalf("expected ErrRoomLocked on cookieless nickname reclaim while locked, got %v", err)
+	}
+
+	// After unlocking, offline nickname reclaim succeeds cleanly and preserves ID & score.
 	unlocked := false
 	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_LOCK", Locked: &unlocked})
+	_ = drainStateSync(t, hostConn.SendCh, func(m StateSyncMsg) bool { return !m.Locked })
+	reclaimed, isReclaimed, err := room.JoinOrReclaimPlayer(ctx, "mamie", "")
+	if err != nil || !isReclaimed || reclaimed.ID != p1.ID || reclaimed.Score != 1000 {
+		t.Fatalf("offline nickname reclaim after unlock failed: player=%+v reclaimed=%v err=%v", reclaimed, isReclaimed, err)
+	}
+
+	// Host duplicate merge: Mamie connects, a duplicate "Mamie #2" joins, answers Q1, and host merges Mamie #2 -> Mamie.
 	p1Reconn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
 	room.Register(p1Reconn)
 	p2, _, err := room.JoinOrReclaimPlayer(ctx, "Mamie #2", "")
@@ -2010,5 +2017,107 @@ func TestReclaimOfflineSeatAndHostMerge(t *testing.T) {
 	})
 	if mergedSync.Players[0].Name != "Mamie" || (mergedSync.Players[0].ID != p1.ID && mergedSync.Players[0].ID != p1.PublicID) || mergedSync.Players[0].Streak != 2 {
 		t.Fatalf("expected merged score 2100 & streak 2 on Mamie (%q / %q), got %+v", p1.ID, p1.PublicID, mergedSync.Players)
+	}
+}
+
+func TestWebSocketConnectionCapsPerPlayerAndHost(t *testing.T) {
+	hub := NewHub(30*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	ctx := context.Background()
+	p1, _, err := room.JoinOrReclaimPlayer(ctx, "Alice", "")
+	if err != nil {
+		t.Fatalf("Join p1: %v", err)
+	}
+
+	// Register MaxConnsPerPlayer + 2 connections for Alice -> capped at MaxConnsPerPlayer, oldest evicted.
+	playerConns := make([]*ClientConn, MaxConnsPerPlayer+2)
+	for i := range playerConns {
+		playerConns[i] = &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 16)}
+		room.Register(playerConns[i])
+	}
+	// Register MaxConnsPerHost + 2 host connections -> capped at MaxConnsPerHost, oldest evicted.
+	hostConns := make([]*ClientConn, MaxConnsPerHost+2)
+	for i := range hostConns {
+		hostConns[i] = &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 16)}
+		room.Register(hostConns[i])
+	}
+
+	// Force actor sync before reading ConnectedCount / checking closed channels.
+	_, err = room.Info(ctx)
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if got, want := room.ConnectedCount(), MaxConnsPerPlayer+MaxConnsPerHost; got != want {
+		t.Fatalf("ConnectedCount = %d, want %d", got, want)
+	}
+	for i := 0; i < 2; i++ {
+		if !playerConns[i].closed.Load() {
+			t.Fatalf("expected oldest player conn %d to be closed", i)
+		}
+		if !hostConns[i].closed.Load() {
+			t.Fatalf("expected oldest host conn %d to be closed", i)
+		}
+	}
+	if playerConns[MaxConnsPerPlayer+1].closed.Load() || hostConns[MaxConnsPerHost+1].closed.Load() {
+		t.Fatal("newest player/host connections should remain open")
+	}
+}
+
+func BenchmarkRoomBroadcastStateSync(b *testing.B) {
+	qList := make([]sheets.QuestionSpec, 50)
+	for i := range qList {
+		qList[i] = sheets.QuestionSpec{
+			Index:        i,
+			Type:         sheets.QuestionTypeMCQ,
+			Prompt:       fmt.Sprintf("Question %d?", i+1),
+			Options:      []string{"Alpha", "Beta", "Gamma", "Delta"},
+			CorrectIndex: 1,
+			TimeSec:      20,
+		}
+	}
+	quiz := &sheets.QuizSpec{
+		SheetID:        "bench-room",
+		Title:          "Benchmark Quiz",
+		DefaultTimeSec: 20,
+		ScoringMode:    "speed",
+		Questions:      qList,
+	}
+	hub := NewHub(30*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(quiz)
+	if err != nil {
+		b.Fatalf("CreateRoom: %v", err)
+	}
+	ctx := context.Background()
+	for i := 0; i < 50; i++ {
+		p, _, err := room.JoinOrReclaimPlayer(ctx, fmt.Sprintf("P%02d", i), "")
+		if err != nil {
+			b.Fatalf("Join: %v", err)
+		}
+		c := &ClientConn{ID: p.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 4096)}
+		room.Register(c)
+		go func(ch chan []byte) {
+			for range ch {
+			}
+		}(c.SendCh)
+	}
+	for h := 0; h < 3; h++ {
+		hc := &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 4096)}
+		room.Register(hc)
+		go func(ch chan []byte) {
+			for range ch {
+			}
+		}(hc.SendCh)
+	}
+	_, _ = room.Info(ctx)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := room.buildStateSyncSnapshot()
+		room.broadcastStateSyncWithSnapshot(&snap)
 	}
 }

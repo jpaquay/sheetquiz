@@ -25,6 +25,7 @@
   let isKicked = false;
 
   let ws = null;
+  let wsUseTokenFallback = false;
   let roomCode = '';
   let playerToken = '';
   let playerName = '';
@@ -110,6 +111,7 @@
     roomCode = code;
     playerToken = token || '';
     playerName = name || '';
+    wsUseTokenFallback = false;
     SQ.saveSession({ role: 'player', room: roomCode, token: playerToken, name: playerName });
     SQ.setVisible(landingView, false);
     SQ.setVisible(hostView, false);
@@ -123,10 +125,12 @@
       try { ws.close(); } catch (_) {}
     }
     wsConnState = 'connecting';
-    const socket = new WebSocket(SQ.wsUrl(roomCode, playerToken));
+    let didOpen = false;
+    const socket = new WebSocket(SQ.wsUrl(roomCode, wsUseTokenFallback ? playerToken : '', 'player'));
     ws = socket;
 
     socket.addEventListener('open', () => {
+      didOpen = true;
       reconnectDelay = 500;
       wsConnState = 'connected';
       if (playerState) syncPlayerConnUI();
@@ -226,6 +230,11 @@
         wsConnState = 'offline';
         roomCode = '';
         if (playerState) syncPlayerConnUI();
+        return;
+      }
+      if (!didOpen && !wsUseTokenFallback && playerToken) {
+        wsUseTokenFallback = true;
+        connectWS();
         return;
       }
       wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
@@ -417,20 +426,29 @@
     if (secEl) secEl.classList.remove('paused');
     if (!s.ends_at_unix_ms) return;
 
+    let lastShownSec = -1;
+    let lastUrgent = null;
     const tick = () => {
       if (!fill && !secEl) return;
       const serverNow = Date.now() + clockOffsetMs;
       const rem = Math.max(0, s.ends_at_unix_ms - serverNow);
       const ratio = Math.max(0, Math.min(1, rem / totalMs));
       const secLeft = Math.ceil(rem / 1000);
+      const isUrgent = secLeft <= 5 && rem > 0;
       if (fill) {
         fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
-        fill.classList.toggle('urgent', secLeft <= 5 && rem > 0);
+        if (isUrgent !== lastUrgent) {
+          fill.classList.toggle('urgent', isUrgent);
+        }
       }
-      if (secEl) {
+      if (secEl && (secLeft !== lastShownSec || isUrgent !== lastUrgent)) {
         secEl.textContent = `⏱ ${t('player_seconds_left', { s: secLeft })}`;
-        secEl.classList.toggle('urgent', secLeft <= 5 && rem > 0);
+        if (isUrgent !== lastUrgent) {
+          secEl.classList.toggle('urgent', isUrgent);
+        }
       }
+      lastShownSec = secLeft;
+      lastUrgent = isUrgent;
       if (rem > 0) {
         timerRaf = requestAnimationFrame(tick);
       }
@@ -471,7 +489,7 @@
       playerView.innerHTML = `
         <div class="player-shell">
           <div class="status-banner bad">
-            <h2>${SQ.esc(t('kicked_title'))}</h2>
+            <h1 class="view-title">${SQ.esc(t('kicked_title'))}</h1>
             <p class="muted">${SQ.esc(t('kicked_desc'))}</p>
             <div class="player-leave-wrap">
               <button type="button" class="btn btn-secondary" id="player-kicked-home-btn">${SQ.esc(t('kicked_home_btn'))}</button>
@@ -489,7 +507,7 @@
     }
 
     if (!playerState) {
-      playerView.innerHTML = `<div class="player-shell"><div id="player-ws-banner-slot">${banner}</div><div class="status-banner"><h2>${SQ.esc(t('connecting'))}</h2></div></div>`;
+      playerView.innerHTML = `<div class="player-shell"><div id="player-ws-banner-slot">${banner}</div><div class="status-banner"><h1 class="view-title">${SQ.esc(t('connecting'))}</h1></div></div>`;
       wirePlayerRetryBtn();
       return;
     }
@@ -503,7 +521,7 @@
       body = `
         <div class="status-banner">
           <div class="card-badge accent">${SQ.esc(t('youre_in'))}</div>
-          <h2>🎯 ${SQ.esc(self.name)}</h2>
+          <h1 class="view-title">🎯 ${SQ.esc(self.name)}</h1>
           <p class="muted">${t('room_line', { code: SQ.esc(s.room_code), title: SQ.esc(s.quiz_title) })}</p>
           <p class="muted">${SQ.esc(t('wait_host_start'))}</p>
         </div>
@@ -539,7 +557,7 @@
             <span class="pill">${SQ.esc(t('pts', { n: self.score }))}</span>
           </div>
         </div>
-        <div class="timer-track"><div class="timer-fill" id="player-timer-fill"></div></div>
+        <div class="timer-track" aria-hidden="true"><div class="timer-fill" id="player-timer-fill"></div></div>
         ${readingBanner}
       `;
 
@@ -557,7 +575,7 @@
             ${timerHeader}
             <div class="status-banner player-locked-banner">
               <div class="card-badge accent">✓ ${SQ.esc(t('answer_locked'))}</div>
-              <h2>${SQ.esc(t('waiting_others'))}</h2>
+              <h1 class="view-title">${SQ.esc(t('waiting_others'))}</h1>
               ${choiceBadge}
               <div class="player-context-box">
                 <p class="player-context-prompt">${SQ.esc(q.prompt)}</p>
@@ -574,12 +592,13 @@
         body = `
           <div class="card">
             ${timerHeader}
-            <div class="player-question-prompt">${SQ.esc(q.prompt)}</div>
+            <h1 class="player-question-prompt">${SQ.esc(q.prompt)}</h1>
             ${imgHTML}
             <p class="muted player-open-hint">${SQ.esc(t(hintKey))}</p>
             ${tol}
             <form id="player-open-form" class="stack player-open-form">
               <label class="field">
+                <span class="sr-only">${SQ.esc(t('open_placeholder'))}</span>
                 <input id="player-open-input" type="text" inputmode="${inputMode}" enterkeyhint="send" maxlength="120" placeholder="${SQ.esc(t('open_placeholder'))}" autocomplete="off" ${inputDisabled ? 'disabled' : ''} required>
               </label>
               <button type="submit" class="btn btn-accent" ${inputDisabled ? 'disabled' : ''}>${SQ.esc(t('send_answer_btn'))}</button>
@@ -596,7 +615,7 @@
         body = `
           <div class="card">
             ${timerHeader}
-            <div class="player-question-prompt">${SQ.esc(q.prompt)}</div>
+            <h1 class="player-question-prompt">${SQ.esc(q.prompt)}</h1>
             ${imgHTML}
             <p class="muted small player-open-hint">${SQ.esc(t('player_pick_answer'))}</p>
             <div class="player-pad">${buttons}</div>
@@ -639,7 +658,7 @@
       body = `
         <div class="status-banner ${cls}">
           ${practicePill}
-          <h2>${SQ.esc(title)}</h2>
+          <h1 class="view-title">${SQ.esc(title)}</h1>
           ${promptRecap}
           ${streakText}
           ${scoreFooter}
@@ -649,7 +668,7 @@
       body = `
         <div class="status-banner">
           <div class="card-badge">${SQ.esc(t('standings'))}</div>
-          <h2>${SQ.esc(t('rank_hash', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h2>
+          <h1 class="view-title">${SQ.esc(t('rank_hash', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
           <p class="player-standing-pts"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
           <p class="muted">${SQ.esc(t('next_q_soon'))}</p>
           ${miniLeaderboardHTML(s.leaderboard)}
@@ -659,7 +678,7 @@
       body = `
         <div class="status-banner good">
           <div class="card-badge accent">🏆 ${SQ.esc(t('game_complete'))}</div>
-          <h2>${SQ.esc(t('final_rank', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h2>
+          <h1 class="view-title">${SQ.esc(t('final_rank', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
           <p class="player-standing-pts"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
           ${miniLeaderboardHTML(s.leaderboard)}
           <div class="player-leave-wrap">
@@ -788,7 +807,7 @@
         }
       } catch (_) {}
       codeInput.value = urlRoom;
-      if (hostCard) hostCard.classList.add('hidden');
+      SQ.setVisible(hostCard, false);
       previewRoom(urlRoom);
       setTimeout(() => nameInput.focus(), 50);
       return;

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -991,5 +992,185 @@ func TestPlayerSessionCookieReclaimAndRoomConfig(t *testing.T) {
 	_ = rejoinResp.Body.Close()
 	if rejoinResp.StatusCode != http.StatusOK || !rejoined.Reclaimed || rejoined.PlayerID != joined.PlayerID || rejoined.Name != "Mamie" {
 		t.Fatalf("expected 200 reclaimed=true for cookie rejoin: status=%d body=%+v", rejoinResp.StatusCode, rejoined)
+	}
+}
+
+func TestSecurityA11yPerfHardening(t *testing.T) {
+	signer, err := auth.NewSigner("hardening-test-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	iap := auth.NewIAPVerifier(auth.IAPConfig{Required: false})
+	origins := allowedOriginPatterns("https://quiz.example.com", "", "")
+	publicBaseURL := "https://quiz.example.com"
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(buildAppHandler(mux, hub, signer, iap, nil, nil, publicBaseURL, "", origins, "", ""))
+	defer srv.Close()
+
+	// 1. /robots.txt returns 200 text/plain disallowing /api/ and /ws.
+	robResp, err := http.Get(srv.URL + "/robots.txt")
+	if err != nil {
+		t.Fatalf("GET /robots.txt: %v", err)
+	}
+	robBody, _ := io.ReadAll(robResp.Body)
+	_ = robResp.Body.Close()
+	if robResp.StatusCode != http.StatusOK || !strings.HasPrefix(robResp.Header.Get("Content-Type"), "text/plain") {
+		t.Fatalf("robots.txt status=%d ct=%q", robResp.StatusCode, robResp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(robBody), "Disallow: /api/") || !strings.Contains(string(robBody), "Disallow: /ws") {
+		t.Fatalf("unexpected robots.txt body: %q", string(robBody))
+	}
+
+	// 2. Pre-compressed static assets (/core.js, /styles.css, /) include ETag, Content-Encoding: gzip, Content-Length, and 304 on If-None-Match.
+	noDecompClient := &http.Client{
+		Transport: &http.Transport{DisableCompression: true},
+	}
+	for _, p := range []string{"/", "/core.js", "/styles.css"} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+p, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		resp, err := noDecompClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d", p, resp.StatusCode)
+		}
+		if ce := resp.Header.Get("Content-Encoding"); ce != "gzip" {
+			t.Fatalf("GET %s Content-Encoding=%q, want gzip", p, ce)
+		}
+		if resp.Header.Get("Content-Length") == "" {
+			t.Fatalf("GET %s missing Content-Length on pre-compressed asset", p)
+		}
+		etag := resp.Header.Get("ETag")
+		if etag == "" {
+			t.Fatalf("GET %s missing ETag", p)
+		}
+		condReq, _ := http.NewRequest(http.MethodGet, srv.URL+p, nil)
+		condReq.Header.Set("Accept-Encoding", "gzip")
+		condReq.Header.Set("If-None-Match", etag)
+		condResp, err := noDecompClient.Do(condReq)
+		if err != nil {
+			t.Fatalf("conditional GET %s: %v", p, err)
+		}
+		condBody, _ := io.ReadAll(condResp.Body)
+		_ = condResp.Body.Close()
+		if condResp.StatusCode != http.StatusNotModified || len(condBody) != 0 {
+			t.Fatalf("conditional GET %s status=%d len=%d, want 304 empty", p, condResp.StatusCode, len(condBody))
+		}
+	}
+
+	// 3. Create room + join player to get both sq_host and sq_player cookies.
+	createResp, err := http.Post(srv.URL+"/api/rooms", "application/json", strings.NewReader(`{"demo":true}`))
+	if err != nil {
+		t.Fatalf("POST /api/rooms: %v", err)
+	}
+	var created struct {
+		RoomCode  string `json:"room_code"`
+		HostToken string `json:"host_token"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	_ = createResp.Body.Close()
+	var hostCookie *http.Cookie
+	for _, c := range createResp.Cookies() {
+		if c.Name == auth.HostCookieName {
+			hostCookie = c
+		}
+	}
+	if hostCookie == nil {
+		t.Fatal("missing host cookie")
+	}
+
+	joinResp, err := http.Post(srv.URL+"/api/rooms/"+created.RoomCode+"/join", "application/json", strings.NewReader(`{"name":"Ada"}`))
+	if err != nil {
+		t.Fatalf("POST join: %v", err)
+	}
+	var joined struct {
+		PlayerToken string `json:"player_token"`
+	}
+	_ = json.NewDecoder(joinResp.Body).Decode(&joined)
+	_ = joinResp.Body.Close()
+	var playerCookie *http.Cookie
+	for _, c := range joinResp.Cookies() {
+		if c.Name == auth.PlayerCookieName {
+			playerCookie = c
+		}
+	}
+	if playerCookie == nil {
+		t.Fatal("missing player cookie")
+	}
+
+	// 4. export.csv must reject ?token= query parameter (only Authorization Bearer or sq_host cookie allowed).
+	qTokReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/rooms/"+created.RoomCode+"/export.csv?token="+url.QueryEscape(created.HostToken), nil)
+	qTokResp, err := http.DefaultClient.Do(qTokReq)
+	if err != nil {
+		t.Fatalf("GET export.csv?token=: %v", err)
+	}
+	_ = qTokResp.Body.Close()
+	if qTokResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("export.csv?token= status=%d, want 401", qTokResp.StatusCode)
+	}
+
+	// 5. Cookie-first WS with role=player selects sq_player even when sq_host cookie is also present (no role confusion),
+	// and role=host authenticates via sq_host cookie without ?token= in URL.
+	wsBase := strings.Replace(srv.URL, "http://", "ws://", 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	readStateSync := func(conn *websocket.Conn) (game.StateSyncMsg, error) {
+		for i := 0; i < 4; i++ {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return game.StateSyncMsg{}, err
+			}
+			var s game.StateSyncMsg
+			if err := json.Unmarshal(raw, &s); err == nil && s.Type == "STATE_SYNC" {
+				return s, nil
+			}
+		}
+		return game.StateSyncMsg{}, fmt.Errorf("STATE_SYNC not received")
+	}
+
+	playerHdr := http.Header{}
+	playerHdr.Add("Cookie", hostCookie.String())
+	playerHdr.Add("Cookie", playerCookie.String())
+	pConn, _, err := websocket.Dial(ctx, wsBase+"/ws?room="+created.RoomCode+"&role=player", &websocket.DialOptions{HTTPHeader: playerHdr})
+	if err != nil {
+		t.Fatalf("dial cookie player WS: %v", err)
+	}
+	defer pConn.CloseNow()
+	pSync, err := readStateSync(pConn)
+	if err != nil || pSync.IsHost || pSync.Self == nil || pSync.Self.Name != "Ada" {
+		t.Fatalf("expected player StateSync (IsHost=false, Self=Ada), got err=%v sync=%+v", err, pSync)
+	}
+
+	hostHdr := http.Header{}
+	hostHdr.Add("Cookie", hostCookie.String())
+	hConn, _, err := websocket.Dial(ctx, wsBase+"/ws?room="+created.RoomCode+"&role=host", &websocket.DialOptions{HTTPHeader: hostHdr})
+	if err != nil {
+		t.Fatalf("dial cookie host WS: %v", err)
+	}
+	defer hConn.CloseNow()
+	hSync, err := readStateSync(hConn)
+	if err != nil || !hSync.IsHost {
+		t.Fatalf("expected host StateSync (IsHost=true), got err=%v sync=%+v", err, hSync)
+	}
+
+	// 6. Global WS connection cap rejects excess upgrades with 503 Service Unavailable.
+	oldCap := atomic.LoadInt32(&maxGlobalWSConns)
+	atomic.StoreInt32(&maxGlobalWSConns, 2) // pConn + hConn already consume 2 slots
+	defer atomic.StoreInt32(&maxGlobalWSConns, oldCap)
+
+	_, capResp, capErr := websocket.Dial(ctx, wsBase+"/ws?room="+created.RoomCode+"&role=player", &websocket.DialOptions{HTTPHeader: playerHdr})
+	if capErr == nil || capResp == nil || capResp.StatusCode != http.StatusServiceUnavailable {
+		status := 0
+		if capResp != nil {
+			status = capResp.StatusCode
+		}
+		t.Fatalf("expected 503 when global WS cap reached, got status=%d err=%v", status, capErr)
 	}
 }

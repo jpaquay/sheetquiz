@@ -490,8 +490,10 @@ func (g *GoogleOAuth) redirectURL(r *http.Request) string {
 		scheme = "https"
 	}
 	host := sanitizeHostHeader(r.Host)
-	if fwd := sanitizeHostHeader(r.Header.Get("X-Forwarded-Host")); fwd != "" {
-		host = fwd
+	if r.RemoteAddr == "" || IsTrustedProxyAddr(r.RemoteAddr) {
+		if fwd := sanitizeHostHeader(r.Header.Get("X-Forwarded-Host")); fwd != "" {
+			host = fwd
+		}
 	}
 	if host == "" {
 		host = "localhost"

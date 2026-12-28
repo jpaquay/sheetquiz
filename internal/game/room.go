@@ -27,7 +27,11 @@ import (
 )
 
 // DefaultMaxPlayers bounds per-room players to protect memory on 512Mi instances.
-const DefaultMaxPlayers = 200
+const (
+	DefaultMaxPlayers = 200
+	MaxConnsPerPlayer = 3
+	MaxConnsPerHost   = 6
+)
 
 const maxNicknameRunes = 24
 
@@ -42,12 +46,13 @@ var (
 
 // ClientConn represents a connected WebSocket client (host or player).
 type ClientConn struct {
-	ID        string
-	IsHost    bool
-	Conn      *websocket.Conn
-	SendCh    chan []byte
-	closeOnce sync.Once
-	closed    atomic.Bool
+	ID           string
+	IsHost       bool
+	Conn         *websocket.Conn
+	SendCh       chan []byte
+	connectedSeq uint64
+	closeOnce    sync.Once
+	closed       atomic.Bool
 }
 
 // Enqueue schedules a serialized JSON frame for asynchronous delivery without blocking the room actor.
@@ -159,6 +164,7 @@ type Room struct {
 	CompletedOrder   []int
 	prevRanks        map[string]int
 	nextPublicID     int
+	nextConnSeq      uint64
 	webhookSent      bool
 
 	Players         map[string]*PlayerState
@@ -645,6 +651,8 @@ func (r *Room) addClient(c *ClientConn) {
 		r.removeClient(old)
 		old.closeSend()
 	}
+	r.nextConnSeq++
+	c.connectedSeq = r.nextConnSeq
 	r.Clients[c.Conn] = c
 	if c.IsHost {
 		r.hostClients[c.Conn] = c
@@ -657,6 +665,19 @@ func (r *Room) addClient(c *ClientConn) {
 		conns[c.Conn] = c
 	}
 	r.connectedClients.Store(int32(len(r.Clients)))
+}
+
+func evictOldestClient(pool map[*websocket.Conn]*ClientConn, r *Room) {
+	var oldest *ClientConn
+	for _, existing := range pool {
+		if oldest == nil || existing.connectedSeq < oldest.connectedSeq {
+			oldest = existing
+		}
+	}
+	if oldest != nil {
+		r.removeClient(oldest)
+		oldest.closeSend()
+	}
 }
 
 func (r *Room) removeClient(c *ClientConn) {
@@ -693,10 +714,21 @@ func (r *Room) handleRegister(c *ClientConn) {
 			return
 		}
 	}
-	maxClients := r.maxPlayersLimit()*2 + 16
-	if !c.IsHost && len(r.Clients) >= maxClients {
-		c.closeSend()
-		return
+	if c.IsHost {
+		for len(r.hostClients) >= MaxConnsPerHost {
+			evictOldestClient(r.hostClients, r)
+		}
+	} else {
+		if conns := r.clientsByPlayer[c.ID]; len(conns) >= MaxConnsPerPlayer {
+			for len(conns) >= MaxConnsPerPlayer {
+				evictOldestClient(conns, r)
+			}
+		}
+		maxClients := r.maxPlayersLimit()*MaxConnsPerPlayer + MaxConnsPerHost
+		if len(r.Clients) >= maxClients {
+			c.closeSend()
+			return
+		}
 	}
 	r.addClient(c)
 	if !c.IsHost {
@@ -795,7 +827,14 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 		return PlayerState{}, false, ErrEmptyNickname
 	}
 
-	// 2. Offline nickname reclaim: restore score, streak, and podium position if a previously connected player dropped.
+	// 2. When the room is locked, reject unauthenticated (cookieless) joins and seat reclaims
+	// so attackers cannot hijack an offline player's score/identity by guessing a visible nickname.
+	if r.Locked {
+		return PlayerState{}, false, ErrRoomLocked
+	}
+
+	// 3. Offline nickname reclaim (unlocked rooms): restore score, streak, and podium position
+	// if a previously connected player dropped without preserving their cookie.
 	if normKey != "" {
 		var exactOffline *PlayerState
 		var foldedOffline *PlayerState
@@ -824,9 +863,6 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 		}
 	}
 
-	if r.Locked {
-		return PlayerState{}, false, ErrRoomLocked
-	}
 	if len(r.Players) >= r.maxPlayersLimit() {
 		return PlayerState{}, false, ErrRoomFull
 	}
@@ -1982,6 +2018,8 @@ type stateSyncSnapshot struct {
 	totalConnected    int
 	qStatus           QuestionStatus
 	completed         int
+	scoredTotal       int
+	scoredCompleted   int
 	question          *PublicQuestion
 	counts            []int
 	openAnswers       []OpenAnswerEntry
@@ -1998,6 +2036,7 @@ type stateSyncSnapshot struct {
 	hostNavBuilt      bool
 	hostNav           []QuestionNavItem
 	hostDoneCount     int
+	hostSyncBytes     []byte
 }
 
 type stateSyncWire struct {
@@ -2050,16 +2089,19 @@ func (r *Room) buildStateSyncSnapshot() stateSyncSnapshot {
 	if r.QIndex >= 0 && r.QIndex < len(r.QuestionStatuses) {
 		qStatus = r.QuestionStatuses[r.QIndex]
 	}
+	scoredTotal, scoredCompleted := r.scoredProgressCounts()
 
 	snap := stateSyncSnapshot{
-		nowMs:          time.Now().UTC().UnixMilli(),
-		lb:             pubLB,
-		rankByID:       rankByID,
-		rankDeltaByID:  rankDeltaByID,
-		answered:       answered,
-		totalConnected: totalConnected,
-		qStatus:        qStatus,
-		completed:      len(r.CompletedOrder),
+		nowMs:           time.Now().UTC().UnixMilli(),
+		lb:              pubLB,
+		rankByID:        rankByID,
+		rankDeltaByID:   rankDeltaByID,
+		answered:        answered,
+		totalConnected:  totalConnected,
+		qStatus:         qStatus,
+		completed:       len(r.CompletedOrder),
+		scoredTotal:     scoredTotal,
+		scoredCompleted: scoredCompleted,
 	}
 
 	if r.Phase != PhaseLobby && r.Phase != PhasePodium && r.QIndex >= 0 && r.QIndex < len(r.Quiz.Questions) {
@@ -2241,7 +2283,9 @@ func (r *Room) scoredProgressCounts() (scoredTotal, scoredCompleted int) {
 }
 
 func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot) bool {
-	scoredTotal, scoredCompleted := r.scoredProgressCounts()
+	if c.IsHost && len(snap.hostSyncBytes) > 0 {
+		return r.sendToClient(c, snap.hostSyncBytes)
+	}
 	wire := stateSyncWire{
 		Type:            "STATE_SYNC",
 		RoomCode:        r.Code,
@@ -2258,8 +2302,8 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot)
 		QuestionIndex:   r.QIndex,
 		TotalQuestions:  len(r.Quiz.Questions),
 		CompletedCount:  snap.completed,
-		ScoredTotal:     scoredTotal,
-		ScoredCompleted: scoredCompleted,
+		ScoredTotal:     snap.scoredTotal,
+		ScoredCompleted: snap.scoredCompleted,
 		QuestionStatus:  snap.qStatus,
 		ServerNowUnixMs: snap.nowMs,
 		Players:         snap.playersJSON,
@@ -2334,6 +2378,9 @@ func (r *Room) sendStateSyncWithSnapshot(c *ClientConn, snap *stateSyncSnapshot)
 	data, err := json.Marshal(wire)
 	if err != nil {
 		return false
+	}
+	if c.IsHost {
+		snap.hostSyncBytes = data
 	}
 	return r.sendToClient(c, data)
 }

@@ -227,7 +227,7 @@
   }
 
   function getConsentState() {
-    return getCookie(CONSENT_COOKIE) === 'denied' ? 'denied' : 'granted';
+    return getCookie(CONSENT_COOKIE) === 'granted' ? 'granted' : 'denied';
   }
 
   function safeTrack(eventName, rawParams) {
@@ -372,10 +372,16 @@
     bar.className = 'cookie-banner';
     bar.setAttribute('role', 'region');
     bar.setAttribute('data-nd-banner', '1');
+    bar.tabIndex = -1;
     renderBannerContent(bar);
     document.body.appendChild(bar);
     bannerEl = bar;
     syncTriggerAria(true);
+    try {
+      bar.focus({ preventScroll: true });
+    } catch (_) {
+      bar.focus();
+    }
   }
 
   function toggleBanner(triggerEl) {

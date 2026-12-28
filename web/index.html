@@ -30,16 +30,16 @@
 
     <div class="topbar-actions">
       <div class="topbar-meta" id="topbar-meta"></div>
-      <div class="iap-pill hidden" id="iap-admin-badge"></div>
+      <div class="iap-pill hidden" id="iap-admin-badge" hidden inert></div>
 
       <div class="lang-switch" role="group" aria-label="Language">
         <button type="button" class="chip-btn" id="lang-fr" data-lang="fr" aria-pressed="false">FR</button>
         <button type="button" class="chip-btn" id="lang-en" data-lang="en" aria-pressed="false">EN</button>
       </div>
 
-      <button type="button" class="icon-btn" id="sound-toggle" title="Toggle sound"></button>
-      <button type="button" class="icon-btn" id="christmas-toggle" aria-pressed="false" title="Christmas special theme"></button>
-      <button type="button" class="icon-btn" id="theme-toggle" title="Toggle dark/light theme"></button>
+      <button type="button" class="icon-btn" id="sound-toggle" aria-label="Toggle sound" title="Toggle sound"></button>
+      <button type="button" class="icon-btn" id="christmas-toggle" aria-pressed="false" aria-label="Christmas special theme" title="Christmas special theme"></button>
+      <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle dark/light theme" title="Toggle dark/light theme"></button>
     </div>
   </header>
 
@@ -227,11 +227,11 @@
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
   <!-- RIGHT-SIDE HOST QUESTION NAVIGATION DRAWER (persistent across phase renders) -->
-  <div id="host-nav-root" class="host-nav-root hidden" inert></div>
+  <div id="host-nav-root" class="host-nav-root hidden" hidden inert></div>
 
-  <script src="./i18n.js"></script>
-  <script src="./sound.js"></script>
-  <script src="./core.js"></script>
+  <script defer src="./i18n.js"></script>
+  <script defer src="./sound.js"></script>
+  <script defer src="./core.js"></script>
   <script defer src="./voice.js"></script>
   <script defer src="./host.js"></script>
   <script defer src="./player.js"></script>

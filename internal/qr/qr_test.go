@@ -34,8 +34,9 @@ func TestJoinURLSanitizesForwardedHeaders(t *testing.T) {
 		t.Fatalf("JoinURL malicious Host fallback = %q, want http://localhost/?room=ABC123", got)
 	}
 
-	// Valid reverse-proxy headers are preserved cleanly.
+	// Valid reverse-proxy headers are preserved cleanly when coming from a trusted proxy hop.
 	reqOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/rooms/XYZ999/qr", nil)
+	reqOK.RemoteAddr = "127.0.0.1:8080"
 	reqOK.Host = "127.0.0.1:8080"
 	reqOK.Header.Set("X-Forwarded-Proto", "https, http")
 	reqOK.Header.Set("X-Forwarded-Host", "play.example.com, internal.local")
@@ -44,6 +45,20 @@ func TestJoinURLSanitizesForwardedHeaders(t *testing.T) {
 	gotOK := JoinURL(reqOK, "", "XYZ999")
 	if gotOK != "https://play.example.com/quiz/?room=XYZ999" {
 		t.Fatalf("JoinURL valid proxy headers = %q, want https://play.example.com/quiz/?room=XYZ999", gotOK)
+	}
+}
+
+func TestJoinURLIgnoresForwardedHeadersFromUntrustedRemoteAddr(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://quiz.example.com/api/rooms/XYZ999/qr", nil)
+	req.RemoteAddr = "198.51.100.44:5555"
+	req.Host = "quiz.example.com"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "attacker.invalid")
+	req.Header.Set("X-Forwarded-Prefix", "/phish")
+
+	got := JoinURL(req, "", "XYZ999")
+	if got != "http://quiz.example.com/?room=XYZ999" {
+		t.Fatalf("JoinURL trusted spoofed headers from public peer: got %q", got)
 	}
 }
 
@@ -78,6 +93,7 @@ func TestJoinURLForwardedPrefixCases(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/R1/qr", nil)
+			req.RemoteAddr = "127.0.0.1:8080"
 			req.Host = "quiz.example.com"
 			req.Header.Set("X-Forwarded-Prefix", tc.prefix)
 			if got := JoinURL(req, "", "R1"); got != tc.want {
@@ -148,8 +164,9 @@ func TestHandlerPNG404AndETagCaching(t *testing.T) {
 		}
 	}
 
-	// 4. Different X-Forwarded-Prefix yields a different ETag and returns 200 OK even with old If-None-Match.
+	// 4. Different X-Forwarded-Prefix from trusted proxy yields a different ETag and returns 200 OK even with old If-None-Match.
 	prefReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/"+room.Code+"/qr", nil)
+	prefReq.RemoteAddr = "127.0.0.1:8080"
 	prefReq.Host = "quiz.example.com"
 	prefReq.Header.Set("X-Forwarded-Prefix", "/sub")
 	prefReq.Header.Set("If-None-Match", etag)
@@ -192,5 +209,42 @@ func TestHandlerCapsOversizedForwardedHeadersAndSupportsHEAD(t *testing.T) {
 	mux.ServeHTTP(headRec, headReq)
 	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("ETag") == "" {
 		t.Fatalf("HEAD /qr unexpected: code=%d len=%d etag=%q", headRec.Code, headRec.Body.Len(), headRec.Header().Get("ETag"))
+	}
+}
+
+func TestHandlerQRCacheHitAndLRUEviction(t *testing.T) {
+	c := newPNGLRUCache(2)
+	c.put("k1", []byte{1})
+	c.put("k2", []byte{2})
+	if _, ok := c.get("k1"); !ok {
+		t.Fatal("expected k1 in cache")
+	}
+	c.put("k3", []byte{3}) // evicts k2 (LRU)
+	if _, ok := c.get("k2"); ok {
+		t.Fatal("expected k2 to be evicted")
+	}
+	if _, ok := c.get("k1"); !ok {
+		t.Fatal("expected k1 to stay warm after get()")
+	}
+}
+
+func BenchmarkHandlerQR(b *testing.B) {
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		b.Fatalf("CreateRoom: %v", err)
+	}
+	h := Handler(hub, "https://quiz.netdev.be")
+	req := httptest.NewRequest(http.MethodGet, "https://quiz.netdev.be/api/rooms/"+room.Code+"/qr", nil)
+	req.SetPathValue("code", room.Code)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status = %d", rec.Code)
+		}
 	}
 }
