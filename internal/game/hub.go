@@ -33,6 +33,7 @@ type Hub struct {
 	maxRooms int
 	ctx      context.Context
 	stop     context.CancelFunc
+	gcDone   chan struct{}
 }
 
 // NewHub initializes a Hub with DefaultMaxRooms and starts its background TTL garbage collector.
@@ -63,6 +64,7 @@ func NewHubWithMaxRooms(ttl, gcInterval time.Duration, maxRooms int) *Hub {
 		maxRooms: maxRooms,
 		ctx:      ctx,
 		stop:     cancel,
+		gcDone:   make(chan struct{}),
 	}
 	go h.gcLoop(gcInterval)
 	return h
@@ -130,9 +132,11 @@ func (h *Hub) Close() {
 	for _, r := range rooms {
 		r.Stop()
 	}
+	<-h.gcDone
 }
 
 func (h *Hub) gcLoop(interval time.Duration) {
+	defer close(h.gcDone)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {

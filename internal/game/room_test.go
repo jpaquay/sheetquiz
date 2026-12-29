@@ -2020,6 +2020,77 @@ func TestReclaimOfflineSeatAndHostMerge(t *testing.T) {
 	}
 }
 
+func TestWSDisconnectSlowClientAndStaleUnregisterCleanup(t *testing.T) {
+	// 1. Bounded buffering & DroppedFrames counter: full buffer increments count; closed conn does not.
+	bounded := &ClientConn{SendCh: make(chan []byte, 1)}
+	if !bounded.Enqueue([]byte("first")) {
+		t.Fatal("expected first enqueue to succeed")
+	}
+	if bounded.Enqueue([]byte("overflow")) {
+		t.Fatal("expected second enqueue on full buffer to drop")
+	}
+	if got := bounded.DroppedFrames(); got != 1 {
+		t.Fatalf("DroppedFrames = %d, want 1", got)
+	}
+	bounded.closeSend()
+	if bounded.Enqueue([]byte("after-close")) {
+		t.Fatal("expected enqueue after close to return false")
+	}
+	if got := bounded.DroppedFrames(); got != 1 {
+		t.Fatalf("DroppedFrames after close = %d, want 1", got)
+	}
+
+	// 2. Stale unregister on the same *websocket.Conn must not evict replacement ClientConn.
+	hub := NewHub(30*time.Minute, time.Minute)
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	ctx := context.Background()
+	p1, _, err := room.JoinOrReclaimPlayer(ctx, "Alice", "")
+	if err != nil {
+		t.Fatalf("Join p1: %v", err)
+	}
+	sharedWS := new(websocket.Conn)
+	oldConn := &ClientConn{ID: p1.ID, Conn: sharedWS, SendCh: make(chan []byte, 8)}
+	newConn := &ClientConn{ID: p1.ID, Conn: sharedWS, SendCh: make(chan []byte, 8)}
+	room.Register(oldConn)
+	room.Register(newConn)
+	room.Unregister(oldConn)
+	if _, err := room.Info(ctx); err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if !oldConn.closed.Load() {
+		t.Fatal("expected stale oldConn to be closed")
+	}
+	if newConn.closed.Load() {
+		t.Fatal("stale unregister must not close active replacement newConn")
+	}
+	if got := room.ConnectedCount(); got != 1 {
+		t.Fatalf("ConnectedCount = %d, want 1", got)
+	}
+
+	// 3. sendToClient(nil, ...) must safely return false without panicking.
+	if room.sendToClient(nil, []byte("{}")) {
+		t.Fatal("sendToClient(nil) should return false")
+	}
+
+	// 4. UnregisterCh client queued before shutdown is drained and closed cleanly; Hub.Close waits for gcLoop.
+	queued := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 2)}
+	room.Stop()
+	room.UnregisterCh <- queued
+	room.shutdown()
+	if !queued.closed.Load() {
+		t.Fatal("expected shutdown to drain and close queued UnregisterCh client")
+	}
+	hub.Close()
+	select {
+	case <-hub.gcDone:
+	default:
+		t.Fatal("expected Hub.Close to wait for gcLoop exit")
+	}
+}
+
 func TestWebSocketConnectionCapsPerPlayerAndHost(t *testing.T) {
 	hub := NewHub(30*time.Minute, time.Minute)
 	defer hub.Close()

@@ -326,7 +326,7 @@
       </div>
     `).join('');
     return `
-      <div class="player-mini-lb">
+      <div class="player-mini-lb" role="region" aria-label="${SQ.esc(t('player_top_standings'))}">
         <div class="nav-scores-label">${SQ.esc(t('player_top_standings'))}</div>
         <div class="lb-list player-mini-lb-list">${rows}</div>
       </div>
@@ -345,7 +345,7 @@
   function wsStatusPillHTML() {
     const cls = wsConnState === 'offline' ? 'is-offline' : (wsConnState === 'reconnecting' || wsConnState === 'connecting' ? 'is-reconnecting' : 'is-live');
     const key = wsConnState === 'offline' ? 'ws_offline_pill' : (wsConnState === 'reconnecting' || wsConnState === 'connecting' ? 'ws_reconnecting_pill' : 'ws_connected_pill');
-    return `<span class="ws-status-pill ${cls}" id="player-ws-pill"><span class="dot" aria-hidden="true"></span><span>${SQ.esc(t(key))}</span></span>`;
+    return `<span class="ws-status-pill ${cls}" id="player-ws-pill" role="status" aria-live="polite" aria-atomic="true"><span class="dot" aria-hidden="true"></span><span>${SQ.esc(t(key))}</span></span>`;
   }
 
   function wsBannerHTML() {
@@ -428,6 +428,7 @@
 
     let lastShownSec = -1;
     let lastUrgent = null;
+    let announcedFiveSec = false;
     const tick = () => {
       if (!fill && !secEl) return;
       const serverNow = Date.now() + clockOffsetMs;
@@ -446,6 +447,10 @@
         if (isUrgent !== lastUrgent) {
           secEl.classList.toggle('urgent', isUrgent);
         }
+      }
+      if (secLeft === 5 && !announcedFiveSec && rem > 0) {
+        announcedFiveSec = true;
+        SQ.announce(t('player_seconds_left', { s: secLeft }));
       }
       lastShownSec = secLeft;
       lastUrgent = isUrgent;
@@ -541,8 +546,8 @@
       const multBadge = q.points_multiplier && q.points_multiplier !== 1
         ? `<span class="pill multiplier-pill">${SQ.esc(t('points_multiplier_badge', { mult: q.points_multiplier }))}</span>`
         : '';
-      const pausedPill = `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="player-paused-pill">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
-      const readingBanner = `<div class="player-reading-banner ${s.reading ? '' : 'hidden'}" id="player-reading-banner" role="status">🔊 ${SQ.esc(t('player_reading_banner'))}</div>`;
+      const pausedPill = `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="player-paused-pill" role="status" aria-live="polite">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
+      const readingBanner = `<div class="player-reading-banner ${s.reading ? '' : 'hidden'}" id="player-reading-banner" role="status" aria-live="polite">🔊 ${SQ.esc(t('player_reading_banner'))}</div>`;
       const inputDisabled = Boolean(s.paused || s.reading);
       const timerHeader = `
         <div class="host-header">
@@ -553,8 +558,8 @@
             ${pausedPill}
           </div>
           <div class="host-header-actions">
-            <span class="pill player-timer-pill" id="player-timer-sec">⏱ ${SQ.esc(t('player_seconds_left', { s: q.time_sec }))}</span>
-            <span class="pill">${SQ.esc(t('pts', { n: self.score }))}</span>
+            <span class="pill player-timer-pill" id="player-timer-sec" role="timer" aria-live="off">⏱ ${SQ.esc(t('player_seconds_left', { s: q.time_sec }))}</span>
+            <span class="pill" id="player-score-pill" role="status" aria-live="polite" aria-atomic="true">${SQ.esc(t('pts', { n: self.score }))}</span>
           </div>
         </div>
         <div class="timer-track" aria-hidden="true"><div class="timer-fill" id="player-timer-fill"></div></div>
@@ -607,8 +612,8 @@
         `;
       } else {
         const buttons = (q.options || []).map((opt, idx) => `
-          <button type="button" class="pad-btn opt-${idx}" data-choice="${idx}" ${inputDisabled ? 'disabled' : ''}>
-            <span class="pad-badge">${SQ.shapeSVG(idx)}<span>${SQ.optionLetter(idx)}</span></span>
+          <button type="button" class="pad-btn opt-${idx}" data-choice="${idx}" aria-label="${SQ.esc(SQ.optionLetter(idx))}: ${SQ.esc(opt)}" ${inputDisabled ? 'disabled' : ''}>
+            <span class="pad-badge" aria-hidden="true">${SQ.shapeSVG(idx)}<span>${SQ.optionLetter(idx)}</span></span>
             <span class="pad-text">${SQ.esc(opt)}</span>
           </button>
         `).join('');
@@ -618,7 +623,7 @@
             <h1 class="player-question-prompt">${SQ.esc(q.prompt)}</h1>
             ${imgHTML}
             <p class="muted small player-open-hint">${SQ.esc(t('player_pick_answer'))}</p>
-            <div class="player-pad">${buttons}</div>
+            <div class="player-pad" role="group" aria-label="${SQ.esc(t('player_pick_answer'))}">${buttons}</div>
           </div>
         `;
       }
@@ -653,7 +658,7 @@
 
       const scoreFooter = isPractice
         ? `<p class="muted player-practice-note">${SQ.esc(t('practice_no_points'))}</p>`
-        : `<p class="player-reveal-score">${SQ.esc(t('total_score'))} <strong>${SQ.esc(t('pts', { n: self.score }))}</strong>${self.rank ? ` &middot; ${SQ.esc(t('rank_hash', { rank: self.rank }))}` : ''} ${rankDeltaBadgeHTML(self.rank_delta)}</p>`;
+        : `<p class="player-reveal-score" aria-live="polite" aria-atomic="true">${SQ.esc(t('total_score'))} <strong>${SQ.esc(t('pts', { n: self.score }))}</strong>${self.rank ? ` &middot; ${SQ.esc(t('rank_hash', { rank: self.rank }))}` : ''} ${rankDeltaBadgeHTML(self.rank_delta)}</p>`;
 
       body = `
         <div class="status-banner ${cls}">
@@ -669,7 +674,7 @@
         <div class="status-banner">
           <div class="card-badge">${SQ.esc(t('standings'))}</div>
           <h1 class="view-title">${SQ.esc(t('rank_hash', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
-          <p class="player-standing-pts"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
+          <p class="player-standing-pts" aria-live="polite" aria-atomic="true"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
           <p class="muted">${SQ.esc(t('next_q_soon'))}</p>
           ${miniLeaderboardHTML(s.leaderboard)}
         </div>
@@ -679,7 +684,7 @@
         <div class="status-banner good">
           <div class="card-badge accent">🏆 ${SQ.esc(t('game_complete'))}</div>
           <h1 class="view-title">${SQ.esc(t('final_rank', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
-          <p class="player-standing-pts"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
+          <p class="player-standing-pts" aria-live="polite" aria-atomic="true"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
           ${miniLeaderboardHTML(s.leaderboard)}
           <div class="player-leave-wrap">
             <button type="button" class="btn btn-secondary" id="player-leave-btn">${SQ.esc(t('join_another'))}</button>

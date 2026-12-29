@@ -177,8 +177,32 @@ body {
 }
 
 :focus-visible {
-  outline: 2px solid var(--gold);
+  outline: 3px solid var(--gold);
   outline-offset: 2px;
+}
+
+.btn:focus-visible,
+.icon-btn:focus-visible,
+.chip-btn:focus-visible,
+.chip-pill:focus-visible,
+.host-nav-tab:focus-visible,
+.nav-q-main:focus-visible,
+.nav-reopen-btn:focus-visible,
+.player-kick-btn:focus-visible,
+.player-merge-btn:focus-visible,
+.merge-target-btn:focus-visible,
+.open-override-btn:focus-visible,
+.room-code-copy-trigger:focus-visible,
+.question-img-btn:focus-visible,
+.voice-select:focus-visible,
+summary:focus-visible {
+  outline: 3px solid var(--gold);
+  outline-offset: 2px;
+}
+
+.pad-btn:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 3px;
 }
 
 .skip-link {
