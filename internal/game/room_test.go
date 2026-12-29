@@ -2192,3 +2192,35 @@ func BenchmarkRoomBroadcastStateSync(b *testing.B) {
 		room.broadcastStateSyncWithSnapshot(&snap)
 	}
 }
+
+func BenchmarkClientConnEnqueue(b *testing.B) {
+	conn := &ClientConn{
+		ID:     "bench-player",
+		SendCh: make(chan []byte, 4),
+	}
+	payload := []byte(`{"type":"STATE_SYNC","phase":"LOBBY"}`)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !conn.Enqueue(payload) {
+			b.Fatal("expected Enqueue to succeed with drained channel")
+		}
+		<-conn.SendCh
+	}
+}
+
+func BenchmarkNormalizeAnswerText(b *testing.B) {
+	samples := []string{
+		"Crème brûlée!",
+		"Cœur d'œuvre",
+		"Straße — München",
+		"  École Supérieure\u200b  ",
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = normalizeAnswerText(samples[i%len(samples)])
+	}
+}

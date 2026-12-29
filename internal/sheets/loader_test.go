@@ -891,3 +891,58 @@ func TestSafeClientStripsAuthOnCrossHostRedirectAndOAuthRejectsRedirect(t *testi
 		t.Fatal("expected OAuth client to block redirect off sheets.googleapis.com")
 	}
 }
+
+func BenchmarkExtractSheetID(b *testing.B) {
+	urls := []string{
+		"https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit#gid=0",
+		"https://sheets.google.com/spreadsheets/u/1/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit",
+		"1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms",
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ExtractSheetID(urls[i%len(urls)]); err != nil {
+			b.Fatalf("ExtractSheetID failed: %v", err)
+		}
+	}
+}
+
+func BenchmarkParseCSV(b *testing.B) {
+	metaCSV := "title,default_time_sec,scoring_mode,lang\nBench Quiz,20,speed,en\n"
+	var qBuilder strings.Builder
+	qBuilder.WriteString("type,question,option_a,option_b,option_c,option_d,correct_option,correct_answer,tolerance,time_sec\n")
+	for i := 0; i < 20; i++ {
+		switch i % 3 {
+		case 0:
+			qBuilder.WriteString("mcq,Sample MCQ question?,Alpha,Beta,Gamma,Delta,B,,,20\n")
+		case 1:
+			qBuilder.WriteString("text,Capital of France?,,,,,,Paris|paris,,15\n")
+		default:
+			qBuilder.WriteString("number,Estimate Pi?,,,,,,3.14,0.05,15\n")
+		}
+	}
+	qCSV := qBuilder.String()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ParseCSV("bench-sheet", strings.NewReader(metaCSV), strings.NewReader(qCSV)); err != nil {
+			b.Fatalf("ParseCSV failed: %v", err)
+		}
+	}
+}
+
+func BenchmarkNormalizeImageURL(b *testing.B) {
+	inputs := []string{
+		"https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing",
+		"https://www.dropbox.com/s/abc123def456/photo.png?dl=0",
+		"gs://example-bucket/quiz/banner.webp",
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = NormalizeImageURL(inputs[i%len(inputs)])
+	}
+}

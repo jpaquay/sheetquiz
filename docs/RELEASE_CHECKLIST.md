@@ -9,28 +9,32 @@ Use this checklist before and after deploying **SheetQuiz** (`sheetquiz-public` 
 Run the full local quality, security, and regression suite from the repository root:
 
 ```bash
-# 1. Go formatting & static analysis
+# 1. Go 1.26 formatting & static analysis
 gofmt -l cmd internal
 go vet ./...
 
-# 2. Go unit, concurrency stress, and race-detector tests
+# 2. Go unit, concurrency stress (room/WebSocket), auth/QR/sheets hardening, and race-detector tests
 go test -count=1 -race ./...
 
-# 3. Short Go fuzz smoke checks (room sanitization + CSV/sheet loader)
+# 3. Offline Go micro-benchmarks (room actor/enqueue/normalization + sheets URL/CSV/image helpers)
+go test -run=^$ -bench=. -benchtime=50ms ./internal/game ./internal/sheets
+
+# 4. Short Go fuzz smoke checks (room sanitization + CSV/sheet loader)
 go test -fuzz=FuzzSanitizeNickname -fuzztime=5s ./internal/game
 go test -fuzz=FuzzParseCSV -fuzztime=5s ./internal/sheets
 
-# 4. Frontend JS/MJS syntax & Node 22 unit tests (including live smoke auditor tests)
+# 5. Frontend JS/MJS syntax & Node 22 unit tests (WCAG 2.1 AA, audio/speech fallbacks, i18n/analytics safety, live auditor)
 for f in web/*.js web/tests/*.mjs scripts/*.mjs; do [ -f "$f" ] && node --check "$f"; done
 node --test web/tests/frontend.test.mjs scripts/audit_live_site.test.mjs
 
-# 5. Secret scan (must exit 0 with zero findings)
+# 6. Secret scan (must exit 0 with zero findings)
 trivy fs --scanners secret --exit-code 1 .
 ```
 
 ### Pre-Deploy Sign-Off
-- [ ] All Go tests pass with `-race` (zero data races, zero anti-spoiler violations).
-- [ ] All Node tests pass (`web/tests/frontend.test.mjs` and `scripts/audit_live_site.test.mjs`).
+- [ ] All Go tests pass with `-race` on Go 1.26 (zero data races, zero anti-spoiler violations, concurrency suites in `internal/game/concurrency_test.go` and `cmd/server/concurrency_test.go`, auth/IAP/OAuth/session/QR bounds, CSV/SSRF limits, and sanitized error responses).
+- [ ] Offline Go benchmarks (`go test -run=^$ -bench=. -benchtime=50ms ./internal/game ./internal/sheets`) execute cleanly.
+- [ ] All Node tests pass (`web/tests/frontend.test.mjs` and `scripts/audit_live_site.test.mjs`), covering WCAG 2.1 AA landmarks/`aria-live`/labels/`:focus-visible`, graceful audio/speech/WebSocket fallbacks, prototype-safe `i18n.js`/`analytics.js`, and fail-closed cookie/storage handling.
 - [ ] `trivy fs --scanners secret --exit-code 1 .` reports zero leaked credentials or keys.
 - [ ] No unintended `.env` or scratch files are included in the release commit/image (`.dockerignore` excludes `.env`, `.env.*`, `.github`, `scripts`).
 
