@@ -57,11 +57,35 @@ func sanitizePrefix(raw string) string {
 	return clean
 }
 
+const (
+	maxQRCacheEntries   = 256
+	maxPublicBaseURLLen = 512
+	maxQRPayloadBytes   = 512
+	maxQRRoomCodeLen    = 32
+)
+
+func sanitizePublicBaseURL(raw string) string {
+	clean := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if clean == "" || len(clean) > maxPublicBaseURLLen {
+		return ""
+	}
+	for i := 0; i < len(clean); i++ {
+		if clean[i] < 0x20 || clean[i] == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(clean)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	return clean
+}
+
 // JoinURL derives the public player join URL for a room, respecting validated reverse-proxy headers
 // only when the immediate peer is a trusted reverse proxy.
 func JoinURL(r *http.Request, publicBaseURL, roomCode string) string {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
-	if base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/"); base != "" {
+	if base := sanitizePublicBaseURL(publicBaseURL); base != "" {
 		return base + "/?room=" + url.QueryEscape(code)
 	}
 
@@ -123,8 +147,6 @@ func ifNoneMatchMatches(headerVal, etag string) bool {
 	return false
 }
 
-const maxQRCacheEntries = 256
-
 type qrCacheEntry struct {
 	key string
 	png []byte
@@ -184,17 +206,26 @@ func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 	cache := newPNGLRUCache(maxQRCacheEntries)
 	return func(w http.ResponseWriter, r *http.Request) {
 		code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+		if len(code) == 0 || len(code) > maxQRRoomCodeLen {
+			http.Error(w, "room not found", http.StatusNotFound)
+			return
+		}
 		if _, ok := hub.GetRoom(code); !ok {
 			http.Error(w, "room not found", http.StatusNotFound)
 			return
 		}
 
 		joinURL := JoinURL(r, publicBaseURL, code)
+		if len(joinURL) == 0 || len(joinURL) > maxQRPayloadBytes {
+			http.Error(w, "QR payload exceeds maximum length", http.StatusBadRequest)
+			return
+		}
 		etag := computeETag(joinURL)
 
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.Header().Set("Vary", "Host, X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Prefix")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 
 		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 			w.WriteHeader(http.StatusNotModified)

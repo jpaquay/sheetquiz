@@ -73,6 +73,46 @@ func TestJoinURLPublicBaseURLOverridesHeaders(t *testing.T) {
 	if got != "https://public.sheetquiz.app/?room=ROOM42" {
 		t.Fatalf("JoinURL with PUBLIC_BASE_URL = %q, want https://public.sheetquiz.app/?room=ROOM42", got)
 	}
+	// Invalid or oversized publicBaseURL must be ignored cleanly.
+	for _, bad := range []string{
+		"javascript:alert(1)",
+		"https://user:pass@quiz.example.com",
+		"https://quiz.example.com?foo=bar",
+		"https://quiz.example.com/" + strings.Repeat("a", maxPublicBaseURLLen),
+	} {
+		if got := sanitizePublicBaseURL(bad); got != "" {
+			t.Fatalf("sanitizePublicBaseURL(%q) = %q, want empty", bad, got)
+		}
+	}
+}
+
+func TestHandlerRejectsOversizedPayloadAndRoomCode(t *testing.T) {
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	// Valid publicBaseURL that pushes final JoinURL past maxQRPayloadBytes must return 400 without caching.
+	longBase := "https://quiz.example.com/" + strings.Repeat("p", maxQRPayloadBytes-len("https://quiz.example.com/"))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/rooms/{code}/qr", Handler(hub, longBase))
+
+	req := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/"+room.Code+"/qr", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized QR payload status = %d, want 400", rec.Code)
+	}
+
+	// Oversized room code returns 404.
+	longCodeReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/rooms/"+strings.Repeat("A", maxQRRoomCodeLen+1)+"/qr", nil)
+	longCodeRec := httptest.NewRecorder()
+	mux.ServeHTTP(longCodeRec, longCodeReq)
+	if longCodeRec.Code != http.StatusNotFound {
+		t.Fatalf("oversized room code status = %d, want 404", longCodeRec.Code)
+	}
 }
 
 func TestJoinURLForwardedPrefixCases(t *testing.T) {
@@ -133,6 +173,9 @@ func TestHandlerPNG404AndETagCaching(t *testing.T) {
 	}
 	if ct := rec.Header().Get("Content-Type"); ct != "image/png" {
 		t.Fatalf("Content-Type = %q, want image/png", ct)
+	}
+	if nosniff := rec.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", nosniff)
 	}
 	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 	if !bytes.HasPrefix(rec.Body.Bytes(), pngMagic) {

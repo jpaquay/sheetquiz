@@ -128,6 +128,15 @@ func TestSignerRejectsPipeInPlayerID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSigner: %v", err)
 	}
+	if tok := s.SignHost("BAD|ROOM"); tok != "" {
+		t.Fatalf("expected SignHost to reject pipe in roomCode, got %q", tok)
+	}
+	if tok := s.SignHost("   "); tok != "" {
+		t.Fatalf("expected SignHost to reject empty roomCode, got %q", tok)
+	}
+	if tok := s.SignPlayer("BAD|ROOM", "p1"); tok != "" {
+		t.Fatalf("expected SignPlayer to reject pipe in roomCode, got %q", tok)
+	}
 	if tok := s.SignPlayer("ROOM1", "bad|id"); tok != "" {
 		t.Fatalf("expected SignPlayer to reject pipe in playerID, got %q", tok)
 	}
@@ -135,6 +144,9 @@ func TestSignerRejectsPipeInPlayerID(t *testing.T) {
 	tok := payload + "|" + s.macHex(payload)
 	if _, _, ok := s.Verify(tok, "ROOM1"); ok {
 		t.Fatal("expected Verify to reject malformed pipe-delimited token")
+	}
+	if s.verifyMAC("h|ROOM1|9999999999", "deadbeef") {
+		t.Fatal("expected verifyMAC to reject short hex MAC")
 	}
 }
 
