@@ -907,7 +907,7 @@
     if (navRoot.dataset.built === '1') return;
     navRoot.dataset.built = '1';
     navRoot.innerHTML = `
-      <button type="button" class="host-nav-tab" id="host-nav-tab" aria-expanded="false" aria-controls="host-nav-drawer">
+      <button type="button" class="host-nav-tab" id="host-nav-tab" aria-expanded="false" aria-controls="host-nav-drawer" aria-labelledby="nav-tab-label nav-tab-count">
         <span class="nav-tab-chevron" aria-hidden="true">‹</span>
         <span class="nav-tab-label" id="nav-tab-label"></span>
         <span class="nav-tab-count" id="nav-tab-count"></span>
@@ -922,9 +922,9 @@
           <button type="button" class="icon-btn" id="host-nav-close" aria-label="Close">✕</button>
         </div>
         <div class="host-nav-progress-track"><div class="host-nav-progress-fill" id="host-nav-progress-fill"></div></div>
-        <div class="host-nav-quick" id="host-nav-quick"></div>
-        <div class="host-nav-scores" id="host-nav-scores"></div>
-        <div class="host-nav-list" id="host-nav-list"></div>
+        <div class="host-nav-quick" id="host-nav-quick" role="group" aria-label="Question navigation"></div>
+        <div class="host-nav-scores" id="host-nav-scores" role="status" aria-live="polite" aria-atomic="true"></div>
+        <div class="host-nav-list" id="host-nav-list" role="region" aria-labelledby="host-nav-title"></div>
       </aside>
     `;
 
@@ -1088,7 +1088,7 @@
             <span class="voice-eq ${isSpeaking ? 'speaking' : ''}" aria-hidden="true"><i></i><i></i><i></i></span>
             <span>${SQ.esc(badgeText)}</span>
           </span>
-          <span class="voice-status-text" id="host-voice-status"></span>
+          <span class="voice-status-text" id="host-voice-status" role="status" aria-live="polite" aria-atomic="true"></span>
           <div class="voice-controls">
             <button type="button" class="chip-pill ${vs.enabled ? 'active' : ''}" id="voice-toggle-btn" aria-pressed="${vs.enabled ? 'true' : 'false'}">${SQ.esc(vs.enabled ? t('voice_on') : t('voice_off'))}</button>
             <button type="button" class="chip-pill ${vs.autoRead ? 'active' : ''}" id="voice-auto-btn" aria-pressed="${vs.autoRead ? 'true' : 'false'}">${SQ.esc(t('voice_auto_label'))}</button>
@@ -1245,7 +1245,7 @@
   function wsStatusPillHTML() {
     const cls = wsConnState === 'offline' ? 'is-offline' : (wsConnState === 'reconnecting' || wsConnState === 'connecting' ? 'is-reconnecting' : 'is-live');
     const key = wsConnState === 'offline' ? 'ws_offline_pill' : (wsConnState === 'reconnecting' || wsConnState === 'connecting' ? 'ws_reconnecting_pill' : 'ws_connected_pill');
-    return `<span class="ws-status-pill ${cls}" id="host-ws-pill"><span class="dot" aria-hidden="true"></span><span>${SQ.esc(t(key))}</span></span>`;
+    return `<span class="ws-status-pill ${cls}" id="host-ws-pill" role="status" aria-live="polite" aria-atomic="true"><span class="dot" aria-hidden="true"></span><span>${SQ.esc(t(key))}</span></span>`;
   }
 
   function wireHostRetryBtn() {
@@ -1500,6 +1500,9 @@
       if (secLeft > 0 && secLeft <= 5 && secLeft !== lastTickSec) {
         lastTickSec = secLeft;
         audio.playTick(secLeft <= 2);
+        if (secLeft === 5) {
+          SQ.announce(t('player_seconds_left', { s: secLeft }));
+        }
       }
       if (rem > 0) {
         timerRaf = requestAnimationFrame(tick);
@@ -1647,7 +1650,7 @@
             ${renderVoiceBarHTML(s)}
             ${renderLobbyConfigHTML(s)}
             <h3 id="host-players-count">${SQ.esc(t('players_count', { count: players.length }))}</h3>
-            <div class="roster-grid" id="host-roster-grid">${badges}</div>
+            <div class="roster-grid" id="host-roster-grid" role="region" aria-live="polite" aria-labelledby="host-players-count">${badges}</div>
             ${shortcutsBar}
           </div>
         </div>
@@ -1743,7 +1746,7 @@
       const statsHTML = isReveal ? questionStatsHTML(s.question_stats, s.total_connected) : '';
       const timerSecPill = isReveal
         ? ''
-        : `<span class="pill player-timer-pill" id="host-timer-sec">⏱ ${SQ.esc(t('player_seconds_left', { s: q.time_sec }))}</span>`;
+        : `<span class="pill player-timer-pill" id="host-timer-sec" role="timer" aria-live="off">⏱ ${SQ.esc(t('player_seconds_left', { s: q.time_sec }))}</span>`;
       const activeControls = isReveal
         ? ''
         : `
@@ -1763,7 +1766,7 @@
               ${readingBadge}
               ${pausedPill}
               ${lockedPillHTML}
-              <span class="pill" id="host-answer-counter">${SQ.esc(t('answered_of', { answered: s.answered, total: s.total_connected }))}</span>
+              <span class="pill" id="host-answer-counter" role="status" aria-live="polite" aria-atomic="true">${SQ.esc(t('answered_of', { answered: s.answered, total: s.total_connected }))}</span>
             </div>
             <div class="host-header-actions">
               ${activeControls}
@@ -1813,7 +1816,7 @@
               <button type="button" class="btn btn-primary" id="host-next-btn">${SQ.esc(isLast ? t('show_podium_btn') : t('next_question_btn'))}</button>
             </div>
           </div>
-          <div class="lb-list">${rows}</div>
+          <div class="lb-list" role="region" aria-live="polite" aria-label="${SQ.esc(t('leaderboard_top5'))}">${rows}</div>
           ${shortcutsBar}
         </div>
       `;
@@ -1859,7 +1862,7 @@
           <div class="podium-grid">${top3 || `<p class="muted">${SQ.esc(t('no_players_joined'))}</p>`}</div>
           ${podiumStatsHTML(s.podium_stats)}
           <h3>${SQ.esc(t('full_standings'))}</h3>
-          <div class="lb-list">${rest}</div>
+          <div class="lb-list" role="region" aria-label="${SQ.esc(t('full_standings'))}">${rest}</div>
         </div>
       `;
     }

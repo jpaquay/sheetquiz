@@ -29,7 +29,7 @@
     </a>
 
     <div class="topbar-actions">
-      <div class="topbar-meta" id="topbar-meta"></div>
+      <div class="topbar-meta" id="topbar-meta" role="status" aria-live="polite" aria-atomic="false"></div>
       <div class="iap-pill hidden" id="iap-admin-badge" hidden inert></div>
 
       <div class="lang-switch" role="group" aria-label="Language">
@@ -45,9 +45,9 @@
 
   <main id="main-content" class="container" tabindex="-1">
     <!-- LANDING VIEW -->
-    <section id="view-landing" class="view">
+    <section id="view-landing" class="view" aria-labelledby="landing-hero-title">
       <div class="hero">
-        <h1 data-i18n="hero_title">Live Quiz Powered by Google Sheets</h1>
+        <h1 id="landing-hero-title" data-i18n="hero_title">Live Quiz Powered by Google Sheets</h1>
         <p class="subtitle" data-i18n="hero_subtitle">Share a Google Sheet, scan the QR code, and play together in real time!</p>
       </div>
 
@@ -71,7 +71,7 @@
             </div>
             <div id="drive-picker-row" class="drive-picker-row hidden" hidden inert>
               <button type="button" class="btn btn-secondary btn-compact" id="drive-picker-btn" data-i18n="drive_picker_btn" disabled>📂 Browse Google Drive</button>
-              <span id="drive-picker-status" class="drive-picker-status hidden" hidden inert></span>
+              <span id="drive-picker-status" class="drive-picker-status hidden" role="status" aria-live="polite" hidden inert></span>
             </div>
             <div class="btn-row">
               <button type="submit" class="btn btn-primary" id="launch-btn" data-i18n="launch_btn">Launch Quiz Lobby</button>
@@ -130,10 +130,10 @@
     </section>
 
     <!-- HOST PROJECTOR VIEW -->
-    <section id="view-host" class="view hidden" hidden inert></section>
+    <section id="view-host" class="view hidden" aria-label="Host projector view" hidden inert></section>
 
     <!-- PLAYER MOBILE CONTROLLER VIEW -->
-    <section id="view-player" class="view hidden" hidden inert></section>
+    <section id="view-player" class="view hidden" aria-label="Player buzzer view" hidden inert></section>
     <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   </main>
 

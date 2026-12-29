@@ -493,4 +493,49 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(player.includes('SQ.setVisible(hostCard, false)'), 'player.js must use SQ.setVisible(hostCard, false) on room link landing');
     assert.ok(host.includes('<h1 class="view-title">') && player.includes('<h1 class="view-title">'), 'host and player views must expose top-level H1 headings');
   });
+
+  it('WCAG 2.1 AA landmarks, aria-live regions, explicit labels, and :focus-visible outlines hold', () => {
+    const html = readWeb('index.html');
+    const css = readWeb('styles.css');
+    const host = readWeb('host.js');
+    const player = readWeb('player.js');
+
+    // Named landmarks & polite status regions in index.html
+    assert.ok(html.includes('id="topbar-meta" role="status" aria-live="polite"'), 'topbar-meta must expose polite status live region');
+    assert.ok(html.includes('id="view-landing" class="view" aria-labelledby="landing-hero-title"'), 'view-landing must be labelled by landing-hero-title');
+    assert.ok(html.includes('id="landing-hero-title"'), 'landing hero h1 must have id landing-hero-title');
+    assert.ok(html.includes('id="drive-picker-status" class="drive-picker-status hidden" role="status" aria-live="polite"'), 'drive-picker-status must expose polite live region');
+    assert.ok(html.includes('id="view-host" class="view hidden" aria-label="Host projector view"'), 'view-host must expose an explicit landmark label');
+    assert.ok(html.includes('id="view-player" class="view hidden" aria-label="Player buzzer view"'), 'view-player must expose an explicit landmark label');
+
+    // Strong :focus-visible outlines across controls and option pads
+    assert.ok(css.includes('outline: 3px solid var(--gold);'), 'styles.css must define high-visibility 3px :focus-visible outline');
+    assert.ok(css.includes('.pad-btn:focus-visible') && css.includes('outline: 3px solid var(--text);'), 'player pad buttons must define high-contrast :focus-visible outline');
+    assert.ok(css.includes('.host-nav-tab:focus-visible') && css.includes('.player-kick-btn:focus-visible'), 'styles.css must cover nav tab and icon action buttons with :focus-visible');
+
+    // Host live regions, landmarks, timer role, and milestone announcement
+    assert.ok(host.includes('id="host-nav-tab" aria-expanded="false" aria-controls="host-nav-drawer" aria-labelledby="nav-tab-label nav-tab-count"'), 'host nav tab must have composite accessible name');
+    assert.ok(host.includes('id="host-nav-quick" role="group"'), 'host nav quick controls must be grouped');
+    assert.ok(host.includes('id="host-nav-scores" role="status" aria-live="polite"'), 'host nav scores must expose polite live region');
+    assert.ok(host.includes('id="host-nav-list" role="region" aria-labelledby="host-nav-title"'), 'host nav list must be a labelled region');
+    assert.ok(host.includes('id="host-voice-status" role="status" aria-live="polite"'), 'host voice status must expose polite live region');
+    assert.ok(host.includes('id="host-ws-pill" role="status" aria-live="polite"'), 'host WS pill must expose polite live region');
+    assert.ok(host.includes('id="host-roster-grid" role="region" aria-live="polite"'), 'host roster grid must expose polite live region');
+    assert.ok(host.includes('id="host-timer-sec" role="timer" aria-live="off"'), 'host timer must expose role="timer" without per-second spam');
+    assert.ok(host.includes('id="host-answer-counter" role="status" aria-live="polite"'), 'host answer counter must expose polite live region');
+    assert.ok(host.includes('if (secLeft === 5)'), 'host timer must announce 5-second milestone');
+
+    // Player live regions, landmarks, timer role, and explicit answer pad labels
+    assert.ok(player.includes('class="player-mini-lb" role="region"'), 'player mini leaderboard must expose a region landmark');
+    assert.ok(player.includes('id="player-ws-pill" role="status" aria-live="polite"'), 'player WS pill must expose polite live region');
+    assert.ok(player.includes('id="player-paused-pill" role="status" aria-live="polite"'), 'player paused pill must expose polite live region');
+    assert.ok(player.includes('id="player-reading-banner" role="status" aria-live="polite"'), 'player reading banner must expose polite live region');
+    assert.ok(player.includes('id="player-timer-sec" role="timer" aria-live="off"'), 'player timer must expose role="timer" without per-second spam');
+    assert.ok(player.includes('id="player-score-pill" role="status" aria-live="polite"'), 'player score pill must expose polite live region');
+    assert.ok(player.includes('aria-label="${SQ.esc(SQ.optionLetter(idx))}: ${SQ.esc(opt)}"'), 'player pad buttons must have explicit aria-label');
+    assert.ok(player.includes('class="player-pad" role="group"'), 'player answer pad must be a labelled group');
+    assert.ok(player.includes('class="player-reveal-score" aria-live="polite"'), 'player reveal score must expose polite live region');
+    assert.ok(player.includes('class="player-standing-pts" aria-live="polite"'), 'player standing score must expose polite live region');
+    assert.ok(player.includes('secLeft === 5 && !announcedFiveSec'), 'player timer must announce 5-second milestone once');
+  });
 });

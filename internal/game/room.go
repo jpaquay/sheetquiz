@@ -46,14 +46,23 @@ var (
 
 // ClientConn represents a connected WebSocket client (host or player).
 type ClientConn struct {
-	ID           string
-	IsHost       bool
-	Conn         *websocket.Conn
-	SendCh       chan []byte
-	connectedSeq uint64
-	closeOnce    sync.Once
-	closed       atomic.Bool
-	sendMu       sync.RWMutex
+	ID            string
+	IsHost        bool
+	Conn          *websocket.Conn
+	SendCh        chan []byte
+	connectedSeq  uint64
+	closeOnce     sync.Once
+	closed        atomic.Bool
+	droppedFrames atomic.Uint64
+	sendMu        sync.RWMutex
+}
+
+// DroppedFrames returns the number of outbound frames dropped because this client's send buffer was full.
+func (c *ClientConn) DroppedFrames() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.droppedFrames.Load()
 }
 
 // Enqueue schedules a serialized JSON frame for asynchronous delivery without blocking the room actor.
@@ -72,6 +81,7 @@ func (c *ClientConn) Enqueue(data []byte) bool {
 		return true
 	default:
 		// Slow client buffer full; drop frame rather than stalling room actor.
+		c.droppedFrames.Add(1)
 		return false
 	}
 }
@@ -656,6 +666,13 @@ func (r *Room) shutdown() {
 			if c != nil {
 				c.closeSend()
 			}
+		case c := <-r.UnregisterCh:
+			if c != nil {
+				c.closeSend()
+			}
+		case <-r.hostInboundCh:
+		case <-r.playerInboundCh:
+		case <-r.InboundCh:
 		default:
 			r.Clients = make(map[*websocket.Conn]*ClientConn)
 			r.clientsByPlayer = make(map[string]map[*websocket.Conn]*ClientConn)
@@ -777,7 +794,7 @@ func (r *Room) handleUnregister(c *ClientConn, timer *time.Timer) {
 	if c == nil {
 		return
 	}
-	if existing, ok := r.Clients[c.Conn]; ok {
+	if existing, ok := r.Clients[c.Conn]; ok && existing == c {
 		r.removeClient(existing)
 		existing.closeSend()
 		if !existing.IsHost && !r.hasOtherConn(existing.ID) {
@@ -793,7 +810,9 @@ func (r *Room) handleUnregister(c *ClientConn, timer *time.Timer) {
 				}
 			}
 		}
+		return
 	}
+	c.closeSend()
 }
 
 func (r *Room) hasOtherConn(playerID string) bool {
@@ -1936,18 +1955,25 @@ func (r *Room) publicLeaderboard(raw []PlayerState) []PlayerState {
 }
 
 func (r *Room) sendToClient(c *ClientConn, data []byte) (playerDisconnected bool) {
+	if c == nil {
+		return false
+	}
 	if c.Enqueue(data) {
 		return false
 	}
 	// Evict slow/stalled client so its SendCh is closed cleanly without stalling room actor.
-	r.removeClient(c)
-	c.closeSend()
-	if !c.IsHost && !r.hasOtherConn(c.ID) {
-		if p, ok := r.Players[c.ID]; ok && p.Connected {
-			p.Connected = false
-			return true
+	if existing, ok := r.Clients[c.Conn]; ok && existing == c {
+		r.removeClient(c)
+		c.closeSend()
+		if !c.IsHost && !r.hasOtherConn(c.ID) {
+			if p, ok := r.Players[c.ID]; ok && p.Connected {
+				p.Connected = false
+				return true
+			}
 		}
+		return false
 	}
+	c.closeSend()
 	return false
 }
 
