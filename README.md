@@ -4,12 +4,12 @@
 [![Live Demo: quiz.netdev.be](https://img.shields.io/badge/Live%20Demo-quiz.netdev.be-16A34A?logo=googlecloud&logoColor=white)](https://quiz.netdev.be)
 [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc-sa/4.0/)
 [![Author: Jerome CG Paquay](https://img.shields.io/badge/Author-Jerome%20CG%20Paquay%20(%40jpaquay)-2563EB?logo=github&logoColor=white)](https://github.com/jpaquay)
-[![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B%20Single%20Binary-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go 1.26](https://img.shields.io/badge/Go-1.26%20Single%20Binary-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Data: Google Sheets + Drive Picker](https://img.shields.io/badge/Data-Google%20Sheets%20%2B%20Drive%20Picker-34A853?logo=googlesheets&logoColor=white)](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy)
 [![Voice: Gemini Live 24kHz PCM](https://img.shields.io/badge/Voice-Gemini%20Live%2024kHz%20PCM-8E75B2?logo=googlegemini&logoColor=white)](https://ai.google.dev/)
 [![Security: SSRF Guard + IAP ES256](https://img.shields.io/badge/Security-SSRF%20Guard%20%2B%20IAP%20ES256-0D9488)](./SECURITY.md)
 
-**SheetQuiz** is a lean, single-binary Go 1.23+ Kahoot-style live quiz engine with an embedded zero-build frontend, zero-auth Google Sheets CSV + least-privilege Drive Picker (`drive.file`) or OAuth ingestion, a deterministic per-room WebSocket actor state machine, QR-code player onboarding, and optional **Gemini Live** 24kHz PCM AI voice narration.
+**SheetQuiz** is a lean, single-binary Go 1.26 Kahoot-style live quiz engine with an embedded zero-build frontend, zero-auth Google Sheets CSV + least-privilege Drive Picker (`drive.file`) or OAuth ingestion, a deterministic per-room WebSocket actor state machine, QR-code player onboarding, and optional **Gemini Live** 24kHz PCM AI voice narration.
 
 > 🚀 **Live Demo:** [quiz.netdev.be](https://quiz.netdev.be) · 📋 **Starter Templates:** [Copier le modèle FR](https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/copy) ([aperçu](https://docs.google.com/spreadsheets/d/1TVxBDtvx5xJ1eq-OB8CXi-aP7pm4umwuxCwnUrnAWV0/edit?usp=sharing)) · [Copy EN template](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy) ([preview](https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/edit?usp=sharing))
 
@@ -59,10 +59,11 @@ flowchart LR
 ```
 
 - **Backend (`cmd/server`, `internal/game`, `internal/sheets`, `internal/auth`, `internal/voice`, `internal/qr`)**:
-  - Single-goroutine actor per quiz room (`Room.Run`) driving phases (`LOBBY`, `QUESTION_ACTIVE`, `QUESTION_REVEAL`, `LEADERBOARD`, `PODIUM`) with non-blocking WebSocket fan-out and slow-client eviction.
+  - Single-goroutine actor per quiz room (`Room.Run`) driving phases (`LOBBY`, `QUESTION_ACTIVE`, `QUESTION_REVEAL`, `LEADERBOARD`, `PODIUM`) with non-blocking WebSocket fan-out, slow-client eviction (`DroppedFrames` metric), stale-unregister cleanup, and `sync.RWMutex`/`sync.Mutex` guards across `ClientConn.Enqueue`/`closeSend` and `Room.Start`/`Stop`/`ConfigureRoom` (`Hub.Close` waits for GC shutdown).
+  - Bounded memory/connection caps: `DefaultMaxRooms = 200`, `DefaultMaxPlayers = 200`, `MaxConnsPerPlayer = 3`, `MaxConnsPerHost = 6`, and a 4 KiB join request body limit returning `413`.
   - Answer keys (`CorrectIndex`, `AcceptedAnswers`) are excluded from JSON serialization and only sent to clients after a round transitions to `QUESTION_REVEAL`.
-  - Built-in SSRF protection (`SafeDialContext`) for optional question `image_url` and post-game `webhook_url` callbacks.
-  - Optional `HOST_PROXY_TARGET` reverse-proxy mode with double-verified ES256 Google Cloud IAP assertions and HMAC-SHA256 proxy attestation (`X-SheetQuiz-Proxy-Auth`).
+  - Built-in SSRF and CSV hardening (`SafeDialContext`, HTTPS-only `docs.google.com`/`sheets.google.com` allowlist for `ExtractSheetID`, blocked `metadata`/`metadata.goog`/`instance-data`/`.svc` and trailing-dot obfuscated hosts, 5-redirect cap on OAuth fetches, bearer token header-injection checks, 2 MiB response limit, and `maxMetaCSVRows = 100` / `maxQuestionsCSVRows = 2000` row limits) for Google Sheets ingestion, optional question `image_url`, and post-game `webhook_url` callbacks.
+  - Optional `HOST_PROXY_TARGET` reverse-proxy mode with double-verified ES256 Google Cloud IAP assertions (`maxIAPTokenLen = 8192`, `exp`/`iat`/`nbf` bounds, constant-time audience/email/room/HMAC checks, redirect-disabled JWK/OAuth HTTP clients, `maxOAuthSessionTTL = 24h`, `Cache-Control: no-store`, sanitized error responses), HMAC-SHA256 proxy attestation (`X-SheetQuiz-Proxy-Auth`), and bounded QR payloads (`maxPublicBaseURLLen = 512`, `maxQRPayloadBytes = 512`, `maxQRRoomCodeLen = 32`, `X-Content-Type-Options: nosniff`).
 - **Embedded Frontend (`web/`)**:
   - Zero-build vanilla HTML/CSS/JS embedded via `//go:embed` (`web/embed.go`).
   - Mobile-first player buzzer and projector-ready host view with QR join codes.
@@ -100,8 +101,9 @@ sequenceDiagram
 - ⏱️ **Start Timer After Reading** (`WaitForRead` toggle in Voice Bar): Hold the question countdown in a fair `Reading` phase until the voice host finishes reading the question (and optionally its MCQ choices) aloud, or trigger immediately with `Space` / the Start Timer button (includes a 45s safety watchdog).
 - 🧪 **Unscored Dry-Run Warm-Up Questions (`0`, `1`, or `2`)**: Configure 0, 1, or 2 warm-up questions directly from the lobby (or tag rows with `practice = true` in your sheet) so every player can test tapping answers before points, streaks, and podium stats start counting.
 - 🔄 **Seamless Reconnection & Host Duplicate Merge**: Players who refresh or accidentally close their tab automatically reclaim their seat, exact score, streak, and podium rank via `HttpOnly` session cookies + `localStorage` fallback (or offline nickname reclaim even while the room is locked), paired with a mobile-friendly leave guard and a host `Merge` modal for handling duplicate joins.
-- 🎙️ **Gemini Live Voice Host** (`V` or `S` shortcut): Bridges host-only audio narration over `/ws/voice` (`24kHz` PCM streaming) to Gemini Live (`gemini-4-live` default) with 8 prebuilt voices (`Puck`, `Aoede`, `Sulafat`, `Kore`, `Fenrir`, `Charon`, `Zephyr`, `Leda`), `Meta.lang` / quiz language pronunciation locking (`fr-FR` / `en-US` + gender-aligned persona + automatic upstream turn rotation), a toggle for reading MCQ choices aloud, and seamless fallback to browser `speechSynthesis` when `GEMINI_API_KEY` is unset.
-- 🎨 **Bilingual & Themeable UX**: **EN / FR** UI switcher, outline SVG **Dark / Light** theme switcher (system-aware), 1-click **Christmas Special** holiday mode (dark & light variants, auto-enabled **December 1 – January 15** or via `?theme=christmas`, respects `prefers-reduced-motion`), and synthesized **Web Audio API** sound cues with zero external audio assets.
+- 🎙️ **Gemini Live Voice Host** (`V` or `S` shortcut): Bridges host-only audio narration over `/ws/voice` (`24kHz` PCM streaming) to Gemini Live (`gemini-4-live` default) with 8 prebuilt voices (`Puck`, `Aoede`, `Sulafat`, `Kore`, `Fenrir`, `Charon`, `Zephyr`, `Leda`), `Meta.lang` / quiz language pronunciation locking (`fr-FR` / `en-US` + gender-aligned persona + automatic upstream turn rotation), a toggle for reading MCQ choices aloud, and resilient fallback to browser `speechSynthesis` (and silent no-op if `AudioContext`, `speechSynthesis`, or `WebSocket` are unavailable or throw) when `GEMINI_API_KEY` is unset.
+- ♿ **WCAG 2.1 AA Accessibility & Safe Rendering**: Semantic landmarks and labeled views/regions, `aria-live="polite"` / `role="status"` live updates (WS pills, answer counts, standings, voice status, 5-second countdown announcement), explicit choice and navigation labels, 3px `:focus-visible` outlines, safe inline DOM rendering (`<strong>`/`<code>` only) and prototype-safe lookups in `web/i18n.js`/`web/analytics.js`, and fail-closed `localStorage`/cookie handling.
+- 🎨 **Bilingual & Themeable UX**: **EN / FR** UI switcher, outline SVG **Dark / Light** theme switcher (system-aware), 1-click **Christmas Special** holiday mode (dark & light variants, auto-enabled **December 1 – January 15** or via `?theme=christmas`, respects `prefers-reduced-motion`), and synthesized **Web Audio API** sound cues with zero external audio assets and defensive guards around unavailable/closed audio contexts.
 - 🎲 **1-Click Built-in Demo Mode**: Launch the bilingual General Knowledge demo quiz immediately without configuring a spreadsheet.
 
 ---
@@ -142,7 +144,9 @@ cp .env.example .env
 # Optional: enable Gemini Live voice narration locally
 export GEMINI_API_KEY="your-api-key"
 
-go test -v ./...
+go vet ./...
+go test -race ./...
+go test -run=^$ -bench=. -benchtime=50ms ./internal/game ./internal/sheets
 go run ./cmd/server
 ```
 
@@ -197,7 +201,7 @@ docker run --rm -p 8080:8080 \
 
 ## 🛡️ Security
 
-SheetQuiz isolates answer keys server-side until `QUESTION_REVEAL`, protects outbound `image_url` and `webhook_url` fetches via `SafeDialContext` SSRF checks, clears ephemeral `drive.file` Google Picker tokens immediately after room creation, and supports ES256 Google Cloud IAP + HMAC-SHA256 proxy attestation. See [`SECURITY.md`](./SECURITY.md) for the security baseline and private vulnerability reporting.
+SheetQuiz isolates answer keys server-side until `QUESTION_REVEAL`, enforces bounded WS/room concurrency and request/QR payload limits, hardens Google Sheets CSV/SSRF and `image_url`/`webhook_url` egress via `SafeDialContext`, clears ephemeral `drive.file` Google Picker tokens immediately after room creation, and verifies ES256 Google Cloud IAP + PKCE OAuth sessions + HMAC-SHA256 proxy attestation with constant-time checks and sanitized errors. See [`SECURITY.md`](./SECURITY.md) for the security baseline and private vulnerability reporting.
 
 ---
 
