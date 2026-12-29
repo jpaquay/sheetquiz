@@ -53,12 +53,18 @@ type ClientConn struct {
 	connectedSeq uint64
 	closeOnce    sync.Once
 	closed       atomic.Bool
+	sendMu       sync.RWMutex
 }
 
 // Enqueue schedules a serialized JSON frame for asynchronous delivery without blocking the room actor.
 // Returns true if queued, false if the client buffer is full or closed.
 func (c *ClientConn) Enqueue(data []byte) bool {
-	if c == nil || c.SendCh == nil || c.closed.Load() {
+	if c == nil || c.SendCh == nil {
+		return false
+	}
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	if c.closed.Load() {
 		return false
 	}
 	select {
@@ -75,10 +81,12 @@ func (c *ClientConn) closeSend() {
 		return
 	}
 	c.closeOnce.Do(func() {
+		c.sendMu.Lock()
 		c.closed.Store(true)
 		if c.SendCh != nil {
 			close(c.SendCh)
 		}
+		c.sendMu.Unlock()
 	})
 }
 
@@ -187,6 +195,7 @@ type Room struct {
 	standingsCh chan standingsReq
 	qSnapCh     chan qSnapReq
 
+	startMu              sync.Mutex
 	lastActivityUnixNano atomic.Int64
 	maxPlayers           atomic.Int32
 	connectedClients     atomic.Int32
@@ -255,22 +264,28 @@ func (r *Room) ConnectedCount() int {
 
 // Start launches the room actor goroutine bound to parentCtx.
 func (r *Room) Start(parentCtx context.Context) {
-	if !r.started.CompareAndSwap(false, true) {
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+	if r.started.Load() {
 		return
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	r.cancel = cancel
+	r.started.Store(true)
 	go r.Run(ctx)
 }
 
 // Stop terminates the room actor loop.
 func (r *Room) Stop() {
+	r.startMu.Lock()
 	if !r.started.Load() {
+		r.startMu.Unlock()
 		return
 	}
 	if r.cancel != nil {
 		r.cancel()
 	}
+	r.startMu.Unlock()
 	<-r.doneCh
 }
 
@@ -425,9 +440,14 @@ func (r *Room) SetWaitForRead(enabled bool) error {
 
 // ConfigureRoom updates room-level reading and lobby practice settings via the room actor.
 func (r *Room) ConfigureRoom(ctx context.Context, waitForRead *bool, practiceCount *int, lang string) error {
+	r.startMu.Lock()
 	if !r.started.Load() {
-		return r.applyRoomConfig(waitForRead, practiceCount, lang)
+		err := r.applyRoomConfig(waitForRead, practiceCount, lang)
+		r.startMu.Unlock()
+		return err
 	}
+	r.startMu.Unlock()
+
 	req := roomConfigReq{
 		waitForRead:   waitForRead,
 		practiceCount: practiceCount,
