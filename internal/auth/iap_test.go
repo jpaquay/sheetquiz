@@ -518,4 +518,65 @@ func TestIAPVerifierNbfMissingIatAndEmptyJWKPreservation(t *testing.T) {
 	if _, err := verifier.VerifyRequest(context.Background(), req); err != nil {
 		t.Fatalf("expected empty JWK refresh to fall back to preserved cached key, got %v", err)
 	}
+
+	// 4. Inverted exp <= iat and negative nbf fail closed.
+	inverted := signTestIAPJWT(t, priv, "k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"iat":   cur.Unix(),
+		"exp":   cur.Unix(),
+	})
+	if _, err := verifier.VerifyToken(context.Background(), inverted, cur); !errors.Is(err, ErrIAPInvalidToken) {
+		t.Fatalf("expected exp <= iat to fail with ErrIAPInvalidToken, got %v", err)
+	}
+	negNbf := signTestIAPJWT(t, priv, "k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"iat":   cur.Unix() - 5,
+		"nbf":   -10,
+		"exp":   cur.Unix() + 300,
+	})
+	if _, err := verifier.VerifyToken(context.Background(), negNbf, cur); !errors.Is(err, ErrIAPInvalidToken) {
+		t.Fatalf("expected negative nbf to fail with ErrIAPInvalidToken, got %v", err)
+	}
+
+	// 5. Oversized JWT, nil request, and non-positive proxy assertion timestamp fail closed.
+	if _, err := verifier.VerifyToken(context.Background(), string(make([]byte, maxIAPTokenLen+1)), cur); !errors.Is(err, ErrIAPInvalidToken) {
+		t.Fatalf("expected oversized token to fail with ErrIAPInvalidToken, got %v", err)
+	}
+	if _, err := verifier.VerifyRequest(context.Background(), nil); !errors.Is(err, ErrIAPMissingHeader) {
+		t.Fatalf("expected nil request to fail with ErrIAPMissingHeader, got %v", err)
+	}
+	zeroSecret := []byte("0123456789abcdef0123456789abcdef")
+	zeroSig := SignProxyAssertion(zeroSecret, validJWT, time.Unix(0, 0).UTC())
+	if VerifyProxyAssertion(zeroSecret, validJWT, zeroSig, time.Unix(10, 0).UTC()) {
+		t.Fatal("expected ts <= 0 proxy assertion to be rejected")
+	}
+
+	// 6. JWK fetch must not follow HTTP redirects.
+	var jwkRedirected atomic.Bool
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+		jwkRedirected.Store(true)
+	}))
+	defer redirSrv.Close()
+	redirVerifier := NewIAPVerifier(IAPConfig{
+		Required:    true,
+		Audience:    "/projects/1/apps/sq",
+		AdminEmails: ParseAdminEmails("admin@example.com"),
+		JWKURL:      redirSrv.URL + "/start",
+	})
+	if _, err := redirVerifier.VerifyToken(context.Background(), validJWT, cur); err == nil {
+		t.Fatal("expected JWK redirect to fail")
+	}
+	if jwkRedirected.Load() {
+		t.Fatal("IAP JWK client must not follow redirects")
+	}
 }

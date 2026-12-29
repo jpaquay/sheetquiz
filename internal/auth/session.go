@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -78,11 +79,15 @@ func (s *Signer) SignHost(roomCode string) string {
 
 // SignHostWithTTL generates a host session token scoped to roomCode that expires after ttl.
 func (s *Signer) SignHostWithTTL(roomCode string, ttl time.Duration) string {
+	cleanRoom := strings.ToUpper(strings.TrimSpace(roomCode))
+	if cleanRoom == "" || strings.Contains(cleanRoom, "|") {
+		return ""
+	}
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
 	exp := s.now().UTC().Add(ttl).Unix()
-	payload := "h|" + strings.ToUpper(strings.TrimSpace(roomCode)) + "|" + strconv.FormatInt(exp, 10)
+	payload := "h|" + cleanRoom + "|" + strconv.FormatInt(exp, 10)
 	return payload + "|" + s.macHex(payload)
 }
 
@@ -93,14 +98,15 @@ func (s *Signer) SignPlayer(roomCode, playerID string) string {
 
 // SignPlayerWithTTL generates a player session token scoped to roomCode and playerID that expires after ttl.
 func (s *Signer) SignPlayerWithTTL(roomCode, playerID string, ttl time.Duration) string {
-	if strings.Contains(playerID, "|") || strings.TrimSpace(playerID) == "" {
+	cleanRoom := strings.ToUpper(strings.TrimSpace(roomCode))
+	if cleanRoom == "" || strings.Contains(cleanRoom, "|") || strings.Contains(playerID, "|") || strings.TrimSpace(playerID) == "" {
 		return ""
 	}
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
 	exp := s.now().UTC().Add(ttl).Unix()
-	payload := "p|" + strings.ToUpper(strings.TrimSpace(roomCode)) + "|" + playerID + "|" + strconv.FormatInt(exp, 10)
+	payload := "p|" + cleanRoom + "|" + playerID + "|" + strconv.FormatInt(exp, 10)
 	return payload + "|" + s.macHex(payload)
 }
 
@@ -121,7 +127,7 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 	parts := strings.Split(token, "|")
 	switch parts[0] {
 	case "h":
-		if len(parts) != 4 || parts[1] != expectedRoom {
+		if len(parts) != 4 || subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedRoom)) != 1 {
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[2], 10, 64)
@@ -135,7 +141,7 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 		return RoleHost, "", true
 
 	case "p":
-		if len(parts) != 5 || parts[1] != expectedRoom || parts[2] == "" || strings.Contains(parts[2], "|") {
+		if len(parts) != 5 || subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedRoom)) != 1 || parts[2] == "" || strings.Contains(parts[2], "|") {
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[3], 10, 64)
@@ -226,7 +232,7 @@ func (s *Signer) macHex(payload string) string {
 
 func (s *Signer) verifyMAC(payload, sigHex string) bool {
 	got, err := hex.DecodeString(sigHex)
-	if err != nil {
+	if err != nil || len(got) != sha256.Size {
 		return false
 	}
 	expected := hmac.New(sha256.New, s.sessionKey)

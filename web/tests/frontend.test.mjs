@@ -620,4 +620,114 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.equal(finished.detail.reason, 'error');
     assert.equal(voice.getState().state, 'idle');
   });
+
+  it('i18n.js, analytics.js, and theme-init.js enforce prototype safety, safe DOM rendering, and fail-closed cookie parsing', () => {
+    const noop = () => {};
+    const makeNode = (tagName = '') => {
+      const attrs = new Map();
+      const children = [];
+      const node = {
+        tagName,
+        children,
+        attrs,
+        textContent: '',
+        innerHTML: '',
+        classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        hasAttribute: (k) => attrs.has(k),
+        removeAttribute: (k) => attrs.delete(k),
+        appendChild: (ch) => {
+          children.push(ch);
+          return ch;
+        },
+        replaceChildren: (...next) => {
+          children.length = 0;
+          children.push(...next);
+        },
+        addEventListener: noop,
+        querySelectorAll: () => [],
+      };
+      return node;
+    };
+
+    const htmlEl = makeNode('p');
+    htmlEl.setAttribute('data-i18n', 'privacy_p4');
+    htmlEl.setAttribute('data-i18n-html', '');
+
+    const unknownHtmlEl = makeNode('p');
+    unknownHtmlEl.setAttribute('data-i18n', '<img src=x onerror=alert(1)>');
+    unknownHtmlEl.setAttribute('data-i18n-html', '');
+
+    const rootAttrs = new Map();
+    const metaEl = { content: '' };
+    const sandbox = {
+      window: {
+        location: { href: 'https://quiz.netdev.be/?season=christmas', hostname: 'quiz.netdev.be', protocol: 'https:', pathname: '/', search: '?season=christmas', origin: 'https://quiz.netdev.be', hash: '' },
+        addEventListener: noop,
+        dispatchEvent: noop,
+        matchMedia: () => ({ matches: true, addEventListener: noop }),
+        history: { replaceState: noop },
+      },
+      document: {
+        readyState: 'complete',
+        cookie: 'nd_consent=%E0%A4%A; nd_internal=1',
+        addEventListener: noop,
+        documentElement: {
+          lang: 'en',
+          setAttribute: (k, v) => rootAttrs.set(k, v),
+          getAttribute: (k) => rootAttrs.get(k) || null,
+          removeAttribute: (k) => rootAttrs.delete(k),
+        },
+        head: makeNode('head'),
+        body: makeNode('body'),
+        getElementById: () => makeNode('div'),
+        querySelector: (sel) => {
+          if (sel === 'meta[name="color-scheme"]') return metaEl;
+          if (sel === 'meta[name="sq-ga-id"]') return { getAttribute: () => 'G-TEST1234' };
+          return null;
+        },
+        querySelectorAll: (sel) => (sel === '[data-i18n]' ? [htmlEl, unknownHtmlEl] : []),
+        createElement: (tag) => makeNode(tag),
+        createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+      },
+      navigator: { language: 'en-US' },
+      localStorage: {
+        getItem: () => { throw new Error('SecurityError'); },
+        setItem: () => { throw new Error('SecurityError'); },
+      },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      URL,
+      URLSearchParams,
+    };
+    sandbox.window.window = sandbox.window;
+    vm.createContext(sandbox);
+    vm.runInContext(readWeb('theme-init.js'), sandbox);
+    vm.runInContext(readWeb('i18n.js'), sandbox);
+    vm.runInContext(readWeb('analytics.js'), sandbox);
+
+    // theme-init.js still applies prefers-color-scheme and allowlisted ?season when localStorage throws
+    assert.equal(rootAttrs.get('data-theme'), 'light');
+    assert.equal(rootAttrs.get('data-season'), 'christmas');
+
+    // analytics.js fails closed on malformed percent-encoded cookie instead of throwing
+    assert.equal(sandbox.window.SheetQuizAnalytics.getConsent(), 'denied');
+    assert.doesNotThrow(() => sandbox.window.SheetQuizAnalytics.track('constructor', { toString: 1 }));
+
+    // i18n.js avoids prototype lookups and double-interpolation
+    const i18n = sandbox.window.SheetQuizI18n;
+    assert.equal(i18n.t('toString'), 'toString');
+    assert.equal(i18n.t('constructor'), 'constructor');
+    assert.equal(i18n.t('__proto__'), '__proto__');
+    assert.equal(i18n.t('room_line', { code: '{title}', title: 'Real Title' }), 'Room <strong>{title}</strong> — Real Title');
+    assert.equal(i18n.t('rank_up', { n: '{toString}' }), '▲ +{toString}');
+
+    // i18n.js applyStaticTranslations builds <strong>/<code> DOM nodes without innerHTML and treats unknown keys as text
+    i18n.applyStaticTranslations();
+    assert.equal(htmlEl.innerHTML, '', 'applyStaticTranslations must not assign innerHTML');
+    assert.ok(htmlEl.children.some((c) => c.tagName === 'strong'), 'strong tag must be rendered as DOM element');
+    assert.ok(htmlEl.children.some((c) => c.tagName === 'code' && c.children[0]?.textContent === 'GAESA'), 'code tag must be rendered as DOM element');
+    assert.equal(unknownHtmlEl.innerHTML, '', 'unknown data-i18n-html key must never assign innerHTML');
+    assert.equal(unknownHtmlEl.textContent, '<img src=x onerror=alert(1)>');
+  });
 });

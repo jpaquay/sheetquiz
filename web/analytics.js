@@ -76,7 +76,12 @@
   function getCookie(name) {
     const escaped = name.replace(/[.$?*|{}()[\]\\/+^]/g, '\\$&');
     const match = document.cookie.match(new RegExp(`(?:^|; )${escaped}=([^;]*)`));
-    return match ? decodeURIComponent(match[1]) : null;
+    if (!match) return null;
+    try {
+      return decodeURIComponent(match[1]);
+    } catch (_) {
+      return null;
+    }
   }
 
   function clearHostCookie(name) {
@@ -89,7 +94,7 @@
     if (cookieDomain) {
       clearHostCookie(name);
     }
-    const maxAge = Math.round(days * 86400);
+    const maxAge = days <= 0 ? 0 : Math.round(days * 86400);
     let str = `${name}=${encodeURIComponent(value)}`;
     if (cookieDomain) str += `; Domain=${cookieDomain}`;
     str += `; Path=/; Max-Age=${maxAge}; SameSite=Lax`;
@@ -233,15 +238,15 @@
   function safeTrack(eventName, rawParams) {
     if (!gtagLoaded || getConsentState() === 'denied') return;
     const ename = cleanVal(eventName);
-    if (!ALLOWED_EVENTS[ename]) return;
+    if (!Object.prototype.hasOwnProperty.call(ALLOWED_EVENTS, ename)) return;
 
     const clean = buildBaseParams();
     if (rawParams && typeof rawParams === 'object') {
       const keys = Object.keys(rawParams);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
+        if (!Object.prototype.hasOwnProperty.call(ALLOWED_PARAMS, k)) continue;
         const kind = ALLOWED_PARAMS[k];
-        if (!kind) continue;
         if (kind === 'num') {
           const n = Number(rawParams[k]);
           if (Number.isFinite(n) && n >= 0) {
@@ -263,11 +268,10 @@
       if (translated && translated !== key) return translated;
     }
     let out = fallback || key;
-    if (vars) {
-      const entries = Object.entries(vars);
-      for (let i = 0; i < entries.length; i++) {
-        out = out.replaceAll(`{${entries[i][0]}}`, String(entries[i][1] ?? ''));
-      }
+    if (vars && typeof vars === 'object') {
+      out = out.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) =>
+        Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k] ?? '') : match
+      );
     }
     return out;
   }

@@ -594,13 +594,57 @@
     window.dispatchEvent(new CustomEvent('sq:langchange', { detail: { lang } }));
   }
 
-  function t(key, vars) {
-    const table = DICT[currentLang] || DICT.en;
-    let str = table[key] ?? DICT.en[key] ?? key;
-    if (vars) {
-      for (const [k, v] of Object.entries(vars)) {
-        str = str.replaceAll(`{${k}}`, String(v ?? ''));
+  function hasOwn(obj, key) {
+    return Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
+  function decodeEntities(text) {
+    return text
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&amp;', '&');
+  }
+
+  function renderSafeInlineHTML(el, raw) {
+    if (typeof el.replaceChildren !== 'function' || typeof document.createTextNode !== 'function' || typeof el.appendChild !== 'function') {
+      el.textContent = decodeEntities(String(raw).replace(/<\/?(?:strong|code)>/gi, ''));
+      return;
+    }
+    el.replaceChildren();
+    const parts = String(raw).split(/(<\/?(?:strong|code)>)/gi);
+    const stack = [el];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) continue;
+      const lower = part.toLowerCase();
+      if (lower === '<strong>' || lower === '<code>') {
+        const tag = lower === '<strong>' ? 'strong' : 'code';
+        const node = document.createElement(tag);
+        stack[stack.length - 1].appendChild(node);
+        stack.push(node);
+      } else if (lower === '</strong>' || lower === '</code>') {
+        const expected = lower === '</strong>' ? 'strong' : 'code';
+        if (stack.length > 1 && String(stack[stack.length - 1].tagName || '').toLowerCase() === expected) {
+          stack.pop();
+        }
+      } else {
+        stack[stack.length - 1].appendChild(document.createTextNode(decodeEntities(part)));
       }
+    }
+  }
+
+  function t(key, vars) {
+    const safeKey = String(key ?? '');
+    const table = DICT[currentLang] || DICT.en;
+    let str = hasOwn(table, safeKey)
+      ? table[safeKey]
+      : (hasOwn(DICT.en, safeKey) ? DICT.en[safeKey] : safeKey);
+    if (vars && typeof vars === 'object') {
+      str = str.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) =>
+        hasOwn(vars, k) ? String(vars[k] ?? '') : match
+      );
     }
     return str;
   }
@@ -609,14 +653,19 @@
     document.documentElement.lang = currentLang;
     document.querySelectorAll('[data-i18n]').forEach((el) => {
       const key = el.getAttribute('data-i18n');
-      if (el.hasAttribute('data-i18n-html')) {
-        el.innerHTML = t(key);
+      if (!key) return;
+      const table = DICT[currentLang] || DICT.en;
+      if (el.hasAttribute('data-i18n-html') && (hasOwn(table, key) || hasOwn(DICT.en, key))) {
+        renderSafeInlineHTML(el, t(key));
       } else {
         el.textContent = t(key);
       }
     });
     document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
-      el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
+      const key = el.getAttribute('data-i18n-placeholder');
+      if (key) {
+        el.setAttribute('placeholder', t(key));
+      }
     });
   }
 

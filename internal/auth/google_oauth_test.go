@@ -357,4 +357,165 @@ func TestGoogleOAuthAADDomainSeparationAndErrorSanitization(t *testing.T) {
 	if got := cbRec.Header().Get("Location"); strings.Contains(got, "script") || strings.Contains(got, "%3C") {
 		t.Fatalf("unsanitized error reflected in redirect: %q", got)
 	}
+	if got := cbRec.Header().Get("Location"); got != "/?oauth_error=state_mismatch" {
+		t.Fatalf("error callback without matching state = %q, want /?oauth_error=state_mismatch", got)
+	}
+	if cc := startRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("start Cache-Control = %q, want no-store", cc)
+	}
+	if cc := cbRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("callback Cache-Control = %q, want no-store", cc)
+	}
+}
+
+func TestGoogleOAuthHardeningBoundsAndFailClosed(t *testing.T) {
+	// 1. Token endpoint redirect must not be followed, and huge expires_in must be clamped safely.
+	var redirected atomic.Bool
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token-redirect":
+			http.Redirect(w, r, "/token-target", http.StatusTemporaryRedirect)
+		case "/token-target":
+			redirected.Store(true)
+			w.WriteHeader(http.StatusOK)
+		case "/token-huge-ttl":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok-huge",
+				"expires_in":   1 << 40,
+			})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"email":          "host@example.com",
+				"email_verified": true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oauthSrv.Close()
+
+	goAuthRedir, err := NewGoogleOAuth(GoogleOAuthConfig{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		TokenURL:     oauthSrv.URL + "/token-redirect",
+		UserInfoURL:  oauthSrv.URL + "/userinfo",
+		CookieKey:    []byte("test-cookie-key"),
+	})
+	if err != nil {
+		t.Fatalf("NewGoogleOAuth redirect: %v", err)
+	}
+	if _, err := goAuthRedir.exchangeCode(t.Context(), "c", "https://quiz.example.com/cb", "v"); err == nil {
+		t.Fatal("expected redirect from token endpoint to be rejected")
+	}
+	if redirected.Load() {
+		t.Fatal("OAuth HTTP client must not follow redirects")
+	}
+
+	// 2. Huge expires_in clamps to maxOAuthSessionTTL instead of overflowing time.Duration.
+	cur := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	goAuth, err := NewGoogleOAuth(GoogleOAuthConfig{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		TokenURL:     oauthSrv.URL + "/token-huge-ttl",
+		UserInfoURL:  oauthSrv.URL + "/userinfo",
+		CookieKey:    []byte("test-cookie-key"),
+	})
+	if err != nil {
+		t.Fatalf("NewGoogleOAuth: %v", err)
+	}
+	goAuth.now = func() time.Time { return cur }
+
+	stateVal := "valid-state"
+	sealedState, err := goAuth.sealJSONWithAAD(oauthStatePayload{
+		State:        stateVal,
+		CodeVerifier: "verifier",
+		ReturnTo:     "/host",
+		ExpiresAt:    cur.Add(time.Minute).Unix(),
+	}, oauthAADState)
+	if err != nil {
+		t.Fatalf("sealJSONWithAAD: %v", err)
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?state="+stateVal+"&code=ok", nil)
+	cbReq.AddCookie(&http.Cookie{Name: oauthStateCookieName, Value: sealedState})
+	cbRec := httptest.NewRecorder()
+	goAuth.HandleCallback(nil).ServeHTTP(cbRec, cbReq)
+	if got := cbRec.Header().Get("Location"); got != "/host?oauth=connected" {
+		t.Fatalf("huge TTL callback redirect = %q, want /host?oauth=connected", got)
+	}
+	var oauthCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == GoogleOAuthCookieName {
+			oauthCookie = c
+		}
+	}
+	if oauthCookie == nil || oauthCookie.MaxAge != maxOAuthSessionTTL {
+		t.Fatalf("expected oauth cookie MaxAge=%d, got %+v", maxOAuthSessionTTL, oauthCookie)
+	}
+
+	// 3. ReadSession rejects empty email even if ciphertext is valid.
+	noEmailVal, _ := goAuth.sealJSONWithAAD(GoogleOAuthSession{
+		Email:       " ",
+		AccessToken: "tok",
+		ExpiresAt:   cur.Add(time.Hour).Unix(),
+	}, oauthAADSession)
+	noEmailReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	noEmailReq.AddCookie(&http.Cookie{Name: GoogleOAuthCookieName, Value: noEmailVal})
+	if _, ok := goAuth.ReadSession(noEmailReq); ok {
+		t.Fatal("ReadSession must reject session with empty email")
+	}
+
+	// 4. IAP-protected callback rejects state missing ExpectedEmail (fail closed).
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	xBytes, yBytes := make([]byte, 32), make([]byte, 32)
+	priv.PublicKey.X.FillBytes(xBytes)
+	priv.PublicKey.Y.FillBytes(yBytes)
+	jwkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{{
+				"kid": "k1",
+				"kty": "EC",
+				"crv": "P-256",
+				"x":   base64.RawURLEncoding.EncodeToString(xBytes),
+				"y":   base64.RawURLEncoding.EncodeToString(yBytes),
+			}},
+		})
+	}))
+	defer jwkSrv.Close()
+	iap := NewIAPVerifier(IAPConfig{
+		Required:    true,
+		Audience:    "/projects/1/apps/sq",
+		AdminEmails: ParseAdminEmails("host@example.com"),
+		JWKURL:      jwkSrv.URL,
+	})
+	iap.now = func() time.Time { return cur }
+	validJWT := signTestIAPJWT(t, priv, "k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "host@example.com",
+		"iat":   cur.Unix() - 5,
+		"exp":   cur.Unix() + 300,
+	})
+	iapCbReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?state="+stateVal+"&code=ok", nil)
+	iapCbReq.Header.Set(IAPAssertionHeader, validJWT)
+	iapCbReq.AddCookie(&http.Cookie{Name: oauthStateCookieName, Value: sealedState})
+	iapCbRec := httptest.NewRecorder()
+	goAuth.HandleCallback(iap).ServeHTTP(iapCbRec, iapCbReq)
+	if got := iapCbRec.Header().Get("Location"); got != "/host?oauth_error=unauthorized_email" {
+		t.Fatalf("missing ExpectedEmail under IAP redirect = %q, want /host?oauth_error=unauthorized_email", got)
+	}
+
+	// 5. sanitizeHostHeader enforces length and control-char bounds; safeIAPError hides non-sentinel errors.
+	if got := sanitizeHostHeader(strings.Repeat("a", 254) + ".com"); got != "" {
+		t.Fatalf("expected oversized host to be rejected, got %q", got)
+	}
+	if got := sanitizeHostHeader("quiz.example.com\x01"); got != "" {
+		t.Fatalf("expected control char host to be rejected, got %q", got)
+	}
+	if got := safeIAPError(url.InvalidHostError("internal.secret.local")); got != "IAP verification unavailable" {
+		t.Fatalf("safeIAPError leaked internal error: %q", got)
+	}
 }

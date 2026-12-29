@@ -1,6 +1,14 @@
 (() => {
+  function readStorage(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
+
   try {
-    const stored = localStorage.getItem('sheetquiz_theme');
+    const stored = readStorage('sheetquiz_theme');
     const meta = document.querySelector('meta[name="color-scheme"]');
     const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
     const resolved = stored === 'light' || stored === 'dark' ? stored : (prefersLight ? 'light' : 'dark');
@@ -15,7 +23,7 @@
     } else if (qSeason === 'default' || qSeason === 'none' || qSeason === 'standard') {
       season = 'none';
     } else {
-      const savedSeason = localStorage.getItem('sheetquiz_season');
+      const savedSeason = readStorage('sheetquiz_season');
       if (savedSeason === 'christmas' || savedSeason === 'none') {
         season = savedSeason;
       } else {

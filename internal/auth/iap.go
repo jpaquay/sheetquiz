@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -33,6 +34,7 @@ const (
 	DefaultHostAdminEmails = ""
 	iapIssuer              = "https://cloud.google.com/iap"
 	proxyAuthMaxSkewSec    = 60
+	maxIAPTokenLen         = 8192
 	jwkCacheTTL            = time.Hour
 	jwkRefreshCooldown     = 60 * time.Second
 )
@@ -110,9 +112,14 @@ func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 		proxyKey = DeriveSubkey(copied, subkeyLabelProxyHMAC)
 	}
 	return &IAPVerifier{
-		cfg:             cfg,
-		proxyKey:        proxyKey,
-		httpClient:      &http.Client{Timeout: 5 * time.Second},
+		cfg:      cfg,
+		proxyKey: proxyKey,
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		refreshCooldown: jwkRefreshCooldown,
 		now:             time.Now,
 		keys:            make(map[string]*ecdsa.PublicKey),
@@ -150,7 +157,7 @@ func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now 
 		return false
 	}
 	ts, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
+	if err != nil || ts <= 0 {
 		return false
 	}
 	diff := now.UTC().Unix() - ts
@@ -188,6 +195,9 @@ func (v *IAPVerifier) IsAllowedEmail(email string) bool {
 
 // VerifyRequest extracts and verifies the IAP identity from r.
 func (v *IAPVerifier) VerifyRequest(ctx context.Context, r *http.Request) (*IAPIdentity, error) {
+	if r == nil {
+		return nil, ErrIAPMissingHeader
+	}
 	now := v.now().UTC()
 	if token := strings.TrimSpace(r.Header.Get(IAPAssertionHeader)); token != "" {
 		return v.VerifyToken(ctx, token, now)
@@ -207,6 +217,9 @@ func (v *IAPVerifier) VerifyRequest(ctx context.Context, r *http.Request) (*IAPI
 
 // VerifyToken cryptographically verifies a raw ES256 IAP JWT assertion.
 func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Time) (*IAPIdentity, error) {
+	if len(token) == 0 || len(token) > maxIAPTokenLen {
+		return nil, ErrIAPInvalidToken
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return nil, ErrIAPInvalidToken
@@ -264,12 +277,12 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 	if !v.matchesAudience(claims.Aud) {
 		return nil, ErrIAPInvalidAudience
 	}
-	// Allow 30s clock skew on exp/iat/nbf and require iat to be present.
+	// Allow 30s clock skew on exp/iat/nbf and require valid iat/exp bounds.
 	unixNow := now.Unix()
-	if claims.Exp <= unixNow-30 || claims.Iat <= 0 || claims.Iat > unixNow+30 {
+	if claims.Exp <= 0 || claims.Exp <= unixNow-30 || claims.Iat <= 0 || claims.Iat > unixNow+30 || claims.Exp <= claims.Iat {
 		return nil, ErrIAPInvalidToken
 	}
-	if claims.Nbf > 0 && claims.Nbf > unixNow+30 {
+	if claims.Nbf < 0 || (claims.Nbf > 0 && claims.Nbf > unixNow+30) {
 		return nil, ErrIAPInvalidToken
 	}
 
@@ -290,12 +303,13 @@ func (v *IAPVerifier) matchesAudience(got string) bool {
 	if strings.TrimSpace(v.cfg.Audience) == "" {
 		return false
 	}
+	matched := 0
 	for _, part := range strings.Split(v.cfg.Audience, ",") {
-		if aud := strings.TrimSpace(part); aud != "" && got == aud {
-			return true
+		if aud := strings.TrimSpace(part); aud != "" {
+			matched |= subtle.ConstantTimeCompare([]byte(got), []byte(aud))
 		}
 	}
-	return false
+	return matched == 1
 }
 
 func (v *IAPVerifier) getKey(ctx context.Context, kid string) (*ecdsa.PublicKey, error) {

@@ -24,6 +24,7 @@ const (
 	oauthStateTTL          = 10 * time.Minute
 	oauthAADState          = "sq_oauth_state"
 	oauthAADSession        = "sq_google_oauth"
+	maxOAuthSessionTTL     = 24 * 3600
 	DefaultGoogleAuthURL   = "https://accounts.google.com/o/oauth2/v2/auth"
 	DefaultGoogleTokenURL  = "https://oauth2.googleapis.com/token"
 	DefaultGoogleUserURL   = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -100,10 +101,15 @@ func NewGoogleOAuth(cfg GoogleOAuthConfig) (*GoogleOAuth, error) {
 		return nil, err
 	}
 	return &GoogleOAuth{
-		cfg:        cfg,
-		aead:       aead,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		now:        time.Now,
+		cfg:  cfg,
+		aead: aead,
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		now: time.Now,
 	}, nil
 }
 
@@ -122,7 +128,7 @@ func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
 	if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err != nil {
 		return nil, false
 	}
-	if sess.AccessToken == "" || sess.ExpiresAt <= g.now().UTC().Unix()+30 {
+	if strings.TrimSpace(sess.AccessToken) == "" || strings.TrimSpace(sess.Email) == "" || sess.ExpiresAt <= g.now().UTC().Unix()+30 {
 		return nil, false
 	}
 	return &sess, true
@@ -144,6 +150,7 @@ func (g *GoogleOAuth) ClearSession(w http.ResponseWriter, r *http.Request) {
 // HandleStart begins the Google OAuth 2.0 flow for the logged-in host.
 func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if !g.Configured() {
 			http.Error(w, "Google OAuth is not configured", http.StatusServiceUnavailable)
 			return
@@ -157,7 +164,7 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 				if errors.Is(err, ErrIAPUnauthorized) {
 					status = http.StatusForbidden
 				}
-				http.Error(w, err.Error(), status)
+				http.Error(w, safeIAPError(err), status)
 				return
 			}
 			expectedEmail = ident.Email
@@ -233,6 +240,7 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 // HandleCallback exchanges the Google OAuth authorization code and stores the encrypted access token cookie.
 func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if !g.Configured() {
 			http.Error(w, "Google OAuth is not configured", http.StatusServiceUnavailable)
 			return
@@ -262,19 +270,19 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			http.Redirect(w, r, returnTo+"?oauth_error=state_expired", http.StatusFound)
 			return
 		}
-		if strings.TrimSpace(savedState.CodeVerifier) == "" {
+		if strings.TrimSpace(savedState.State) == "" || strings.TrimSpace(savedState.CodeVerifier) == "" {
 			http.Redirect(w, r, returnTo+"?oauth_error=invalid_state", http.StatusFound)
-			return
-		}
-
-		if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
-			http.Redirect(w, r, returnTo+"?oauth_error="+url.QueryEscape(sanitizeOAuthError(errParam)), http.StatusFound)
 			return
 		}
 
 		gotState := strings.TrimSpace(r.URL.Query().Get("state"))
 		if gotState == "" || subtle.ConstantTimeCompare([]byte(gotState), []byte(savedState.State)) != 1 {
 			http.Redirect(w, r, returnTo+"?oauth_error=state_mismatch", http.StatusFound)
+			return
+		}
+
+		if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
+			http.Redirect(w, r, returnTo+"?oauth_error="+url.QueryEscape(sanitizeOAuthError(errParam)), http.StatusFound)
 			return
 		}
 
@@ -286,11 +294,11 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 				if errors.Is(err, ErrIAPUnauthorized) {
 					status = http.StatusForbidden
 				}
-				http.Error(w, err.Error(), status)
+				http.Error(w, safeIAPError(err), status)
 				return
 			}
 			iapIdent = ident
-			if savedState.ExpectedEmail != "" && !strings.EqualFold(savedState.ExpectedEmail, iapIdent.Email) {
+			if savedState.ExpectedEmail == "" || !constantTimeEqualFold(savedState.ExpectedEmail, iapIdent.Email) {
 				http.Redirect(w, r, returnTo+"?oauth_error=unauthorized_email", http.StatusFound)
 				return
 			}
@@ -315,7 +323,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 		}
 
 		if iap != nil && iap.Required() {
-			if !iap.IsAllowedEmail(email) && (iapIdent == nil || !strings.EqualFold(email, iapIdent.Email)) {
+			if !iap.IsAllowedEmail(email) && (iapIdent == nil || !constantTimeEqualFold(email, iapIdent.Email)) {
 				http.Redirect(w, r, returnTo+"?oauth_error=unauthorized_email", http.StatusFound)
 				return
 			}
@@ -324,6 +332,8 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 		ttl := tok.ExpiresIn
 		if ttl <= 60 {
 			ttl = 3600
+		} else if ttl > maxOAuthSessionTTL {
+			ttl = maxOAuthSessionTTL
 		}
 		expiresAt := g.now().UTC().Add(time.Duration(ttl) * time.Second).Unix()
 		sealedSess, err := g.sealJSONWithAAD(GoogleOAuthSession{
@@ -352,6 +362,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 // HandleDisconnect revokes the Google OAuth access token (best-effort) and clears the session cookie.
 func (g *GoogleOAuth) HandleDisconnect() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		var accessToken string
 		if c, err := r.Cookie(GoogleOAuthCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 			var sess GoogleOAuthSession
@@ -468,8 +479,13 @@ func sanitizeHostHeader(raw string) string {
 	if idx := strings.Index(clean, ","); idx != -1 {
 		clean = strings.TrimSpace(clean[:idx])
 	}
-	if clean == "" || strings.ContainsAny(clean, " \t\r\n/@\\?#") {
+	if clean == "" || len(clean) > 253 || strings.ContainsAny(clean, " \t\r\n/@\\?#") {
 		return ""
+	}
+	for i := 0; i < len(clean); i++ {
+		if clean[i] < 0x20 || clean[i] == 0x7f {
+			return ""
+		}
 	}
 	u, err := url.Parse("https://" + clean)
 	if err != nil || u.Host != clean || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
@@ -513,6 +529,34 @@ func sanitizeOAuthError(raw string) string {
 		}
 	}
 	return trimmed
+}
+
+func safeIAPError(err error) string {
+	switch {
+	case errors.Is(err, ErrIAPMissingHeader):
+		return ErrIAPMissingHeader.Error()
+	case errors.Is(err, ErrIAPUnauthorized):
+		return ErrIAPUnauthorized.Error()
+	case errors.Is(err, ErrIAPInvalidToken):
+		return ErrIAPInvalidToken.Error()
+	case errors.Is(err, ErrIAPUnknownKey):
+		return ErrIAPUnknownKey.Error()
+	case errors.Is(err, ErrIAPInvalidAudience):
+		return ErrIAPInvalidAudience.Error()
+	case errors.Is(err, ErrIAPInvalidProxyAuth):
+		return ErrIAPInvalidProxyAuth.Error()
+	default:
+		return "IAP verification unavailable"
+	}
+}
+
+func constantTimeEqualFold(a, b string) bool {
+	la := strings.ToLower(strings.TrimSpace(a))
+	lb := strings.ToLower(strings.TrimSpace(b))
+	if la == "" || lb == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(la), []byte(lb)) == 1
 }
 
 func sanitizeReturnTo(raw string) string {
