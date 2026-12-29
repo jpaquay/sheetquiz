@@ -499,14 +499,14 @@ func TestRoomMalformedInboundPayloadsUnderRace(t *testing.T) {
 		{PlayerID: p.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 1000},
 		{PlayerID: p.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Text: strings.Repeat("A", 10000)},
 		{PlayerID: p.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Text: "\x00\x01\x1f\x7f\ufffd"},
-		{PlayerID: p.ID, Type: "HOST_NEXT"},                                    // Player attempting spoofed host next
-		{PlayerID: p.ID, Type: "HOST_KICK", TargetPlayerID: p.ID},              // Player attempting spoofed kick
+		{PlayerID: p.ID, Type: "HOST_NEXT"},                                     // Player attempting spoofed host next
+		{PlayerID: p.ID, Type: "HOST_KICK", TargetPlayerID: p.ID},               // Player attempting spoofed kick
 		{PlayerID: p.ID, Type: "HOST_MERGE_PLAYER", TargetPlayerID: p.ID},       // Player attempting spoofed merge
-		{PlayerID: p.ID, Type: "HOST_PHASE", Phase: Phase("INVALID_PHASE")},   // Invalid phase
-		{PlayerID: p.ID, Type: "HOST_EXTEND_TIMER", Seconds: -100},             // Negative extend
-		{PlayerID: p.ID, Type: "HOST_EXTEND_TIMER", Seconds: 99999},            // Excessive extend
-		{PlayerID: p.ID, Type: "HOST_GOTO", QuestionIndex: -5},                 // Negative goto
-		{PlayerID: p.ID, Type: "HOST_GOTO", QuestionIndex: 500},                // Out of range goto
+		{PlayerID: p.ID, Type: "HOST_PHASE", Phase: Phase("INVALID_PHASE")},     // Invalid phase
+		{PlayerID: p.ID, Type: "HOST_EXTEND_TIMER", Seconds: -100},              // Negative extend
+		{PlayerID: p.ID, Type: "HOST_EXTEND_TIMER", Seconds: 99999},             // Excessive extend
+		{PlayerID: p.ID, Type: "HOST_GOTO", QuestionIndex: -5},                  // Negative goto
+		{PlayerID: p.ID, Type: "HOST_GOTO", QuestionIndex: 500},                 // Out of range goto
 		{PlayerID: p.ID, Type: "HOST_OVERRIDE_ANSWER", TargetPlayerID: "bogus"}, // Nonexistent target
 	}
 
