@@ -55,6 +55,7 @@ window.SheetQuiz = (() => {
     if (!cleaned) return '';
     try {
       const u = new URL(cleaned, window.location.href);
+      if (u.username || u.password) return '';
       const isSameOrigin = (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === window.location.origin;
       if (u.protocol !== 'https:' && !isSameOrigin) return '';
       const host = u.hostname.toLowerCase();
@@ -333,7 +334,7 @@ window.SheetQuiz = (() => {
   }
 
   function wireDialogBackdrop(dialogEl) {
-    if (!dialogEl || dialogEl.dataset?.backdropWired === '1' || 'closedBy' in HTMLDialogElement.prototype) return;
+    if (!dialogEl || dialogEl.dataset?.backdropWired === '1' || (typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype && 'closedBy' in HTMLDialogElement.prototype)) return;
     if (dialogEl.dataset) dialogEl.dataset.backdropWired = '1';
     let pressedOutside = false;
     const isOutside = (e) => {
@@ -461,7 +462,7 @@ window.SheetQuiz = (() => {
       editionPill.textContent = i18n.t(isChristmas ? 'edition_badge_christmas' : 'edition_badge');
     }
 
-    const sOn = audio.isEnabled();
+    const sOn = Boolean(audio && typeof audio.isEnabled === 'function' && audio.isEnabled());
     soundBtn.innerHTML = sOn ? ICON_SOUND_ON : ICON_SOUND_OFF;
     soundBtn.classList.toggle('muted-state', !sOn);
     soundBtn.setAttribute('aria-label', i18n.t(sOn ? 'sound_on' : 'sound_off'));
@@ -514,7 +515,9 @@ window.SheetQuiz = (() => {
     syncControls();
   });
   soundBtn.addEventListener('click', () => {
-    audio.setEnabled(!audio.isEnabled());
+    if (audio && typeof audio.setEnabled === 'function') {
+      audio.setEnabled(!audio.isEnabled());
+    }
     syncControls();
   });
 

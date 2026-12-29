@@ -1174,3 +1174,66 @@ func TestSecurityA11yPerfHardening(t *testing.T) {
 		t.Fatalf("expected 503 when global WS cap reached, got status=%d err=%v", status, capErr)
 	}
 }
+
+func TestSafeErrorResponsesAndBodyLimits(t *testing.T) {
+	// 1. Safe IAP error sanitization hides raw internal network/URL errors.
+	if got := safeIAPErrorMessage(fmt.Errorf("fetch IAP JWKs: dial tcp 10.0.0.5:443: i/o timeout")); got != "IAP verification unavailable" {
+		t.Fatalf("expected generic IAP error message, got %q", got)
+	}
+	if got := safeIAPErrorMessage(auth.ErrIAPUnauthorized); got != auth.ErrIAPUnauthorized.Error() {
+		t.Fatalf("expected sentinel ErrIAPUnauthorized message, got %q", got)
+	}
+
+	// 2. Sheet fetch error classification sanitizes transport errors and maps CSVTooLarge -> 413.
+	if st, _ := classifySheetLoadError(fmt.Errorf("fetch Meta tab: %w", sheets.ErrCSVTooLarge)); st != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for ErrCSVTooLarge, got %d", st)
+	}
+	netErr := &url.Error{Op: "Get", URL: "https://internal.example:8443/secret", Err: context.DeadlineExceeded}
+	st, msg := classifySheetLoadError(fmt.Errorf("fetch Meta tab: %w", netErr))
+	if st != http.StatusBadGateway || strings.Contains(msg, "internal.example") || strings.Contains(msg, "8443") {
+		t.Fatalf("expected sanitized 502 error, got status=%d msg=%q", st, msg)
+	}
+
+	// 3. handleJoinRoom returns 413 on oversized JSON body (> 4 KiB).
+	signer, err := auth.NewSigner("body-limit-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	iap := auth.NewIAPVerifier(auth.IAPConfig{Required: false})
+	origins := allowedOriginPatterns("https://quiz.example.com", "", "")
+	srv := httptest.NewServer(buildAppHandler(http.NewServeMux(), hub, signer, iap, nil, nil, "https://quiz.example.com", "", origins, "", ""))
+	defer srv.Close()
+
+	createResp, err := http.Post(srv.URL+"/api/rooms", "application/json", strings.NewReader(`{"demo":true}`))
+	if err != nil {
+		t.Fatalf("POST /api/rooms: %v", err)
+	}
+	var created struct {
+		RoomCode string `json:"room_code"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	_ = createResp.Body.Close()
+
+	bigJoin := `{"name":"` + strings.Repeat("a", 5000) + `"}`
+	joinResp, err := http.Post(srv.URL+"/api/rooms/"+created.RoomCode+"/join", "application/json", strings.NewReader(bigJoin))
+	if err != nil {
+		t.Fatalf("POST oversized join: %v", err)
+	}
+	_ = joinResp.Body.Close()
+	if joinResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized join status = %d, want 413", joinResp.StatusCode)
+	}
+
+	// 4. POST /api/rooms rejects oversized questions_csv with 413.
+	bigCreate := `{"questions_csv":"` + strings.Repeat("a", sheets.MaxCSVBytes+10) + `"}`
+	bigCreateResp, err := http.Post(srv.URL+"/api/rooms", "application/json", strings.NewReader(bigCreate))
+	if err != nil {
+		t.Fatalf("POST oversized create: %v", err)
+	}
+	_ = bigCreateResp.Body.Close()
+	if bigCreateResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized create status = %d, want 413", bigCreateResp.StatusCode)
+	}
+}
