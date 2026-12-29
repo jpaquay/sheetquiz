@@ -700,7 +700,7 @@ func newHostProxyHandlerWithTransport(target *url.URL, iap *auth.IAPVerifier, pr
 				if errors.Is(err, auth.ErrIAPUnauthorized) {
 					status = http.StatusForbidden
 				}
-				writeError(w, status, err.Error())
+				writeError(w, status, safeIAPErrorMessage(err))
 				return
 			}
 		}
@@ -913,7 +913,7 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 				if errors.Is(err, auth.ErrIAPUnauthorized) {
 					status = http.StatusForbidden
 				}
-				writeError(w, status, err.Error())
+				writeError(w, status, safeIAPErrorMessage(err))
 				return
 			}
 		}
@@ -1008,7 +1008,8 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 				}
 			}
 			if err != nil {
-				writeError(w, http.StatusUnprocessableEntity, err.Error())
+				status, msg := classifySheetLoadError(err)
+				writeError(w, status, msg)
 				return
 			}
 		}
@@ -1251,6 +1252,11 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 			Name string `json:"name"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds size limit")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "invalid JSON request body")
 			return
 		}
@@ -1579,6 +1585,47 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func safeIAPErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, auth.ErrIAPMissingHeader):
+		return auth.ErrIAPMissingHeader.Error()
+	case errors.Is(err, auth.ErrIAPUnauthorized):
+		return auth.ErrIAPUnauthorized.Error()
+	case errors.Is(err, auth.ErrIAPInvalidToken):
+		return auth.ErrIAPInvalidToken.Error()
+	case errors.Is(err, auth.ErrIAPUnknownKey):
+		return auth.ErrIAPUnknownKey.Error()
+	case errors.Is(err, auth.ErrIAPInvalidAudience):
+		return auth.ErrIAPInvalidAudience.Error()
+	case errors.Is(err, auth.ErrIAPInvalidProxyAuth):
+		return auth.ErrIAPInvalidProxyAuth.Error()
+	default:
+		log.Printf("WARN: IAP verification error: %v", err)
+		return "IAP verification unavailable"
+	}
+}
+
+func classifySheetLoadError(err error) (int, string) {
+	switch {
+	case errors.Is(err, sheets.ErrCSVTooLarge):
+		return http.StatusRequestEntityTooLarge, sheets.ErrCSVTooLarge.Error()
+	case errors.Is(err, sheets.ErrOAuthTokenExpired):
+		return http.StatusUnauthorized, sheets.ErrOAuthTokenExpired.Error()
+	case errors.Is(err, sheets.ErrSheetForbidden):
+		return http.StatusUnprocessableEntity, sheets.ErrSheetForbidden.Error()
+	case errors.Is(err, sheets.ErrPublicSheetAuthGate):
+		return http.StatusUnprocessableEntity, sheets.ErrPublicSheetAuthGate.Error()
+	}
+	var urlErr *url.Error
+	var netErr net.Error
+	if errors.As(err, &urlErr) || errors.As(err, &netErr) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		log.Printf("WARN: sheet fetch failed: %v", err)
+		return http.StatusBadGateway, "failed to fetch Google Sheet; verify the URL and sharing settings"
+	}
+	return http.StatusUnprocessableEntity, err.Error()
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

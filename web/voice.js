@@ -140,17 +140,35 @@
 
   function ensureAudioCtx() {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return null;
+    if (typeof AudioCtx !== 'function') return null;
+    if (audioCtx && audioCtx.state === 'closed') {
+      audioCtx = null;
+      masterGain = null;
+    }
     if (!audioCtx) {
       try {
         audioCtx = new AudioCtx({ sampleRate: status.sample_rate || 24000 });
       } catch (_) {
-        audioCtx = new AudioCtx();
+        try {
+          audioCtx = new AudioCtx();
+        } catch (_) {
+          audioCtx = null;
+          masterGain = null;
+          return null;
+        }
       }
-      masterGain = createMasterGain(audioCtx);
+      try {
+        masterGain = createMasterGain(audioCtx);
+      } catch (_) {
+        masterGain = null;
+        return null;
+      }
     }
     if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
-      audioCtx.resume().catch(() => {});
+      try {
+        const res = audioCtx.resume && audioCtx.resume();
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch (_) {}
       // Unlock iOS Safari Web Audio on gesture with an inaudible 1-sample buffer.
       try {
         const silent = audioCtx.createBuffer(1, 1, audioCtx.sampleRate || 24000);
@@ -232,33 +250,44 @@
     }
     if (bytes.length <= 0) return;
 
-    const sampleCount = bytes.length / 2;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const rate = status.sample_rate || 24000;
-    const audioBuf = ctx.createBuffer(1, sampleCount, rate);
-    const channel = audioBuf.getChannelData(0);
-    for (let i = 0; i < sampleCount; i++) {
-      channel[i] = view.getInt16(i * 2, true) / 32768.0;
-    }
-
-    const src = ctx.createBufferSource();
-    src.buffer = audioBuf;
-    src.connect(masterGain);
-
-    const now = ctx.currentTime;
-    const leadIn = nextPlayTime <= now ? 0.04 : 0;
-    const startAt = Math.max(nextPlayTime, now + leadIn);
-    nextPlayTime = startAt + audioBuf.duration;
-    activeSources.add(src);
-    src.onended = () => {
-      activeSources.delete(src);
-      if (activeSources.size === 0 && turnDone && liveState === 'speaking') {
-        liveState = 'idle';
-        emitState();
-        emitVoiceFinished('completed', utteranceEpoch);
+    try {
+      const sampleCount = bytes.length / 2;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const rate = status.sample_rate || 24000;
+      const audioBuf = ctx.createBuffer(1, sampleCount, rate);
+      const channel = audioBuf.getChannelData(0);
+      for (let i = 0; i < sampleCount; i++) {
+        channel[i] = view.getInt16(i * 2, true) / 32768.0;
       }
-    };
-    src.start(startAt);
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(masterGain);
+
+      const now = ctx.currentTime;
+      const leadIn = nextPlayTime <= now ? 0.04 : 0;
+      const startAt = Math.max(nextPlayTime, now + leadIn);
+      const prevNextPlayTime = nextPlayTime;
+      nextPlayTime = startAt + audioBuf.duration;
+      activeSources.add(src);
+      src.onended = () => {
+        activeSources.delete(src);
+        if (activeSources.size === 0 && turnDone && liveState === 'speaking') {
+          liveState = 'idle';
+          emitState();
+          emitVoiceFinished('completed', utteranceEpoch);
+        }
+      };
+      try {
+        src.start(startAt);
+      } catch (err) {
+        activeSources.delete(src);
+        nextPlayTime = prevNextPlayTime;
+        throw err;
+      }
+    } catch (_) {
+      return;
+    }
   }
 
   function clearPingTimer() {
@@ -303,7 +332,7 @@
   }
 
   function ensureWS() {
-    if (!status.gemini_live_enabled || !roomCode || !hostToken) {
+    if (!status.gemini_live_enabled || !roomCode || !hostToken || typeof WebSocket !== 'function') {
       return Promise.reject(new Error('Gemini Live unavailable'));
     }
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -521,22 +550,25 @@
   }
 
   function speakBrowserTTS(text, lang, epoch) {
-    if (!('speechSynthesis' in window)) {
+    const synth = window.speechSynthesis;
+    if (!synth || typeof synth.speak !== 'function' || typeof SpeechSynthesisUtterance !== 'function') {
       liveState = 'idle';
+      lastError = lastError || 'Speech synthesis unavailable';
       emitState();
       emitVoiceFinished('error', epoch);
       return;
     }
     try {
-      window.speechSynthesis.cancel();
+      if (typeof synth.cancel === 'function') synth.cancel();
       const utt = new SpeechSynthesisUtterance(text);
       utt.lang = lang === 'fr' ? 'fr-FR' : 'en-US';
       utt.rate = 1.03;
-      const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+      const rawVoices = typeof synth.getVoices === 'function' ? synth.getVoices() : [];
+      const voices = Array.isArray(rawVoices) ? rawVoices : [];
       const preferred = lang === 'fr' ? ['fr-fr', 'fr-be', 'fr-ca', 'fr'] : ['en-us', 'en-gb', 'en'];
       let match = null;
       for (const code of preferred) {
-        match = voices.find((v) => (v.lang || '').toLowerCase().replace('_', '-').startsWith(code));
+        match = voices.find((v) => v && (v.lang || '').toLowerCase().replace('_', '-').startsWith(code));
         if (match) break;
       }
       if (match) utt.voice = match;
@@ -573,7 +605,9 @@
         const resp = await fetch(SQ.apiUrl('api/voice/status'));
         if (resp.ok) {
           const data = await resp.json();
-          status = { ...status, ...data };
+          if (data && typeof data === 'object') {
+            status = { ...status, ...data };
+          }
           const list = status.available_voices || [];
           if (!list.includes(voiceName)) {
             voiceName = status.default_voice || 'Puck';
@@ -669,7 +703,7 @@
     activeTurnFallback = { epoch, question, qIndex, total, lang, isReveal, readOptions: Boolean(includeOptions) };
     ensureAudioCtx();
     flushAudioQueue();
-    if ('speechSynthesis' in window) {
+    if (window.speechSynthesis && typeof window.speechSynthesis.cancel === 'function') {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }
     transcript = '';
@@ -719,7 +753,7 @@
     activeTurnMeta = null;
     turnDone = true;
     flushAudioQueue();
-    if ('speechSynthesis' in window) {
+    if (window.speechSynthesis && typeof window.speechSynthesis.cancel === 'function') {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }
     if (ws && ws.readyState === WebSocket.OPEN) {

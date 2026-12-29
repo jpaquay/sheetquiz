@@ -10,33 +10,49 @@
   function ensureCtx() {
     if (!enabled) return null;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return null;
+    if (typeof AudioCtx !== 'function') return null;
+    if (ctx && ctx.state === 'closed') {
+      ctx = null;
+    }
     if (!ctx) {
-      ctx = new AudioCtx();
+      try {
+        ctx = new AudioCtx();
+      } catch (_) {
+        ctx = null;
+        return null;
+      }
     }
     if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
-      ctx.resume().catch(() => {});
+      try {
+        const res = ctx.resume && ctx.resume();
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch (_) {}
     }
     return ctx;
   }
 
   function tone(freq, startOffset, duration, type = 'triangle', peak = 0.14) {
+    if (!Number.isFinite(freq) || freq <= 0 || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(peak) || peak <= 0) {
+      return;
+    }
     const c = ensureCtx();
-    if (!c) return;
-    const now = c.currentTime + startOffset;
-    const osc = c.createOscillator();
-    const gain = c.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, now);
+    if (!c || c.state === 'closed') return;
+    try {
+      const now = c.currentTime + startOffset;
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
 
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(peak, now + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(peak, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
 
-    osc.connect(gain);
-    gain.connect(c.destination);
-    osc.start(now);
-    osc.stop(now + duration + 0.02);
+      osc.connect(gain);
+      gain.connect(c.destination);
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    } catch (_) {}
   }
 
   function bell(freq, startOffset, duration = 0.28, peak = 0.12) {

@@ -45,6 +45,10 @@ var (
 	ErrSheetForbidden      = errors.New("logged-in Google account does not have read access to this spreadsheet")
 	ErrPublicSheetAuthGate = errors.New("Google returned an HTML sign-in page; ensure the Sheet is shared as 'Anyone with the link can view' and the tab name exists")
 	ErrCSVTooLarge         = errors.New("spreadsheet response exceeds 2 MiB size limit")
+	ErrTooManyCSVRows      = errors.New("spreadsheet CSV exceeds maximum allowed row count")
+
+	maxMetaCSVRows      = 100
+	maxQuestionsCSVRows = 2000
 )
 
 // QuizSpec represents a validated, immutable quiz loaded from Google Sheets or demo data.
@@ -104,11 +108,26 @@ func parsePracticeFlag(raw string) (bool, error) {
 	}
 }
 
-// ExtractSheetID extracts a Google Spreadsheet ID from a full URL or raw ID string.
+func isAllowedSheetsHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "docs.google.com" || h == "sheets.google.com"
+}
+
+// ExtractSheetID extracts a Google Spreadsheet ID from a full https:// Google Sheets URL or raw ID string.
 func ExtractSheetID(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
-	if m := sheetIDRegex.FindStringSubmatch(raw); len(m) == 2 {
-		return m[1], nil
+	if raw == "" {
+		return "", errors.New("invalid Google Sheet URL or ID")
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || !isAllowedSheetsHost(u.Hostname()) {
+			return "", errors.New("invalid Google Sheet URL or ID")
+		}
+		if m := sheetIDRegex.FindStringSubmatch(u.Path); len(m) == 2 {
+			return m[1], nil
+		}
+		return "", errors.New("invalid Google Sheet URL or ID")
 	}
 	if rawIDRegex.MatchString(raw) {
 		return raw, nil
@@ -159,7 +178,8 @@ func loadFromURLWithOAuthClient(ctx context.Context, rawURL, accessToken, apiBas
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(accessToken) == "" {
+	accessToken = strings.TrimSpace(accessToken)
+	if !isValidBearerToken(accessToken) {
 		return nil, ErrOAuthTokenExpired
 	}
 
@@ -389,6 +409,38 @@ func anyMatrixToStrings(in [][]any) [][]string {
 	return out
 }
 
+func isValidBearerToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if c < 0x21 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func readCSVRecords(data []byte, maxRows int) ([][]string, error) {
+	r := csv.NewReader(bytes.NewReader(data))
+	r.FieldsPerRecord = -1
+	var rows [][]string
+	for {
+		rec, err := r.Read()
+		if errors.Is(err, io.EOF) {
+			return rows, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if maxRows > 0 && len(rows) >= maxRows {
+			return nil, ErrTooManyCSVRows
+		}
+		rows = append(rows, rec)
+	}
+}
+
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
@@ -411,16 +463,12 @@ func ParseCSV(sheetID string, metaCSV, questionsCSV io.Reader) (*QuizSpec, error
 		return nil, fmt.Errorf("read Questions CSV: %w", err)
 	}
 
-	mr := csv.NewReader(bytes.NewReader(metaBytes))
-	mr.FieldsPerRecord = -1
-	metaRows, err := mr.ReadAll()
+	metaRows, err := readCSVRecords(metaBytes, maxMetaCSVRows)
 	if err != nil {
 		return nil, fmt.Errorf("parse Meta CSV: %w", err)
 	}
 
-	qr := csv.NewReader(bytes.NewReader(qBytes))
-	qr.FieldsPerRecord = -1
-	qRows, err := qr.ReadAll()
+	qRows, err := readCSVRecords(qBytes, maxQuestionsCSVRows)
 	if err != nil {
 		return nil, fmt.Errorf("parse Questions CSV: %w", err)
 	}
@@ -1230,6 +1278,9 @@ func newSafeOAuthHTTPClient(timeout time.Duration) *http.Client {
 		Timeout:   timeout,
 		Transport: safeHTTPTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("stopped after 5 redirects")
+			}
 			if err := validateHTTPSURL(req.URL.String(), true); err != nil {
 				return fmt.Errorf("blocked redirect destination: %w", err)
 			}
@@ -1243,10 +1294,11 @@ func newSafeOAuthHTTPClient(timeout time.Duration) *http.Client {
 
 func isBlockedHostname(host string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "" || h == "localhost" || h == "ip6-localhost" {
+	switch h {
+	case "", "localhost", "ip6-localhost", "metadata", "metadata.goog", "instance-data":
 		return true
 	}
-	for _, suffix := range []string{".localhost", ".local", ".internal"} {
+	for _, suffix := range []string{".localhost", ".local", ".internal", ".svc"} {
 		if strings.HasSuffix(h, suffix) {
 			return true
 		}
@@ -1255,6 +1307,7 @@ func isBlockedHostname(host string) bool {
 }
 
 func isObfuscatedNumericHost(host string) bool {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
 	if host == "" {
 		return false
 	}
@@ -1386,7 +1439,7 @@ func validateHTTPSURL(raw string, requireHTTPS bool) error {
 		return errors.New("must use http:// or https:// scheme")
 	}
 
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if strings.Contains(host, "%") || isBlockedHostname(host) {
 		return errors.New("internal or localhost URLs are not allowed")
 	}

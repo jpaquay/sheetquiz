@@ -538,4 +538,86 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(player.includes('class="player-standing-pts" aria-live="polite"'), 'player standing score must expose polite live region');
     assert.ok(player.includes('secLeft === 5 && !announcedFiveSec'), 'player timer must announce 5-second milestone once');
   });
+
+  it('graceful fallback when AudioContext, speechSynthesis, WebSocket, and HTMLDialogElement are unavailable or throw', async () => {
+    const noop = () => {};
+    const events = [];
+    const makeEl = () => ({
+      classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+      setAttribute: noop,
+      getAttribute: () => '',
+      addEventListener: noop,
+      removeAttribute: noop,
+      querySelectorAll: () => [],
+      textContent: '',
+      innerHTML: '',
+    });
+
+    const sandbox = {
+      window: {
+        location: { href: 'https://quiz.netdev.be/host', search: '' },
+        addEventListener: noop,
+        dispatchEvent: (ev) => events.push(ev),
+        matchMedia: () => ({ matches: false, addEventListener: noop }),
+        // AudioContext throws unconditionally (restricted browser policy / exhausted contexts)
+        AudioContext: class { constructor() { throw new Error('AudioContext blocked'); } },
+        // speechSynthesis present as null (sandboxed iframe / stub)
+        speechSynthesis: null,
+      },
+      document: {
+        documentElement: { lang: 'en', setAttribute: noop, getAttribute: () => 'dark', removeAttribute: noop },
+        getElementById: () => makeEl(),
+        querySelector: () => makeEl(),
+        querySelectorAll: () => [],
+        createElement: () => makeEl(),
+      },
+      navigator: { language: 'en-US' },
+      localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      URL,
+      Image: class {},
+      fetch: async () => ({ ok: false }),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    sandbox.window.window = sandbox.window;
+    vm.createContext(sandbox);
+    vm.runInContext(readWeb('i18n.js'), sandbox);
+    vm.runInContext(readWeb('sound.js'), sandbox);
+    vm.runInContext(readWeb('core.js'), sandbox);
+    vm.runInContext(readWeb('voice.js'), sandbox);
+
+    const { SheetQuiz: SQ, SheetQuizAudio: audio, SheetQuizVoice: voice } = sandbox.window;
+
+    // sound.js must not throw when AudioContext constructor throws
+    assert.doesNotThrow(() => {
+      audio.setEnabled(true);
+      audio.playJoin();
+      audio.playQuestionStart();
+      audio.playQuestionCueShort();
+      audio.playTick(true);
+      audio.playTap();
+      audio.playReveal(true);
+      audio.playReveal(false);
+      audio.playPodium();
+    });
+
+    // core.js rejects userinfo URLs and handles missing HTMLDialogElement
+    assert.equal(SQ.safeImageUrl('https://user:pass@example.com/pic.png'), '');
+    assert.doesNotThrow(() => SQ.wireDialogBackdrop(makeEl()));
+
+    // voice.js degrades cleanly when AudioContext throws, speechSynthesis is null, and WebSocket is missing
+    assert.doesNotThrow(() => {
+      voice.setEnabled(true);
+      voice.stop();
+    });
+    await voice.speakQuestion({ type: 'mcq', prompt: 'Hi?', options: ['A', 'B'] }, 0, 1, 'en');
+    const finished = events.find((e) => e.type === 'sq:voicefinished');
+    assert.ok(finished, 'voice.js must emit sq:voicefinished even when TTS is unavailable');
+    assert.equal(finished.detail.reason, 'error');
+    assert.equal(voice.getState().state, 'idle');
+  });
 });
