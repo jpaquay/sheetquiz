@@ -1118,6 +1118,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	var staleConn *websocket.Conn
 	if canReuse {
 		conn = b.conn
+		reuseEpoch := b.epoch
 		b.turnActive = true
 		b.turnsOnConn++
 		b.lastError = ""
@@ -1134,9 +1135,35 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 		if err == nil {
 			return nil
 		}
-		// Existing connection went stale; close outside b.mu and fall through to fresh dial.
+		// Existing connection went stale; close outside b.mu and fall through to fresh dial
+		// only if this bridge has not been closed, canceled, or superseded by a newer epoch.
 		staleConn = conn
 		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			_ = staleConn.CloseNow()
+			return errors.New("voice bridge closed")
+		}
+		if b.epoch != reuseEpoch {
+			b.mu.Unlock()
+			_ = staleConn.CloseNow()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return context.Canceled
+		}
+		if ctx.Err() != nil {
+			if b.conn == conn {
+				b.conn = nil
+				b.epoch++
+				b.turnActive = false
+				b.turnsOnConn = 0
+				b.transitionLocked(StateIdle)
+			}
+			b.mu.Unlock()
+			_ = staleConn.CloseNow()
+			return ctx.Err()
+		}
 		if b.conn == conn {
 			b.conn = nil
 			b.epoch++
@@ -1551,20 +1578,25 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 		if msg.Error != nil {
 			formattedErr := formatGeminiError(msg.Error).Error()
 			b.mu.Lock()
-			if b.epoch == epoch {
+			isCurrent := b.conn == conn && b.epoch == epoch
+			if isCurrent {
 				b.turnActive = false
 				b.lastError = formattedErr
 				b.transitionLocked(StateError)
 			}
 			b.mu.Unlock()
 			pcmCarry = nil
+			if !isCurrent {
+				b.staleFramesDropped.Add(1)
+				return
+			}
 			b.sendError(formattedErr)
 			continue
 		}
 
 		if msg.SessionResumptionUpdate != nil && msg.SessionResumptionUpdate.NewHandle != "" {
 			b.mu.Lock()
-			if b.epoch == epoch {
+			if b.conn == conn && b.epoch == epoch {
 				b.resumeHandle = msg.SessionResumptionUpdate.NewHandle
 			}
 			b.mu.Unlock()
@@ -1572,17 +1604,23 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 
 		if msg.GoAway != nil {
 			b.mu.Lock()
-			if b.epoch == epoch {
+			isCurrent := b.conn == conn && b.epoch == epoch
+			if isCurrent {
 				b.transitionLocked(StateReconnecting)
 			}
 			b.mu.Unlock()
+			if !isCurrent {
+				b.staleFramesDropped.Add(1)
+				return
+			}
 			b.sendStatus("reconnecting", msg.GoAway.TimeLeft)
 		}
 
 		if sc := msg.ServerContent; sc != nil {
 			if sc.Interrupted {
 				b.mu.Lock()
-				if b.epoch == epoch {
+				isCurrent := b.conn == conn && b.epoch == epoch
+				if isCurrent {
 					wasActive := b.turnActive
 					b.turnActive = false
 					b.interruptCount.Add(1)
@@ -1594,6 +1632,10 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 				}
 				b.mu.Unlock()
 				pcmCarry = nil
+				if !isCurrent {
+					b.staleFramesDropped.Add(1)
+					return
+				}
 				b.sendControlJSON(map[string]string{"type": "INTERRUPTED"})
 			}
 			if sc.ModelTurn != nil {
@@ -1618,12 +1660,17 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 			}
 			if sc.TurnComplete {
 				b.mu.Lock()
-				if b.epoch == epoch {
+				isCurrent := b.conn == conn && b.epoch == epoch
+				if isCurrent {
 					b.turnActive = false
 					b.transitionLocked(StateIdle)
 				}
 				b.mu.Unlock()
 				pcmCarry = nil
+				if !isCurrent {
+					b.staleFramesDropped.Add(1)
+					return
+				}
 				b.sendControlJSON(map[string]string{"type": "TURN_COMPLETE"})
 			}
 		}
