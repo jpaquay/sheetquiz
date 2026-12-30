@@ -2,6 +2,7 @@ package sheets
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -261,5 +262,104 @@ func TestLoaderHardenedBoundsNilAndConcurrentRace(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent sheets helper failed: %v", err)
+	}
+}
+
+func TestLoaderDeepCSVRowBoundsFormulaAndURLHardening(t *testing.T) {
+	const id = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+
+	// 1. Anchored ExtractSheetID path and port checks.
+	for _, bad := range []string{
+		"https://docs.google.com/prefix/spreadsheets/d/" + id + "/edit",
+		"https://docs.google.com/spreadsheets/d/" + id + ".evil/edit",
+		"https://docs.google.com:8443/spreadsheets/d/" + id + "/edit",
+	} {
+		if got, err := ExtractSheetID(bad); err == nil {
+			t.Fatalf("ExtractSheetID(%q) unexpectedly succeeded with %q", bad, got)
+		}
+	}
+	if got, err := ExtractSheetID("https://docs.google.com:443/spreadsheets/d/" + id + "/edit"); err != nil || got != id {
+		t.Fatalf("ExtractSheetID explicit :443 = (%q, %v), want (%q, nil)", got, err, id)
+	}
+
+	// 2. Oversized single CSV row rejected cleanly with ErrCSVRowTooLarge.
+	hugeRowCSV := "question,option_a,option_b,correct_option,notes\n" +
+		"Q?,A,B,A," + strings.Repeat("n", maxCSVRowBytes+1) + "\n"
+	if _, err := ParseCSV("huge-row", strings.NewReader(""), strings.NewReader(hugeRowCSV)); !errors.Is(err, ErrCSVRowTooLarge) {
+		t.Fatalf("expected ErrCSVRowTooLarge, got %v", err)
+	}
+
+	// 3. Row count and column count limits enforced in readCSVRecords.
+	var tooManyRows strings.Builder
+	tooManyRows.WriteString("question,option_a,option_b,correct_option\n")
+	for i := 0; i < maxQuestionsCSVRows; i++ {
+		tooManyRows.WriteString("Q?,A,B,A\n")
+	}
+	if _, err := ParseCSV("too-many-rows", strings.NewReader(""), strings.NewReader(tooManyRows.String())); !errors.Is(err, ErrTooManyCSVRows) {
+		t.Fatalf("expected ErrTooManyCSVRows, got %v", err)
+	}
+	tooManyCols := strings.Repeat("c,", maxCSVColumns+1) + "end\n"
+	if _, err := ParseCSV("too-many-cols", strings.NewReader(""), strings.NewReader(tooManyCols)); !errors.Is(err, ErrTooManyCSVColumns) {
+		t.Fatalf("expected ErrTooManyCSVColumns, got %v", err)
+	}
+
+	// 4. Malformed CSV (bare quote) rejected cleanly.
+	bareQuoteCSV := "question,option_a,option_b,correct_option\nQ\"bad,A,B,A\n"
+	if _, err := ParseCSV("bare-quote", strings.NewReader(""), strings.NewReader(bareQuoteCSV)); err == nil {
+		t.Fatal("expected bare-quote CSV to fail")
+	}
+
+	// 5. Pre-normalization image_url rejects control/format runes even inside query params that url.Values.Encode would escape.
+	for _, badImg := range []string{
+		"https://drive.google.com/thumbnail?id=abcdefghij1234&sz=w1600\u202e",
+		"https://drive.google.com/thumbnail?id=abcdefghij1234&resourcekey=r\r\nk",
+		`=IMAGE("https://example.com/pic.png` + "\u200b" + `")`,
+		`=IMAGE("http://127.0.0.1/ssrf.png")`,
+		`=IMPORTDATA("https://169.254.169.254/latest")`,
+		`=IMAGE("https://example.com/pic.png", "` + strings.Repeat("z", MaxURLLength+300) + `")`,
+	} {
+		_, err := ParseRows("bad-img", nil, [][]string{
+			{"question", "option_a", "option_b", "correct_option", "image_url"},
+			{"Q?", "A", "B", "A", badImg},
+		})
+		if err == nil {
+			t.Fatalf("expected bad image_url %q to be rejected", truncateForErr(badImg, 48))
+		}
+	}
+
+	// 6. Multiple leading UTF-8 BOMs before HTML sign-in page still detected as ErrPublicSheetAuthGate.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("\xef\xbb\xbf  \xef\xbb\xbf\n<html><body>Sign in</body></html>"))
+	}))
+	defer srv.Close()
+	if _, err := fetchTabCSVBytes(context.Background(), srv.Client(), srv.URL, "sheet-id", "Questions"); !errors.Is(err, ErrPublicSheetAuthGate) {
+		t.Fatalf("expected ErrPublicSheetAuthGate for multi-BOM HTML, got %v", err)
+	}
+
+	// 7. Concurrent oversized/malformed/formula-prefixed CSV parsing under -race.
+	formulaCSV := "question,option_a,option_b,correct_option\n\"=HYPERLINK(\"\"https://example.com\"\",\"\"x\"\")\",+1,-1,A\n"
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				if _, err := ParseCSV("race-formula", strings.NewReader(""), strings.NewReader(formulaCSV)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := ParseCSV("race-huge", strings.NewReader(""), strings.NewReader(hugeRowCSV)); !errors.Is(err, ErrCSVRowTooLarge) {
+					errCh <- errors.New("expected ErrCSVRowTooLarge concurrently")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent deep CSV test failed: %v", err)
 	}
 }

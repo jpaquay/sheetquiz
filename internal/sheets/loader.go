@@ -38,7 +38,7 @@ const (
 )
 
 var (
-	sheetIDRegex       = regexp.MustCompile(`/spreadsheets/(?:u/\d+/)?d/([a-zA-Z0-9-_]+)`)
+	sheetIDRegex       = regexp.MustCompile(`^/spreadsheets/(?:u/\d+/)?d/([a-zA-Z0-9-_]+)(?:/|$)`)
 	rawIDRegex         = regexp.MustCompile(`^[a-zA-Z0-9-_]{20,}$`)
 	driveFilePathRegex = regexp.MustCompile(`^/file/(?:u/\d+/)?d/([a-zA-Z0-9_-]{10,})(?:/|$)`)
 	driveFileIDRegex   = regexp.MustCompile(`^[a-zA-Z0-9_-]{10,}$`)
@@ -50,10 +50,12 @@ var (
 	ErrCSVTooLarge         = errors.New("spreadsheet response exceeds 2 MiB size limit")
 	ErrTooManyCSVRows      = errors.New("spreadsheet CSV exceeds maximum allowed row count")
 	ErrTooManyCSVColumns   = errors.New("spreadsheet CSV exceeds maximum allowed column count")
+	ErrCSVRowTooLarge      = errors.New("spreadsheet CSV row exceeds maximum allowed byte size")
 
 	maxMetaCSVRows      = 100
 	maxQuestionsCSVRows = 2000
 	maxCSVColumns       = 256
+	maxCSVRowBytes      = 256 << 10
 	maxSheetIDLen       = 128
 	maxFloatInputBytes  = 128
 	maxErrValueRunes    = 64
@@ -138,6 +140,9 @@ func ExtractSheetID(raw string) (string, error) {
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
 		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || !isAllowedSheetsHost(u.Hostname()) {
+			return "", errors.New("invalid Google Sheet URL or ID")
+		}
+		if port := u.Port(); port != "" && port != "443" {
 			return "", errors.New("invalid Google Sheet URL or ID")
 		}
 		if m := sheetIDRegex.FindStringSubmatch(u.Path); len(m) == 2 && len(m[1]) <= maxSheetIDLen {
@@ -485,6 +490,13 @@ func readCSVRecords(data []byte, maxRows int) ([][]string, error) {
 		if len(rec) > maxCSVColumns {
 			return nil, ErrTooManyCSVColumns
 		}
+		rowBytes := 0
+		for _, field := range rec {
+			rowBytes += len(field)
+			if rowBytes > maxCSVRowBytes {
+				return nil, ErrCSVRowTooLarge
+			}
+		}
 		rows = append(rows, rec)
 	}
 }
@@ -703,7 +715,13 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			tSec = v
 		}
 
-		imgURL := NormalizeImageURL(cell(row, qHeaders, "image_url"))
+		rawImgURL := cell(row, qHeaders, "image_url")
+		if rawImgURL != "" {
+			if hasUnsafeURLRune(rawImgURL) {
+				return nil, fmt.Errorf("row %d: image_url: URL contains invalid control or format characters", i+2)
+			}
+		}
+		imgURL := NormalizeImageURL(rawImgURL)
 		if imgURL != "" {
 			if err := validateHTTPSURL(imgURL, true); err != nil {
 				return nil, fmt.Errorf("row %d: image_url: %w", i+2, err)
@@ -1229,7 +1247,15 @@ func fetchTabCSVBytes(ctx context.Context, client *http.Client, baseURL, sheetID
 	if len(prefix) > 512 {
 		prefix = prefix[:512]
 	}
-	trimmed := bytes.ToLower(bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(prefix), []byte("\xef\xbb\xbf"))))
+	trimmed := prefix
+	for {
+		next := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(trimmed), []byte("\xef\xbb\xbf")))
+		if len(next) == len(trimmed) {
+			break
+		}
+		trimmed = next
+	}
+	trimmed = bytes.ToLower(trimmed)
 	if strings.Contains(ct, "text/html") || bytes.HasPrefix(trimmed, []byte("<!doctype html")) || bytes.HasPrefix(trimmed, []byte("<html")) {
 		return nil, ErrPublicSheetAuthGate
 	}
@@ -1432,11 +1458,13 @@ func NormalizeImageURL(raw string) string {
 			s = strings.TrimSpace(s[1 : len(s)-1])
 		}
 	}
-	if m := imageFormulaRegex.FindStringSubmatch(s); len(m) == 4 {
-		if m[2] != "" {
-			s = strings.TrimSpace(m[2])
-		} else if m[3] != "" {
-			s = strings.TrimSpace(m[3])
+	if len(s) <= MaxURLLength+256 {
+		if m := imageFormulaRegex.FindStringSubmatch(s); len(m) == 4 {
+			if m[2] != "" {
+				s = strings.TrimSpace(m[2])
+			} else if m[3] != "" {
+				s = strings.TrimSpace(m[3])
+			}
 		}
 	}
 	if strings.HasPrefix(strings.ToLower(s), "gs://") {
@@ -1519,15 +1547,22 @@ func NormalizeImageURL(raw string) string {
 	return s
 }
 
+func hasUnsafeURLRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || isUnsafeFormatRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateHTTPSURL(raw string, requireHTTPS bool) error {
 	trimmed := strings.TrimSpace(raw)
 	if len(trimmed) > MaxURLLength {
 		return fmt.Errorf("URL exceeds %d characters", MaxURLLength)
 	}
-	for _, r := range trimmed {
-		if unicode.IsControl(r) || isUnsafeFormatRune(r) {
-			return errors.New("URL contains invalid control or format characters")
-		}
+	if hasUnsafeURLRune(trimmed) {
+		return errors.New("URL contains invalid control or format characters")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.User != nil {
