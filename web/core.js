@@ -357,10 +357,14 @@ window.SheetQuiz = (() => {
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
+    const active = document.activeElement;
+    if (!focusables.includes(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && active === first) {
       e.preventDefault();
       last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
+    } else if (!e.shiftKey && active === last) {
       e.preventDefault();
       first.focus();
     }
@@ -563,7 +567,7 @@ window.SheetQuiz = (() => {
     wireDialogBackdrop(imageLightbox);
     imageLightbox.addEventListener('close', () => {
       if (imageLightboxImg) imageLightboxImg.removeAttribute('src');
-      if (lastLightboxTrigger && typeof lastLightboxTrigger.focus === 'function') {
+      if (lastLightboxTrigger && lastLightboxTrigger.isConnected !== false && typeof lastLightboxTrigger.focus === 'function') {
         lastLightboxTrigger.focus();
       }
       lastLightboxTrigger = null;
@@ -586,7 +590,7 @@ window.SheetQuiz = (() => {
   if (shortcutsDialog) {
     wireDialogBackdrop(shortcutsDialog);
     shortcutsDialog.addEventListener('close', () => {
-      if (lastShortcutsTrigger && typeof lastShortcutsTrigger.focus === 'function') {
+      if (lastShortcutsTrigger && lastShortcutsTrigger.isConnected !== false && typeof lastShortcutsTrigger.focus === 'function') {
         lastShortcutsTrigger.focus();
       }
       lastShortcutsTrigger = null;

@@ -260,9 +260,14 @@ func NewRoom(code string, quiz *sheets.QuizSpec) *Room {
 
 // SetMaxPlayers overrides the maximum number of players allowed to join this room.
 func (r *Room) SetMaxPlayers(limit int) {
-	if limit > 0 {
-		r.maxPlayers.Store(int32(limit))
+	if limit <= 0 {
+		return
 	}
+	const maxSafePlayers = math.MaxInt32 / (MaxConnsPerPlayer + 1)
+	if limit > maxSafePlayers {
+		limit = maxSafePlayers
+	}
+	r.maxPlayers.Store(int32(limit))
 }
 
 func (r *Room) maxPlayersLimit() int {
@@ -1425,11 +1430,20 @@ func (r *Room) isQuestionPractice(qIdx int) bool {
 	return r.Quiz.Questions[qIdx].Practice
 }
 
+func (r *Room) hasAnyAnswers() bool {
+	for _, p := range r.Players {
+		if len(p.Answers) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Room) applyRoomConfig(waitForRead *bool, practiceCount *int, lang string) error {
 	if waitForRead != nil {
 		r.WaitForRead = *waitForRead
 	}
-	if practiceCount != nil && r.Phase == PhaseLobby && len(r.CompletedOrder) == 0 {
+	if practiceCount != nil && r.Phase == PhaseLobby && len(r.CompletedOrder) == 0 && !r.hasAnyAnswers() {
 		count := *practiceCount
 		if count < 0 {
 			count = 0

@@ -137,6 +137,7 @@
 
   function connectWS() {
     clearTimeout(reconnectTimer);
+    if (!roomCode) return;
     if (ws) {
       try { ws.close(); } catch (_) {}
     }
@@ -244,6 +245,10 @@
     socket.addEventListener('close', (ev) => {
       if (ws !== socket || !roomCode || isKicked) return;
       if (ev && (ev.code === 4001 || ev.code === 4004 || ev.code === 1008)) {
+        cancelAnimationFrame(timerRaf);
+        clearTimeout(openFocusTimer);
+        clearTimeout(reconnectTimer);
+        SQ.clearSession(roomCode);
         wsConnState = 'offline';
         roomCode = '';
         if (playerState) syncPlayerConnUI();
@@ -380,10 +385,13 @@
     const msgKey = isOffline ? 'ws_offline' : 'ws_reconnecting';
     const roleAttr = isOffline ? 'alert' : 'status';
     const liveAttr = isOffline ? 'assertive' : 'polite';
+    const retryBtn = roomCode
+      ? `<button type="button" class="btn btn-secondary btn-compact" id="player-ws-retry-btn">${SQ.esc(t('ws_retry_btn'))}</button>`
+      : '';
     return `
       <div class="ws-reconnect-banner" role="${roleAttr}" aria-live="${liveAttr}" aria-atomic="true">
         <span>${SQ.esc(t(msgKey))}</span>
-        <button type="button" class="btn btn-secondary btn-compact" id="player-ws-retry-btn">${SQ.esc(t('ws_retry_btn'))}</button>
+        ${retryBtn}
       </div>
     `;
   }
