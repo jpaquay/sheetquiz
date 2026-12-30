@@ -76,6 +76,50 @@ func TestHubCreateRoomNilQuizAndStopWGBarrier(t *testing.T) {
 	}
 }
 
+func TestHubConcurrentCloseWaitsForAllRooms(t *testing.T) {
+	quiz := newTestQuizSpec()
+	for iter := 0; iter < 10; iter++ {
+		hub := NewHubWithMaxRooms(10*time.Minute, time.Hour, 16)
+		rooms := make([]*Room, 8)
+		for i := range rooms {
+			r, err := hub.CreateRoom(quiz)
+			if err != nil {
+				t.Fatalf("iter %d CreateRoom %d: %v", iter, i, err)
+			}
+			rooms[i] = r
+		}
+
+		const callers = 8
+		ready := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		for c := 0; c < callers; c++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-ready
+				hub.Close()
+				for _, r := range rooms {
+					if !isChannelClosed(r.Done()) {
+						t.Errorf("iter %d caller %d: Hub.Close() returned while room %s was still running", iter, idx, r.Code)
+					}
+				}
+				if !isChannelClosed(hub.gcDone) {
+					t.Errorf("iter %d caller %d: Hub.Close() returned before gcDone closed", iter, idx)
+				}
+			}(c)
+		}
+		close(ready)
+		wg.Wait()
+
+		if _, err := hub.CreateRoom(quiz); !errors.Is(err, ErrRoomClosed) {
+			t.Fatalf("iter %d CreateRoom after Close err = %v, want ErrRoomClosed", iter, err)
+		}
+		if swept := hub.SweepExpired(); swept != 0 {
+			t.Fatalf("iter %d SweepExpired after Close = %d, want 0", iter, swept)
+		}
+	}
+}
+
 func TestRoomPlayerIDCollisionKickedRetryAndExhaustion(t *testing.T) {
 	quiz := newTestQuizSpec()
 
