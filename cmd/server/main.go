@@ -318,22 +318,22 @@ func buildAppHandler(
 	if googleOAuth != nil {
 		mux.Handle("GET /api/oauth/google/start", rateLimitMiddleware(oauthLimiter, googleOAuth.HandleStart(iapVerifier)))
 		mux.Handle("GET /api/oauth/google/callback", rateLimitMiddleware(oauthLimiter, googleOAuth.HandleCallback(iapVerifier)))
-		mux.Handle("POST /api/oauth/google/disconnect", csrfOriginGuard(wsOrigins, rateLimitMiddleware(oauthLimiter, googleOAuth.HandleDisconnect())))
+		mux.Handle("/api/oauth/google/disconnect", requireHTTPMethod(http.MethodPost, csrfOriginGuard(wsOrigins, rateLimitMiddleware(oauthLimiter, googleOAuth.HandleDisconnect()))))
 	}
 	if voiceService != nil {
 		mux.Handle("GET /api/voice/status", rateLimitMiddleware(authMeLimiter, http.HandlerFunc(voiceService.HandleStatus)))
 		mux.Handle("GET /ws/voice", rateLimitMiddleware(wsLimiter, voiceService.HandleWS(hub, signer)))
 	}
-	mux.Handle("POST /api/rooms", csrfOriginGuard(wsOrigins, rateLimitMiddleware(createLimiter, globalRateLimitMiddleware(globalCreateLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, pickerCfg, publicBaseURL)))))
+	mux.Handle("/api/rooms", requireHTTPMethod(http.MethodPost, csrfOriginGuard(wsOrigins, rateLimitMiddleware(createLimiter, globalRateLimitMiddleware(globalCreateLimiter, handleCreateRoom(hub, signer, iapVerifier, googleOAuth, pickerCfg, publicBaseURL))))))
 	mux.Handle("GET /api/rooms/{code}", rateLimitMiddleware(roomInfoLimiter, handleGetRoom(hub)))
 	mux.Handle("GET /api/rooms/{code}/session", rateLimitMiddleware(roomInfoLimiter, handleGetPlayerSession(hub, signer)))
 	mux.Handle("GET /api/rooms/{code}/qr", rateLimitMiddleware(qrLimiter, globalRateLimitMiddleware(globalQRLimiter, qr.Handler(hub, publicBaseURL))))
 	mux.Handle("GET /api/rooms/{code}/export.csv", rateLimitMiddleware(exportLimiter, globalRateLimitMiddleware(globalExportLimiter, handleExportRoomCSV(hub, signer))))
-	mux.Handle("POST /api/rooms/{code}/join", csrfOriginGuard(wsOrigins, rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer))))
+	mux.Handle("/api/rooms/{code}/join", requireHTTPMethod(http.MethodPost, csrfOriginGuard(wsOrigins, rateLimitMiddleware(joinLimiter, handleJoinRoom(hub, signer)))))
 	mux.Handle("GET /ws", rateLimitMiddleware(wsLimiter, handleWS(hub, signer, wsOrigins, wsTracker)))
 	mux.HandleFunc("GET /.well-known/security.txt", handleSecurityTxt)
 	mux.HandleFunc("GET /robots.txt", handleRobotsTxt)
-	mux.Handle("GET /", assetStore.handleFS(web.Assets))
+	mux.Handle("/", requireStaticMethod(assetStore.handleFS(web.Assets)))
 
 	allowInsecureWS := isLocalHTTPMode(publicBaseURL, hostBaseURL)
 	return securityHeadersMiddleware(buildContentSecurityPolicy(cleanGAID != "", pickerCfg.Enabled(), allowInsecureWS), cacheControlMiddleware(gzipMiddleware(mux)))
@@ -907,6 +907,40 @@ func synthesizeMetaCSV(title, scoringMode string, defaultTimeSec int) (string, e
 	return buf.String(), nil
 }
 
+func requireHTTPMethod(method string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method {
+			w.Header().Set("Allow", method)
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func requireStaticMethod(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func parseRequestMediaType(r *http.Request) (string, bool) {
+	raw := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if raw == "" {
+		return "", true
+	}
+	mt, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "", false
+	}
+	return strings.ToLower(strings.TrimSpace(mt)), true
+}
+
 func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker pickerConfig, publicBaseURL string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if iap.Required() {
@@ -920,12 +954,17 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 			}
 		}
 
+		mediaType, ok := parseRequestMediaType(r)
+		if !ok || (mediaType != "" && mediaType != "application/json" && mediaType != "multipart/form-data") {
+			writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json or multipart/form-data")
+			return
+		}
+
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 
 		var req createRoomRequest
-		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-		if strings.HasPrefix(ct, "multipart/form-data") {
+		if mediaType == "multipart/form-data" {
 			parsed, status, err := parseCreateRoomMultipart(w, r)
 			if err != nil {
 				writeError(w, status, err.Error())
@@ -1130,7 +1169,8 @@ func sanitizeCSVCell(s string) string {
 		r, _ := utf8.DecodeRuneInString(trimmed)
 		switch r {
 		case '=', '+', '-', '@', '|', '\t', '\r', '\n', '\v', '\f',
-			'\uff1d', '\uff0b', '\uff0d', '\uff20':
+			'\u2212', '\uff1d', '\uff0b', '\uff0d', '\uff20', '\uff5c',
+			'\ufe62', '\ufe63', '\ufe66':
 			return "'" + s
 		}
 	}
@@ -1253,6 +1293,12 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 		room, ok := hub.GetRoom(code)
 		if !ok {
 			writeError(w, http.StatusNotFound, "room not found")
+			return
+		}
+
+		mediaType, ok := parseRequestMediaType(r)
+		if !ok || (mediaType != "" && mediaType != "application/json") {
+			writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 			return
 		}
 

@@ -49,9 +49,11 @@ var (
 	ErrPublicSheetAuthGate = errors.New("Google returned an HTML sign-in page; ensure the Sheet is shared as 'Anyone with the link can view' and the tab name exists")
 	ErrCSVTooLarge         = errors.New("spreadsheet response exceeds 2 MiB size limit")
 	ErrTooManyCSVRows      = errors.New("spreadsheet CSV exceeds maximum allowed row count")
+	ErrTooManyCSVColumns   = errors.New("spreadsheet CSV exceeds maximum allowed column count")
 
 	maxMetaCSVRows      = 100
 	maxQuestionsCSVRows = 2000
+	maxCSVColumns       = 256
 )
 
 // QuizSpec represents a validated, immutable quiz loaded from Google Sheets or demo data.
@@ -240,6 +242,12 @@ func loadFromURLWithOAuthClient(ctx context.Context, rawURL, accessToken, apiBas
 		return nil, errors.New("Google Sheets API response missing Meta or Questions range")
 	}
 
+	if err := checkMatrixBounds(body.ValueRanges[0].Values, maxMetaCSVRows, maxCSVColumns); err != nil {
+		return nil, fmt.Errorf("parse Meta CSV: %w", err)
+	}
+	if err := checkMatrixBounds(body.ValueRanges[1].Values, maxQuestionsCSVRows, maxCSVColumns); err != nil {
+		return nil, fmt.Errorf("parse Questions CSV: %w", err)
+	}
 	metaRows := anyMatrixToStrings(body.ValueRanges[0].Values)
 	qRows := anyMatrixToStrings(body.ValueRanges[1].Values)
 	return ParseRows(sheetID, metaRows, qRows)
@@ -374,11 +382,20 @@ func resolveOAuthTabsAndFetch(ctx context.Context, client *http.Client, apiBaseU
 		if len(body.ValueRanges) < 2 {
 			return nil, errors.New("Google Sheets API response missing Meta or Questions range")
 		}
+		if err := checkMatrixBounds(body.ValueRanges[0].Values, maxMetaCSVRows, maxCSVColumns); err != nil {
+			return nil, fmt.Errorf("parse Meta CSV: %w", err)
+		}
+		if err := checkMatrixBounds(body.ValueRanges[1].Values, maxQuestionsCSVRows, maxCSVColumns); err != nil {
+			return nil, fmt.Errorf("parse Questions CSV: %w", err)
+		}
 		metaRows = anyMatrixToStrings(body.ValueRanges[0].Values)
 		qRows = anyMatrixToStrings(body.ValueRanges[1].Values)
 	} else {
 		if len(body.ValueRanges) < 1 {
 			return nil, errors.New("Google Sheets API response missing Questions range")
+		}
+		if err := checkMatrixBounds(body.ValueRanges[0].Values, maxQuestionsCSVRows, maxCSVColumns); err != nil {
+			return nil, fmt.Errorf("parse Questions CSV: %w", err)
 		}
 		title := strings.TrimSpace(ssMeta.Properties.Title)
 		if title != "" {
@@ -387,6 +404,20 @@ func resolveOAuthTabsAndFetch(ctx context.Context, client *http.Client, apiBaseU
 		qRows = anyMatrixToStrings(body.ValueRanges[0].Values)
 	}
 	return ParseRows(sheetID, metaRows, qRows)
+}
+
+func checkMatrixBounds[T any](in [][]T, maxRows, maxCols int) error {
+	if maxRows > 0 && len(in) > maxRows {
+		return ErrTooManyCSVRows
+	}
+	if maxCols > 0 {
+		for _, row := range in {
+			if len(row) > maxCols {
+				return ErrTooManyCSVColumns
+			}
+		}
+	}
+	return nil
 }
 
 func anyMatrixToStrings(in [][]any) [][]string {
@@ -439,6 +470,9 @@ func readCSVRecords(data []byte, maxRows int) ([][]string, error) {
 		}
 		if maxRows > 0 && len(rows) >= maxRows {
 			return nil, ErrTooManyCSVRows
+		}
+		if len(rec) > maxCSVColumns {
+			return nil, ErrTooManyCSVColumns
 		}
 		rows = append(rows, rec)
 	}
@@ -521,11 +555,11 @@ func resolveMCQCorrectIndex(raw string, indexedOpts []indexedOpt) int {
 
 // ParseRows validates parsed Meta and Questions cell matrices into a validated QuizSpec.
 func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
-	if len(metaRows) > maxMetaCSVRows {
-		return nil, fmt.Errorf("parse Meta CSV: %w", ErrTooManyCSVRows)
+	if err := checkMatrixBounds(metaRows, maxMetaCSVRows, maxCSVColumns); err != nil {
+		return nil, fmt.Errorf("parse Meta CSV: %w", err)
 	}
-	if len(qRows) > maxQuestionsCSVRows {
-		return nil, fmt.Errorf("parse Questions CSV: %w", ErrTooManyCSVRows)
+	if err := checkMatrixBounds(qRows, maxQuestionsCSVRows, maxCSVColumns); err != nil {
+		return nil, fmt.Errorf("parse Questions CSV: %w", err)
 	}
 
 	spec := &QuizSpec{
@@ -1473,13 +1507,18 @@ func validateHTTPSURL(raw string, requireHTTPS bool) error {
 
 func indexHeaders(row []string) map[string]int {
 	limit := len(row)
-	if limit > 256 {
-		limit = 256
+	if limit > maxCSVColumns {
+		limit = maxCSVColumns
 	}
 	m := make(map[string]int, limit)
 	for i := 0; i < limit; i++ {
-		clean := strings.TrimPrefix(strings.TrimSpace(row[i]), "\ufeff")
-		m[strings.ToLower(clean)] = i
+		clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(row[i]), "\ufeff"))
+		if clean == "" {
+			continue
+		}
+		if _, exists := m[clean]; !exists {
+			m[clean] = i
+		}
 	}
 	return m
 }

@@ -655,3 +655,110 @@ func TestParseRowsHardenedBoundsAndOAuthRowLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestMalformedRowAndColumnBounds(t *testing.T) {
+	t.Run("ParseCSV rejects rows exceeding maxCSVColumns", func(t *testing.T) {
+		wideMeta := "title" + strings.Repeat(",extra", maxCSVColumns) + "\nQuiz\n"
+		validQ := "question,option_a,option_b,correct_option\nQ?,A,B,A\n"
+		if _, err := ParseCSV("s1", strings.NewReader(wideMeta), strings.NewReader(validQ)); !errors.Is(err, ErrTooManyCSVColumns) {
+			t.Fatalf("expected ErrTooManyCSVColumns for wide meta CSV, got %v", err)
+		}
+
+		wideQ := "question,option_a,option_b,correct_option" + strings.Repeat(",", maxCSVColumns-3) + "\nQ?,A,B,A\n"
+		if _, err := ParseCSV("s1", strings.NewReader(""), strings.NewReader(wideQ)); !errors.Is(err, ErrTooManyCSVColumns) {
+			t.Fatalf("expected ErrTooManyCSVColumns for wide questions CSV, got %v", err)
+		}
+	})
+
+	t.Run("ParseCSV accepts exact maxCSVColumns boundary", func(t *testing.T) {
+		exactHeader := "question,option_a,option_b,correct_option" + strings.Repeat(",", maxCSVColumns-4)
+		qCSV := exactHeader + "\nQ?,A,B,A\n"
+		spec, err := ParseCSV("s1", strings.NewReader(""), strings.NewReader(qCSV))
+		if err != nil || len(spec.Questions) != 1 {
+			t.Fatalf("expected exact maxCSVColumns (%d) to succeed, got spec=%v err=%v", maxCSVColumns, spec, err)
+		}
+	})
+
+	t.Run("ParseRows rejects wide matrices and handles ragged/blank rows and duplicate headers", func(t *testing.T) {
+		wideRow := make([]string, maxCSVColumns+1)
+		wideRow[0] = "question"
+		if _, err := ParseRows("s1", nil, [][]string{wideRow, {"Q?"}}); !errors.Is(err, ErrTooManyCSVColumns) {
+			t.Fatalf("expected ErrTooManyCSVColumns from ParseRows, got %v", err)
+		}
+
+		// First duplicate header wins; empty headers are ignored; ragged/nil/blank-prompt rows don't panic.
+		qRows := [][]string{
+			{"", "question", "option_a", "option_b", "correct_option", "question"},
+			nil,
+			{"ignored", "Real prompt?", "Yes", "No", "A", "Overwriting duplicate"},
+			{"ignored", ""},
+			{"ignored"},
+		}
+		spec, err := ParseRows("s1", nil, qRows)
+		if err != nil {
+			t.Fatalf("ParseRows ragged/duplicate: %v", err)
+		}
+		if len(spec.Questions) != 1 || spec.Questions[0].Prompt != "Real prompt?" {
+			t.Fatalf("unexpected parsed questions: %+v", spec.Questions)
+		}
+
+		// Malformed short row with a prompt but missing options/answer fails cleanly.
+		shortMalformed := [][]string{
+			{"question", "option_a", "option_b", "correct_option"},
+			{"Prompt without answer"},
+		}
+		if _, err := ParseRows("s1", nil, shortMalformed); err == nil || !strings.Contains(err.Error(), "missing correct_answer") {
+			t.Fatalf("expected missing correct_answer error for short malformed row, got %v", err)
+		}
+	})
+
+	t.Run("OAuth batchGet rejects wide column matrices before allocation", func(t *testing.T) {
+		sheetID := "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+		wide := make([]string, maxCSVColumns+1)
+		for i := range wide {
+			wide[i] = `""`
+		}
+		rowJSON := "[" + strings.Join(wide, ",") + "]"
+		payload := `{"valueRanges":[{"range":"Meta","values":[["title"],["T"]]},{"range":"Questions","values":[` + rowJSON + `]}]}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer srv.Close()
+
+		_, err := LoadFromURLWithOAuthAndBase(context.Background(), sheetID, "tok-valid", srv.URL)
+		if !errors.Is(err, ErrTooManyCSVColumns) {
+			t.Fatalf("expected ErrTooManyCSVColumns from OAuth batchGet, got %v", err)
+		}
+	})
+
+	t.Run("resolveOAuthTabsAndFetch enforces row and column bounds", func(t *testing.T) {
+		sheetID := "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+		var b strings.Builder
+		b.WriteString(`{"valueRanges":[{"values":[["question","option_a","option_b","correct_option"]`)
+		for i := 0; i < maxQuestionsCSVRows; i++ {
+			b.WriteString(`,["","A","B","A"]`)
+		}
+		b.WriteString(`]}]}`)
+		rowLimitPayload := b.String()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "values:batchGet") {
+				if r.URL.Query().Get("ranges") == "Meta" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(rowLimitPayload))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"properties":{"title":"T"},"sheets":[{"properties":{"title":"Quiz"}}]}`))
+		}))
+		defer srv.Close()
+
+		_, err := LoadFromURLWithOAuthAndBase(context.Background(), sheetID, "tok-valid", srv.URL)
+		if !errors.Is(err, ErrTooManyCSVRows) {
+			t.Fatalf("expected ErrTooManyCSVRows from resolveOAuthTabsAndFetch, got %v", err)
+		}
+	})
+}
