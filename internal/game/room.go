@@ -212,6 +212,7 @@ type Room struct {
 	connectedClients     atomic.Int32
 	started              atomic.Bool
 	cancel               context.CancelFunc
+	activeTimer          *time.Timer
 	doneCh               chan struct{}
 }
 
@@ -561,6 +562,8 @@ func (r *Room) Run(ctx context.Context) {
 		}
 	}
 	defer timer.Stop()
+	r.activeTimer = timer
+	defer func() { r.activeTimer = nil }()
 
 	for {
 		// Prioritize shutdown, connection lifecycle, and host control ahead of player traffic.
@@ -801,14 +804,7 @@ func (r *Room) handleUnregister(c *ClientConn, timer *time.Timer) {
 		if !existing.IsHost && !r.hasOtherConn(existing.ID) {
 			if p, ok := r.Players[existing.ID]; ok {
 				p.Connected = false
-				r.broadcastLobby()
-				if r.Phase == PhaseQuestionActive && !r.Reading {
-					r.broadcastAnswerCount()
-					if !r.Paused && r.allConnectedAnswered() {
-						stopTimer(timer)
-						r.transitionToReveal()
-					}
-				}
+				r.syncAfterPlayerDisconnect(timer)
 			}
 		}
 		return
@@ -1374,11 +1370,12 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		r.recomputePlayerStats(p)
 
 		r.sendPlayerAck(p.ID, true, msg.QuestionIndex, ackChoice, ackText, "")
-		r.broadcastAnswerCount()
-
-		if r.allConnectedAnswered() {
-			stopTimer(timer)
-			r.transitionToReveal()
+		if r.Phase == PhaseQuestionActive && !r.Reading {
+			r.broadcastAnswerCount()
+			if !r.Paused && r.allConnectedAnswered() {
+				stopTimer(timer)
+				r.transitionToReveal()
+			}
 		}
 	}
 }
@@ -1719,7 +1716,7 @@ func (r *Room) transitionToReveal() {
 	q := r.Quiz.Questions[r.QIndex]
 	snap := r.buildStateSyncSnapshot()
 
-	r.broadcastJSON(RevealMsg{
+	if revealData, err := json.Marshal(RevealMsg{
 		Type:          "REVEAL",
 		CorrectIndex:  q.CorrectIndex,
 		CorrectAnswer: q.CorrectAnswer,
@@ -1728,7 +1725,12 @@ func (r *Room) transitionToReveal() {
 		OpenAnswers:   snap.openAnswers,
 		Leaderboard:   snap.lb,
 		QuestionStats: snap.questionStats,
-	})
+	}); err == nil {
+		if r.broadcastBytes(revealData) {
+			r.broadcastLobbyLoop()
+			snap = r.buildStateSyncSnapshot()
+		}
+	}
 	r.broadcastStateSyncWithSnapshot(&snap)
 }
 
@@ -2001,18 +2003,44 @@ func (r *Room) broadcastBytes(data []byte) (lobbyDirty bool) {
 	return lobbyDirty
 }
 
-func (r *Room) broadcastLobby() {
+func (r *Room) broadcastLobbyLoop() bool {
+	evicted := false
 	for {
 		data, err := json.Marshal(LobbyUpdateMsg{
 			Type:    "LOBBY_UPDATE",
 			Players: r.publicLeaderboard(r.sortedLeaderboardRaw()),
 		})
 		if err != nil {
-			return
+			return evicted
 		}
 		if !r.broadcastBytes(data) {
-			return
+			return evicted
 		}
+		evicted = true
+	}
+}
+
+func (r *Room) afterPlayerDisconnected(timer *time.Timer) {
+	if r.Phase != PhaseQuestionActive || r.Reading {
+		return
+	}
+	r.broadcastAnswerCount()
+	if !r.Paused && r.allConnectedAnswered() {
+		if timer != nil {
+			stopTimer(timer)
+		}
+		r.transitionToReveal()
+	}
+}
+
+func (r *Room) syncAfterPlayerDisconnect(timer *time.Timer) {
+	r.broadcastLobbyLoop()
+	r.afterPlayerDisconnected(timer)
+}
+
+func (r *Room) broadcastLobby() {
+	if r.broadcastLobbyLoop() {
+		r.afterPlayerDisconnected(r.activeTimer)
 	}
 }
 
@@ -2066,7 +2094,7 @@ func (r *Room) sendPlayerAck(playerID string, accepted bool, qIndex, choice int,
 		}
 	}
 	if lobbyDirty {
-		r.broadcastLobby()
+		r.syncAfterPlayerDisconnect(r.activeTimer)
 	}
 }
 
@@ -2246,7 +2274,7 @@ func (r *Room) broadcastStateSyncWithSnapshot(snap *stateSyncSnapshot) {
 		}
 	}
 	if lobbyDirty {
-		r.broadcastLobby()
+		r.syncAfterPlayerDisconnect(r.activeTimer)
 	}
 }
 
@@ -2326,7 +2354,7 @@ func (r *Room) hostQuestionNav() ([]QuestionNavItem, int) {
 func (r *Room) sendStateSync(c *ClientConn) {
 	snap := r.buildStateSyncSnapshot()
 	if r.sendStateSyncWithSnapshot(c, &snap) {
-		r.broadcastLobby()
+		r.syncAfterPlayerDisconnect(r.activeTimer)
 	}
 }
 
@@ -2452,7 +2480,7 @@ func (r *Room) broadcastJSON(v any) {
 		return
 	}
 	if r.broadcastBytes(data) {
-		r.broadcastLobby()
+		r.syncAfterPlayerDisconnect(r.activeTimer)
 	}
 }
 
