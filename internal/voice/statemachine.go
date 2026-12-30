@@ -1,0 +1,147 @@
+package voice
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// BridgeState represents the deterministic lifecycle state of an upstream voice bridge.
+type BridgeState string
+
+const (
+	StateIdle         BridgeState = "idle"
+	StateSpeaking     BridgeState = "speaking"
+	StateInterrupted  BridgeState = "interrupted"
+	StateResuming     BridgeState = "resuming"
+	StateReconnecting BridgeState = "reconnecting"
+	StateError        BridgeState = "error"
+	StateClosed       BridgeState = "closed"
+)
+
+const (
+	DefaultMaxReconnectAttempts = 3
+	DefaultReconnectBaseBackoff = 150 * time.Millisecond
+	DefaultReconnectMaxBackoff  = 2 * time.Second
+	DefaultInterruptFlushSLA    = 150 * time.Millisecond
+)
+
+// validStateTransitions defines allowed outbound transitions for each non-terminal state.
+// Self-transitions are treated as idempotent no-ops. StateClosed is strictly terminal.
+var validStateTransitions = map[BridgeState]map[BridgeState]bool{
+	StateIdle: {
+		StateSpeaking:     true,
+		StateInterrupted:  true,
+		StateReconnecting: true,
+		StateResuming:     true,
+		StateError:        true,
+		StateClosed:       true,
+	},
+	StateSpeaking: {
+		StateIdle:         true,
+		StateInterrupted:  true,
+		StateReconnecting: true,
+		StateResuming:     true,
+		StateError:        true,
+		StateClosed:       true,
+	},
+	StateInterrupted: {
+		StateIdle:         true,
+		StateResuming:     true,
+		StateReconnecting: true,
+		StateSpeaking:     true,
+		StateError:        true,
+		StateClosed:       true,
+	},
+	StateReconnecting: {
+		StateResuming:    true,
+		StateSpeaking:    true,
+		StateInterrupted: true,
+		StateIdle:        true,
+		StateError:       true,
+		StateClosed:      true,
+	},
+	StateResuming: {
+		StateSpeaking:     true,
+		StateReconnecting: true,
+		StateInterrupted:  true,
+		StateIdle:         true,
+		StateError:        true,
+		StateClosed:       true,
+	},
+	StateError: {
+		StateIdle:         true,
+		StateReconnecting: true,
+		StateResuming:     true,
+		StateSpeaking:     true,
+		StateClosed:       true,
+	},
+	StateClosed: {},
+}
+
+// BridgeMetrics is a read-only snapshot of bridge state and deterministic counters.
+type BridgeMetrics struct {
+	State              BridgeState   `json:"state"`
+	Epoch              uint64        `json:"epoch"`
+	DroppedAudioFrames uint64        `json:"dropped_audio_frames"`
+	EvictedAudioFrames uint64        `json:"evicted_audio_frames"`
+	DrainedAudioFrames uint64        `json:"drained_audio_frames"`
+	StaleFramesDropped uint64        `json:"stale_frames_dropped"`
+	InterruptCount     uint64        `json:"interrupt_count"`
+	ReconnectAttempts  uint64        `json:"reconnect_attempts"`
+	ReconnectSuccesses uint64        `json:"reconnect_successes"`
+	ReconnectFailures  uint64        `json:"reconnect_failures"`
+	TransitionCount    uint64        `json:"transition_count"`
+	InvalidTransitions uint64        `json:"invalid_transitions"`
+	LastInterruptFlush time.Duration `json:"last_interrupt_flush"`
+	LastError          string        `json:"last_error,omitempty"`
+	Closed             bool          `json:"closed"`
+}
+
+// StateTransition records a single state change for deterministic test inspection.
+type StateTransition struct {
+	From BridgeState
+	To   BridgeState
+	At   time.Time
+}
+
+type geminiAPIError struct {
+	msg string
+}
+
+func (e *geminiAPIError) Error() string {
+	return e.msg
+}
+
+func isNonRetryableGeminiError(err error) bool {
+	var apiErr *geminiAPIError
+	return errors.As(err, &apiErr)
+}
+
+func defaultSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func isValidTransition(from, to BridgeState) bool {
+	if from == StateClosed {
+		return false
+	}
+	if from == to {
+		return true
+	}
+	allowed, ok := validStateTransitions[from]
+	if !ok {
+		return false
+	}
+	return allowed[to]
+}

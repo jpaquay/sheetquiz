@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -62,6 +63,11 @@ type Config struct {
 	ClientPingInterval    time.Duration
 	ClientPingTimeout     time.Duration
 	IdleUpstreamTimeout   time.Duration
+	MaxReconnectAttempts  int
+	ReconnectBaseBackoff  time.Duration
+	ReconnectMaxBackoff   time.Duration
+	Clock                 func() time.Time
+	Sleep                 func(ctx context.Context, d time.Duration) error
 }
 
 // ConfigFromEnv loads Gemini Live settings from environment variables.
@@ -150,6 +156,21 @@ func NewService(cfg Config) *Service {
 	}
 	if cfg.IdleUpstreamTimeout <= 0 {
 		cfg.IdleUpstreamTimeout = DefaultIdleUpstreamTimeout
+	}
+	if cfg.MaxReconnectAttempts == 0 {
+		cfg.MaxReconnectAttempts = DefaultMaxReconnectAttempts
+	}
+	if cfg.ReconnectBaseBackoff <= 0 {
+		cfg.ReconnectBaseBackoff = DefaultReconnectBaseBackoff
+	}
+	if cfg.ReconnectMaxBackoff <= 0 {
+		cfg.ReconnectMaxBackoff = DefaultReconnectMaxBackoff
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
+	}
+	if cfg.Sleep == nil {
+		cfg.Sleep = defaultSleep
 	}
 	if len(cfg.AllowedOriginPatterns) > 0 {
 		cleaned := make([]string, 0, len(cfg.AllowedOriginPatterns))
@@ -612,6 +633,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			}
 		}
 		defer func() {
+			wsCancel()
 			cancelActiveSpeak()
 			bridge.Close()
 			close(ctrlCh)
@@ -730,19 +752,57 @@ type upstreamBridge struct {
 	writerDone <-chan struct{}
 	doneCh     chan struct{}
 	wg         sync.WaitGroup
+	clockFn    func() time.Time
+	sleepFn    func(ctx context.Context, d time.Duration) error
 
-	mu           sync.Mutex
-	conn         *websocket.Conn
-	epoch        uint64
-	activeLang   string
-	activeVoice  string
-	turnsOnConn  int
-	resumeHandle string
-	turnActive   bool
-	closed       bool
+	droppedAudioFrames   atomic.Uint64
+	evictedAudioFrames   atomic.Uint64
+	drainedAudioFrames   atomic.Uint64
+	staleFramesDropped   atomic.Uint64
+	interruptCount       atomic.Uint64
+	reconnectAttempts    atomic.Uint64
+	reconnectSuccesses   atomic.Uint64
+	reconnectFailures    atomic.Uint64
+	transitionCount      atomic.Uint64
+	invalidTransitions   atomic.Uint64
+	lastInterruptFlushNs atomic.Int64
+
+	mu               sync.Mutex
+	state            BridgeState
+	lastError        string
+	transitions      []StateTransition
+	conn             *websocket.Conn
+	epoch            uint64
+	dialID           uint64
+	activeDialCancel context.CancelFunc
+	activeLang       string
+	activeVoice      string
+	turnsOnConn      int
+	resumeHandle     string
+	turnActive       bool
+	closed           bool
 }
 
+const maxRecordedTransitions = 128
+
 func newUpstreamBridge(cfg Config, ctrlCh, audioCh chan outFrame, writerDone <-chan struct{}) *upstreamBridge {
+	if cfg.MaxReconnectAttempts == 0 {
+		cfg.MaxReconnectAttempts = DefaultMaxReconnectAttempts
+	}
+	if cfg.ReconnectBaseBackoff <= 0 {
+		cfg.ReconnectBaseBackoff = DefaultReconnectBaseBackoff
+	}
+	if cfg.ReconnectMaxBackoff <= 0 {
+		cfg.ReconnectMaxBackoff = DefaultReconnectMaxBackoff
+	}
+	clockFn := cfg.Clock
+	if clockFn == nil {
+		clockFn = time.Now
+	}
+	sleepFn := cfg.Sleep
+	if sleepFn == nil {
+		sleepFn = defaultSleep
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &upstreamBridge{
 		cfg:        cfg,
@@ -752,19 +812,159 @@ func newUpstreamBridge(cfg Config, ctrlCh, audioCh chan outFrame, writerDone <-c
 		audioCh:    audioCh,
 		writerDone: writerDone,
 		doneCh:     make(chan struct{}),
+		clockFn:    clockFn,
+		sleepFn:    sleepFn,
+		state:      StateIdle,
 	}
 }
 
-func (b *upstreamBridge) sendAudioFrame(frame outFrame) {
+// transitionLocked validates and applies a state change while holding b.mu.
+// Self-transitions are idempotent no-ops. Transitions out of StateClosed are rejected.
+func (b *upstreamBridge) transitionLocked(next BridgeState) bool {
+	if b.state == next {
+		return true
+	}
+	if !isValidTransition(b.state, next) {
+		b.invalidTransitions.Add(1)
+		log.Printf("voice bridge invalid state transition: %s -> %s", b.state, next)
+		return false
+	}
+	prev := b.state
+	b.state = next
+	b.transitionCount.Add(1)
+	if len(b.transitions) >= maxRecordedTransitions {
+		copy(b.transitions, b.transitions[1:])
+		b.transitions[len(b.transitions)-1] = StateTransition{From: prev, To: next, At: b.clockFn()}
+	} else {
+		b.transitions = append(b.transitions, StateTransition{From: prev, To: next, At: b.clockFn()})
+	}
+	return true
+}
+
+// State returns the current lifecycle state of the bridge.
+func (b *upstreamBridge) State() BridgeState {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.state
+}
+
+// Metrics returns a point-in-time read-only snapshot of bridge state and counters.
+func (b *upstreamBridge) Metrics() BridgeMetrics {
+	b.mu.Lock()
+	state := b.state
+	epoch := b.epoch
+	lastErr := b.lastError
 	closed := b.closed
 	b.mu.Unlock()
-	if closed {
-		return
+	return BridgeMetrics{
+		State:              state,
+		Epoch:              epoch,
+		DroppedAudioFrames: b.droppedAudioFrames.Load(),
+		EvictedAudioFrames: b.evictedAudioFrames.Load(),
+		DrainedAudioFrames: b.drainedAudioFrames.Load(),
+		StaleFramesDropped: b.staleFramesDropped.Load(),
+		InterruptCount:     b.interruptCount.Load(),
+		ReconnectAttempts:  b.reconnectAttempts.Load(),
+		ReconnectSuccesses: b.reconnectSuccesses.Load(),
+		ReconnectFailures:  b.reconnectFailures.Load(),
+		TransitionCount:    b.transitionCount.Load(),
+		InvalidTransitions: b.invalidTransitions.Load(),
+		LastInterruptFlush: time.Duration(b.lastInterruptFlushNs.Load()),
+		LastError:          lastErr,
+		Closed:             closed,
+	}
+}
+
+// Transitions returns a copy of recent recorded state transitions.
+func (b *upstreamBridge) Transitions() []StateTransition {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]StateTransition, len(b.transitions))
+	copy(out, b.transitions)
+	return out
+}
+
+// drainAudioQueueLocked non-blockingly evicts all pending outbound audio frames.
+// Caller must hold b.mu so no concurrent sendAudioFrame can enqueue a stale frame mid-drain.
+func (b *upstreamBridge) drainAudioQueueLocked() uint64 {
+	start := b.clockFn()
+	var drained uint64
+	for {
+		select {
+		case <-b.audioCh:
+			drained++
+		default:
+			if drained > 0 {
+				b.drainedAudioFrames.Add(drained)
+			}
+			elapsed := b.clockFn().Sub(start)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			b.lastInterruptFlushNs.Store(elapsed.Nanoseconds())
+			return drained
+		}
+	}
+}
+
+func (b *upstreamBridge) reconnectBackoff(attempt int) time.Duration {
+	base := b.cfg.ReconnectBaseBackoff
+	if base <= 0 {
+		base = DefaultReconnectBaseBackoff
+	}
+	maxDelay := b.cfg.ReconnectMaxBackoff
+	if maxDelay <= 0 {
+		maxDelay = DefaultReconnectMaxBackoff
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	delay := base
+	for range attempt {
+		if delay >= maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	if delay > maxDelay {
+		return maxDelay
+	}
+	return delay
+}
+
+func (b *upstreamBridge) sendAudioFrame(frame outFrame) {
+	b.sendAudioFrameForEpoch(frame, 0)
+}
+
+func (b *upstreamBridge) sendAudioFrameForEpoch(frame outFrame, frameEpoch uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	if frameEpoch != 0 && frameEpoch != b.epoch {
+		b.staleFramesDropped.Add(1)
+		return false
 	}
 	select {
 	case b.audioCh <- frame:
+		return true
 	default:
+	}
+	// Bounded backpressure: evict the oldest queued frame so slow consumers never block
+	// or grow memory unboundedly, then enqueue the newest frame non-blockingly.
+	select {
+	case <-b.audioCh:
+		b.evictedAudioFrames.Add(1)
+		b.droppedAudioFrames.Add(1)
+	default:
+	}
+	select {
+	case b.audioCh <- frame:
+		return true
+	default:
+		b.droppedAudioFrames.Add(1)
+		return false
 	}
 }
 
@@ -784,11 +984,15 @@ func (b *upstreamBridge) sendControlFrame(frame outFrame) {
 }
 
 func (b *upstreamBridge) sendJSON(v any) {
+	b.sendJSONForEpoch(v, 0)
+}
+
+func (b *upstreamBridge) sendJSONForEpoch(v any, frameEpoch uint64) {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	b.sendAudioFrame(outFrame{msgType: websocket.MessageText, data: data})
+	b.sendAudioFrameForEpoch(outFrame{msgType: websocket.MessageText, data: data}, frameEpoch)
 }
 
 func (b *upstreamBridge) sendControlJSON(v any) {
@@ -800,7 +1004,11 @@ func (b *upstreamBridge) sendControlJSON(v any) {
 }
 
 func (b *upstreamBridge) sendBinary(pcm []byte) {
-	b.sendAudioFrame(outFrame{msgType: websocket.MessageBinary, data: pcm})
+	b.sendBinaryForEpoch(pcm, 0)
+}
+
+func (b *upstreamBridge) sendBinaryForEpoch(pcm []byte, frameEpoch uint64) {
+	b.sendAudioFrameForEpoch(outFrame{msgType: websocket.MessageBinary, data: pcm}, frameEpoch)
 }
 
 func (b *upstreamBridge) sendStatus(state, detail string) {
@@ -820,15 +1028,30 @@ func (b *upstreamBridge) sendError(msg string) {
 
 func (b *upstreamBridge) Stop() {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
 	conn := b.conn
 	b.conn = nil
+	dialCancel := b.activeDialCancel
+	b.activeDialCancel = nil
 	b.epoch++
 	b.turnActive = false
 	b.resumeHandle = ""
+	b.interruptCount.Add(1)
+	if b.state != StateError {
+		b.transitionLocked(StateInterrupted)
+	}
+	b.drainAudioQueueLocked()
+	b.transitionLocked(StateIdle)
 	b.mu.Unlock()
 
+	if dialCancel != nil {
+		dialCancel()
+	}
 	if conn != nil {
-		_ = conn.Close(websocket.StatusNormalClosure, "stopped")
+		_ = conn.CloseNow()
 	}
 	b.sendControlJSON(map[string]string{"type": "INTERRUPTED"})
 }
@@ -839,15 +1062,22 @@ func (b *upstreamBridge) Close() {
 	b.closed = true
 	conn := b.conn
 	b.conn = nil
+	dialCancel := b.activeDialCancel
+	b.activeDialCancel = nil
 	b.epoch++
 	b.turnActive = false
+	b.drainAudioQueueLocked()
+	b.transitionLocked(StateClosed)
 	b.mu.Unlock()
+	if dialCancel != nil {
+		dialCancel()
+	}
 	if !alreadyClosed {
 		b.cancel()
 		close(b.doneCh)
 	}
 	if conn != nil {
-		_ = conn.Close(websocket.StatusNormalClosure, "closing")
+		_ = conn.CloseNow()
 	}
 	b.wg.Wait()
 }
@@ -890,6 +1120,8 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 		conn = b.conn
 		b.turnActive = true
 		b.turnsOnConn++
+		b.lastError = ""
+		b.transitionLocked(StateSpeaking)
 		b.mu.Unlock()
 
 		// Emit SPEAKING_START before writing the turn so the client accepts incoming
@@ -910,47 +1142,88 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 			b.epoch++
 			b.turnActive = false
 			b.turnsOnConn = 0
+			b.transitionLocked(StateReconnecting)
 		}
 	}
 
 	oldConn := b.conn
+	prevDialCancel := b.activeDialCancel
+	b.activeDialCancel = nil
+	wasActive := b.turnActive || b.state == StateSpeaking || oldConn != nil
 	b.conn = nil
 	b.epoch++
+	startEpoch := b.epoch
 	if b.activeLang != lang || b.activeVoice != voice || b.turnActive || b.turnsOnConn >= maxTurnsPerUpstreamConn {
 		b.resumeHandle = ""
 	}
 	b.turnActive = false
 	b.turnsOnConn = 0
+	b.lastError = ""
+	if wasActive {
+		b.interruptCount.Add(1)
+		if b.state != StateError {
+			b.transitionLocked(StateInterrupted)
+		}
+		b.drainAudioQueueLocked()
+	}
 	resumeHandle := b.resumeHandle
+	if resumeHandle != "" {
+		b.transitionLocked(StateResuming)
+	}
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	b.dialID++
+	myDialID := b.dialID
+	b.activeDialCancel = dialCancel
 	b.mu.Unlock()
 
+	defer func() {
+		dialCancel()
+		b.mu.Lock()
+		if b.dialID == myDialID {
+			b.activeDialCancel = nil
+		}
+		b.mu.Unlock()
+	}()
+
+	if prevDialCancel != nil {
+		prevDialCancel()
+	}
 	if staleConn != nil {
-		_ = staleConn.Close(websocket.StatusGoingAway, "write retry")
+		_ = staleConn.CloseNow()
 	}
 	if oldConn != nil && oldConn != staleConn {
-		_ = oldConn.Close(websocket.StatusNormalClosure, "reconfigure")
+		_ = oldConn.CloseNow()
 	}
 
-	b.sendStatus("connecting", "")
-	newConn, err := b.dialAndSetup(ctx, lang, voice, resumeHandle)
+	if resumeHandle != "" {
+		b.sendStatus("resuming", "")
+	} else {
+		b.sendStatus("connecting", "")
+	}
+	newConn, err := b.dialAndSetupWithRetry(dialCtx, lang, voice, resumeHandle, startEpoch)
 	if err != nil {
 		return err
 	}
 
 	b.mu.Lock()
-	if b.closed || ctx.Err() != nil {
+	if b.closed || b.epoch != startEpoch || ctx.Err() != nil {
 		b.mu.Unlock()
 		_ = newConn.Close(websocket.StatusNormalClosure, "superseded")
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("voice bridge closed")
+		if b.closed {
+			return errors.New("voice bridge closed")
+		}
+		return context.Canceled
 	}
 	b.conn = newConn
 	b.activeLang = lang
 	b.activeVoice = voice
 	b.turnActive = true
 	b.turnsOnConn = 1
+	b.lastError = ""
+	b.transitionLocked(StateSpeaking)
 	epoch := b.epoch
 	b.wg.Add(1)
 	b.mu.Unlock()
@@ -958,7 +1231,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	b.emitSpeakingStart(qIndex, voice, lang, requestID)
 	go b.readUpstreamLoop(newConn, epoch)
 
-	wCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	wCtx, cancel := context.WithTimeout(dialCtx, 10*time.Second)
 	err = newConn.Write(wCtx, websocket.MessageText, raw)
 	cancel()
 	if err != nil {
@@ -967,6 +1240,8 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 			b.conn = nil
 			b.epoch++
 			b.turnActive = false
+			b.lastError = err.Error()
+			b.transitionLocked(StateError)
 		}
 		b.mu.Unlock()
 		_ = newConn.Close(websocket.StatusGoingAway, "gemini live write")
@@ -974,6 +1249,115 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	}
 
 	return nil
+}
+
+func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice, resumeHandle string, startEpoch uint64) (*websocket.Conn, error) {
+	conn, err := b.dialAndSetup(ctx, lang, voice, resumeHandle)
+	if err == nil {
+		if resumeHandle != "" {
+			b.reconnectSuccesses.Add(1)
+		}
+		return conn, nil
+	}
+
+	b.mu.Lock()
+	superseded := b.closed || b.epoch != startEpoch
+	b.mu.Unlock()
+	if superseded || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if superseded {
+			return nil, context.Canceled
+		}
+	}
+	if isNonRetryableGeminiError(err) {
+		b.mu.Lock()
+		if b.epoch == startEpoch && !b.closed {
+			b.lastError = err.Error()
+			b.transitionLocked(StateError)
+		}
+		b.mu.Unlock()
+		return nil, err
+	}
+
+	maxRetries := b.cfg.MaxReconnectAttempts
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	lastErr := err
+	for retry := range maxRetries {
+		b.mu.Lock()
+		superseded = b.closed || b.epoch != startEpoch
+		if !superseded {
+			b.transitionLocked(StateReconnecting)
+		}
+		b.mu.Unlock()
+		if superseded || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, context.Canceled
+		}
+
+		b.reconnectAttempts.Add(1)
+		b.sendStatus("reconnecting", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries))
+
+		delay := b.reconnectBackoff(retry)
+		if sleepErr := b.sleepFn(ctx, delay); sleepErr != nil {
+			b.mu.Lock()
+			if b.epoch == startEpoch && !b.closed {
+				b.transitionLocked(StateIdle)
+			}
+			b.mu.Unlock()
+			return nil, sleepErr
+		}
+
+		b.mu.Lock()
+		superseded = b.closed || b.epoch != startEpoch
+		if !superseded && resumeHandle != "" {
+			b.transitionLocked(StateResuming)
+		}
+		b.mu.Unlock()
+		if superseded || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, context.Canceled
+		}
+		if resumeHandle != "" {
+			b.sendStatus("resuming", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries))
+		}
+
+		conn, err = b.dialAndSetup(ctx, lang, voice, resumeHandle)
+		if err == nil {
+			b.reconnectSuccesses.Add(1)
+			return conn, nil
+		}
+		lastErr = err
+
+		b.mu.Lock()
+		superseded = b.closed || b.epoch != startEpoch
+		b.mu.Unlock()
+		if superseded || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, context.Canceled
+		}
+		if isNonRetryableGeminiError(err) {
+			break
+		}
+	}
+
+	b.reconnectFailures.Add(1)
+	b.mu.Lock()
+	if b.epoch == startEpoch && !b.closed {
+		b.lastError = lastErr.Error()
+		b.transitionLocked(StateError)
+	}
+	b.mu.Unlock()
+	return nil, lastErr
 }
 
 func (b *upstreamBridge) emitSpeakingStart(qIndex int, voice, lang string, requestID int64) {
@@ -1098,9 +1482,9 @@ func formatGeminiError(e *geminiErrorPayload) error {
 		msg = "unknown upstream error"
 	}
 	if e.Code != 0 {
-		return fmt.Errorf("gemini live error (%d): %s", e.Code, msg)
+		return &geminiAPIError{msg: fmt.Sprintf("gemini live error (%d): %s", e.Code, msg)}
 	}
-	return fmt.Errorf("gemini live error: %s", msg)
+	return &geminiAPIError{msg: fmt.Sprintf("gemini live error: %s", msg)}
 }
 
 // alignPCM16 ensures every emitted PCM16 frame has an even byte length (2 bytes per sample),
@@ -1141,6 +1525,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 			if isCurrent {
 				b.conn = nil
 				b.turnActive = false
+				b.transitionLocked(StateIdle)
 			}
 			b.mu.Unlock()
 			if isCurrent {
@@ -1154,6 +1539,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 		isCurrent := b.conn == conn && b.epoch == epoch
 		b.mu.Unlock()
 		if !isCurrent {
+			b.staleFramesDropped.Add(1)
 			return
 		}
 
@@ -1163,13 +1549,16 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 		}
 
 		if msg.Error != nil {
+			formattedErr := formatGeminiError(msg.Error).Error()
 			b.mu.Lock()
 			if b.epoch == epoch {
 				b.turnActive = false
+				b.lastError = formattedErr
+				b.transitionLocked(StateError)
 			}
 			b.mu.Unlock()
 			pcmCarry = nil
-			b.sendError(formatGeminiError(msg.Error).Error())
+			b.sendError(formattedErr)
 			continue
 		}
 
@@ -1182,6 +1571,11 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 		}
 
 		if msg.GoAway != nil {
+			b.mu.Lock()
+			if b.epoch == epoch {
+				b.transitionLocked(StateReconnecting)
+			}
+			b.mu.Unlock()
 			b.sendStatus("reconnecting", msg.GoAway.TimeLeft)
 		}
 
@@ -1189,7 +1583,14 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 			if sc.Interrupted {
 				b.mu.Lock()
 				if b.epoch == epoch {
+					wasActive := b.turnActive
 					b.turnActive = false
+					b.interruptCount.Add(1)
+					b.transitionLocked(StateInterrupted)
+					if wasActive {
+						b.drainAudioQueueLocked()
+					}
+					b.transitionLocked(StateIdle)
 				}
 				b.mu.Unlock()
 				pcmCarry = nil
@@ -1203,22 +1604,23 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 							var aligned []byte
 							aligned, pcmCarry = alignPCM16(pcmCarry, pcm)
 							if len(aligned) > 0 {
-								b.sendBinary(aligned)
+								b.sendBinaryForEpoch(aligned, epoch)
 							}
 						}
 					}
 				}
 			}
 			if sc.OutputTranscription != nil && sc.OutputTranscription.Text != "" {
-				b.sendJSON(map[string]string{
+				b.sendJSONForEpoch(map[string]string{
 					"type": "TRANSCRIPT",
 					"text": sc.OutputTranscription.Text,
-				})
+				}, epoch)
 			}
 			if sc.TurnComplete {
 				b.mu.Lock()
 				if b.epoch == epoch {
 					b.turnActive = false
+					b.transitionLocked(StateIdle)
 				}
 				b.mu.Unlock()
 				pcmCarry = nil

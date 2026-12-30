@@ -730,4 +730,276 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.equal(unknownHtmlEl.innerHTML, '', 'unknown data-i18n-html key must never assign innerHTML');
     assert.equal(unknownHtmlEl.textContent, '<img src=x onerror=alert(1)>');
   });
+
+  it('voice.js barge-in flush, epoch fencing, double-stop, closed AudioContext, and bounded WS reconnect', async () => {
+    const noop = () => {};
+    const events = [];
+    const createdSockets = [];
+    const createdSources = [];
+    const scheduledTimers = new Map();
+    let nextTimerId = 1;
+    let fakeCtxState = 'running';
+
+    class FakeAudioParam {
+      constructor(val = 1) { this.value = val; }
+      setValueAtTime(v) { this.value = v; }
+      linearRampToValueAtTime(v) { this.value = v; }
+      cancelScheduledValues() {}
+    }
+
+    class FakeGainNode {
+      constructor() {
+        this.gain = new FakeAudioParam(1);
+        this.disconnected = false;
+      }
+      connect() {}
+      disconnect() { this.disconnected = true; }
+    }
+
+    class FakeBufferSource {
+      constructor() {
+        this.buffer = null;
+        this.onended = null;
+        this.started = false;
+        this.stopped = false;
+        this.disconnected = false;
+        createdSources.push(this);
+      }
+      connect() {}
+      start() { this.started = true; }
+      stop() { this.stopped = true; }
+      disconnect() { this.disconnected = true; }
+    }
+
+    class FakeAudioContext {
+      constructor() {
+        this.sampleRate = 24000;
+        this.currentTime = 0;
+        this.destination = {};
+      }
+      get state() { return fakeCtxState; }
+      resume() { return Promise.resolve(); }
+      createGain() { return new FakeGainNode(); }
+      createBuffer(_ch, len, rate) {
+        const data = new Float32Array(len);
+        return {
+          duration: len / rate,
+          getChannelData: () => data,
+        };
+      }
+      createBufferSource() { return new FakeBufferSource(); }
+    }
+
+    class FakeWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      constructor(url) {
+        this.url = url;
+        this.readyState = FakeWebSocket.CONNECTING;
+        this.binaryType = 'blob';
+        this.sent = [];
+        this.listeners = new Map();
+        this.closed = false;
+        createdSockets.push(this);
+      }
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) || [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatch(type, ev = {}) {
+        for (const fn of [...(this.listeners.get(type) || [])]) {
+          fn(ev);
+        }
+      }
+      send(data) { this.sent.push(JSON.parse(data)); }
+      close() {
+        this.closed = true;
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+      simulateOpen() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.dispatch('open');
+      }
+      simulateMessage(data) {
+        this.dispatch('message', { data });
+      }
+      simulateClose() {
+        this.readyState = FakeWebSocket.CLOSED;
+        this.dispatch('close');
+      }
+    }
+
+    const fakeSetTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.set(id, { fn, ms });
+      return id;
+    };
+    const fakeClearTimeout = (id) => {
+      scheduledTimers.delete(id);
+    };
+    const flushTimers = () => {
+      const entries = [...scheduledTimers.entries()];
+      scheduledTimers.clear();
+      for (const [, t] of entries) t.fn();
+    };
+
+    const makeEl = () => ({
+      classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+      setAttribute: noop,
+      getAttribute: () => '',
+      addEventListener: noop,
+      removeAttribute: noop,
+      querySelectorAll: () => [],
+      textContent: '',
+      innerHTML: '',
+    });
+
+    const sandbox = {
+      window: {
+        location: { href: 'https://quiz.netdev.be/host', origin: 'https://quiz.netdev.be', protocol: 'https:', hostname: 'quiz.netdev.be', pathname: '/host', search: '' },
+        addEventListener: noop,
+        dispatchEvent: (ev) => events.push(ev),
+        matchMedia: () => ({ matches: false, addEventListener: noop }),
+        AudioContext: FakeAudioContext,
+        speechSynthesis: null,
+      },
+      document: {
+        documentElement: { lang: 'en', setAttribute: noop, getAttribute: () => 'dark', removeAttribute: noop },
+        getElementById: () => makeEl(),
+        querySelector: () => makeEl(),
+        querySelectorAll: () => [],
+        createElement: () => makeEl(),
+      },
+      navigator: { language: 'en-US' },
+      localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      WebSocket: FakeWebSocket,
+      URL,
+      Uint8Array,
+      DataView,
+      ArrayBuffer,
+      Image: class {},
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          gemini_live_enabled: true,
+          model: 'gemini-4-live',
+          default_voice: 'Puck',
+          available_voices: ['Puck', 'Aoede'],
+          sample_rate: 24000,
+        }),
+      }),
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      setInterval: () => 1,
+      clearInterval: noop,
+    };
+    sandbox.window.window = sandbox.window;
+    vm.createContext(sandbox);
+    vm.runInContext(readWeb('i18n.js'), sandbox);
+    vm.runInContext(readWeb('sound.js'), sandbox);
+    vm.runInContext(readWeb('core.js'), sandbox);
+    vm.runInContext(readWeb('voice.js'), sandbox);
+
+    const voice = sandbox.window.SheetQuizVoice;
+    voice.setRoom('ABCD', 'host-token-1');
+
+    // 1. Start turn 1 and open the mocked WS.
+    const speak1Promise = voice.speakQuestion({ type: 'mcq', prompt: 'Q1?', options: ['A', 'B'] }, 0, 2, 'en');
+    for (let i = 0; i < 20 && createdSockets.length === 0; i++) {
+      await Promise.resolve();
+    }
+    assert.equal(createdSockets.length, 1, 'expected first Voice WS dial');
+    const ws1 = createdSockets[0];
+    ws1.simulateOpen();
+    await speak1Promise;
+
+    const req1 = ws1.sent.find((m) => m.type === 'SPEAK_QUESTION');
+    assert.ok(req1 && req1.request_id > 0, 'expected SPEAK_QUESTION with positive request_id');
+    const id1 = req1.request_id;
+
+    // Late/mismatched SPEAKING_START must be ignored.
+    ws1.simulateMessage(JSON.stringify({ type: 'SPEAKING_START', request_id: id1 + 99 }));
+    assert.equal(voice.getState().state, 'connecting');
+
+    // Valid SPEAKING_START + PCM frame starts playback.
+    ws1.simulateMessage(JSON.stringify({ type: 'SPEAKING_START', request_id: id1 }));
+    assert.equal(voice.getState().state, 'speaking');
+    const pcm1 = new ArrayBuffer(8);
+    ws1.simulateMessage(pcm1);
+    assert.equal(createdSources.length, 1, 'expected first PCM frame scheduled');
+    const staleSource = createdSources[0];
+    const staleOnEnded = staleSource.onended;
+
+    // 2. Barge-in / stop() flushes queued audio and ignores late PCM/TRANSCRIPT/onended.
+    voice.stop();
+    assert.equal(voice.getState().state, 'idle');
+    assert.ok(ws1.sent.some((m) => m.type === 'STOP'), 'stop() must send STOP on open WS');
+
+    // Second immediate stop() is idempotent and clears pending fade-out sources immediately.
+    assert.doesNotThrow(() => voice.stop());
+    assert.equal(staleSource.stopped, true, 'flushed AudioBufferSourceNode must be stopped');
+    assert.equal(staleSource.disconnected, true, 'flushed AudioBufferSourceNode must be disconnected');
+
+    // Late binary PCM chunk and late transcript from superseded epoch 1 must be ignored.
+    const countBeforeLate = createdSources.length;
+    ws1.simulateMessage(new ArrayBuffer(8));
+    assert.equal(createdSources.length, countBeforeLate, 'late PCM after stop() must be ignored');
+    ws1.simulateMessage(JSON.stringify({ type: 'TRANSCRIPT', text: 'stale text', request_id: id1 }));
+    assert.equal(voice.getState().transcript, '', 'late transcript after stop() must be ignored');
+
+    // 3. Start turn 2, fire stale onended from turn 1 (must NOT complete turn 2).
+    await voice.speakQuestion({ type: 'mcq', prompt: 'Q2?', options: ['C', 'D'] }, 1, 2, 'en');
+    const req2 = ws1.sent.filter((m) => m.type === 'SPEAK_QUESTION')[1];
+    assert.ok(req2 && req2.request_id > id1, 'turn 2 request_id must advance monotonically');
+    const id2 = req2.request_id;
+    ws1.simulateMessage(JSON.stringify({ type: 'SPEAKING_START', request_id: id2 }));
+    ws1.simulateMessage(new ArrayBuffer(8));
+    ws1.simulateMessage(JSON.stringify({ type: 'TURN_COMPLETE', request_id: id1 }));
+    assert.equal(voice.getState().state, 'speaking', 'stale TURN_COMPLETE must be ignored');
+    ws1.simulateMessage(JSON.stringify({ type: 'STATUS', state: 'resuming' }));
+    assert.equal(voice.getState().state, 'resuming', 'STATUS resuming should update state cleanly');
+    ws1.simulateMessage(new ArrayBuffer(8));
+    assert.equal(voice.getState().state, 'speaking');
+    if (typeof staleOnEnded === 'function') staleOnEnded();
+    assert.equal(voice.getState().state, 'speaking', 'stale onended callback must not end new turn');
+
+    // 4. Unexpected WS close mid-speech emits sq:voicefinished(error) and schedules bounded reconnect.
+    events.length = 0;
+    ws1.simulateClose();
+    const fin = events.find((e) => e.type === 'sq:voicefinished');
+    assert.ok(fin && fin.detail.reason === 'error', 'unexpected mid-speech close must emit sq:voicefinished error');
+    assert.equal(voice.getState().state, 'reconnecting', 'unexpected close should enter reconnecting');
+
+    // Retry 1 succeeds and resets state to idle.
+    flushTimers();
+    const recoveredSock = createdSockets[createdSockets.length - 1];
+    assert.ok(recoveredSock && recoveredSock !== ws1);
+    recoveredSock.simulateOpen();
+    assert.equal(voice.getState().state, 'idle', 'reconnected socket should return to idle');
+
+    // Fresh drop where all 3 retries fail before open must exhaust budget and settle in error.
+    recoveredSock.simulateClose();
+    for (let i = 0; i < 3; i++) {
+      assert.equal(voice.getState().state, 'reconnecting', `retry ${i + 1} should be reconnecting`);
+      flushTimers();
+      const retrySock = createdSockets[createdSockets.length - 1];
+      retrySock.simulateClose();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.equal(voice.getState().state, 'error', 'exhausted reconnect budget must settle in error state');
+
+    // 5. Closed AudioContext during stop() / disconnect() must never throw.
+    fakeCtxState = 'closed';
+    assert.doesNotThrow(() => {
+      voice.stop();
+      voice.disconnect();
+    });
+    assert.equal(voice.getState().state, 'idle');
+  });
 });
