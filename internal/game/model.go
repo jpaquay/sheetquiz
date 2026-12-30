@@ -278,11 +278,10 @@ func CalculateScore(scoringMode string, elapsed, duration time.Duration, newStre
 		pts = int(math.Round(1000.0 * clamped))
 	}
 	streakBonus := 0
-	if newStreak > 1 {
+	if newStreak >= 6 {
+		streakBonus = 500
+	} else if newStreak > 1 {
 		streakBonus = (newStreak - 1) * 100
-		if streakBonus > 500 {
-			streakBonus = 500
-		}
 	}
 	return pts + streakBonus
 }
@@ -301,7 +300,7 @@ func IsOpenAnswerCorrect(q sheets.QuestionSpec, raw string) bool {
 			return false
 		}
 		tol := q.Tolerance
-		if math.IsNaN(tol) || tol < 0 {
+		if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0 {
 			tol = 0
 		}
 		for _, ans := range q.AcceptedAnswers {

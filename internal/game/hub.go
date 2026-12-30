@@ -184,11 +184,12 @@ func (h *Hub) Close() {
 		rooms = append(rooms, r)
 	}
 	h.rooms = make(map[string]*Room)
+	if len(rooms) > 0 {
+		h.stopWG.Add(len(rooms))
+	}
 	h.mu.Unlock()
 
-	for _, r := range rooms {
-		r.Stop()
-	}
+	h.stopExpired(rooms)
 	<-h.gcDone
 	h.stopWG.Wait()
 }

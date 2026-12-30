@@ -542,6 +542,11 @@ func TestCalculateScoreBoundsAndEdgeCases(t *testing.T) {
 		{"streak 6 reaches cap 500", "standard", 0, 20 * time.Second, 6, 1500},
 		{"streak 7 stays capped at 500", "standard", 0, 20 * time.Second, 7, 1500},
 		{"streak 100 stays capped at 500", "standard", 0, 20 * time.Second, 100, 1500},
+		{"streak MaxInt/100+2 avoids overflow", "standard", 0, 20 * time.Second, math.MaxInt/100 + 2, 1500},
+		{"streak MaxInt avoids overflow", "standard", 0, 20 * time.Second, math.MaxInt, 1500},
+		{"streak MinInt has no bonus", "standard", 0, 20 * time.Second, math.MinInt, 1000},
+		{"speed MaxInt64 elapsed clamps to 500", "speed", time.Duration(math.MaxInt64), time.Nanosecond, 1, 500},
+		{"speed MaxInt64 duration stays finite", "speed", time.Nanosecond, time.Duration(math.MaxInt64), 1, 1000},
 		{"speed plus capped streak", "speed", 20 * time.Second, 20 * time.Second, 9, 1000},
 		{"speed mid plus streak 3", "speed", 10 * time.Second, 20 * time.Second, 3, 950},
 	}
@@ -585,6 +590,9 @@ func TestIsOpenAnswerCorrectEdgeCases(t *testing.T) {
 		if IsOpenAnswerCorrect(q, "!!! ??? ...") {
 			t.Fatal("punctuation-only input normalizing to empty must fail even with wildcard")
 		}
+		if IsOpenAnswerCorrect(q, "\u0301\u200b\u00ad") {
+			t.Fatal("diacritic/invisible-only input normalizing to empty must fail even with wildcard")
+		}
 		empty := sheets.QuestionSpec{Type: sheets.QuestionTypeText}
 		if IsOpenAnswerCorrect(empty, "anything") {
 			t.Fatal("empty AcceptedAnswers must return false")
@@ -607,6 +615,21 @@ func TestIsOpenAnswerCorrectEdgeCases(t *testing.T) {
 		nanTol := sheets.QuestionSpec{Type: sheets.QuestionTypeNumber, AcceptedAnswers: []string{"10"}, Tolerance: math.NaN()}
 		if !IsOpenAnswerCorrect(nanTol, "10") || IsOpenAnswerCorrect(nanTol, "10.01") {
 			t.Fatal("NaN tolerance must clamp to 0")
+		}
+
+		posInfTol := sheets.QuestionSpec{Type: sheets.QuestionTypeNumber, AcceptedAnswers: []string{"10"}, Tolerance: math.Inf(1)}
+		if !IsOpenAnswerCorrect(posInfTol, "10") || IsOpenAnswerCorrect(posInfTol, "999999") {
+			t.Fatal("+Inf tolerance must clamp to 0")
+		}
+
+		negInfTol := sheets.QuestionSpec{Type: sheets.QuestionTypeNumber, AcceptedAnswers: []string{"10"}, Tolerance: math.Inf(-1)}
+		if !IsOpenAnswerCorrect(negInfTol, "10") || IsOpenAnswerCorrect(negInfTol, "10.01") {
+			t.Fatal("-Inf tolerance must clamp to 0")
+		}
+
+		extremeDiff := sheets.QuestionSpec{Type: sheets.QuestionTypeNumber, AcceptedAnswers: []string{"-1e308"}, Tolerance: 1}
+		if IsOpenAnswerCorrect(extremeDiff, "1e308") {
+			t.Fatal("overflowing float subtraction must return false")
 		}
 
 		skipBad := sheets.QuestionSpec{
