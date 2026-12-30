@@ -25,6 +25,10 @@ const (
 	oauthAADState          = "sq_oauth_state"
 	oauthAADSession        = "sq_google_oauth"
 	maxOAuthSessionTTL     = 24 * 3600
+	maxOAuthCookieLen      = 8192
+	maxOAuthStateLen       = 256
+	maxOAuthCodeLen        = 2048
+	maxOAuthAccessTokenLen = 4096
 	DefaultGoogleAuthURL   = "https://accounts.google.com/o/oauth2/v2/auth"
 	DefaultGoogleTokenURL  = "https://oauth2.googleapis.com/token"
 	DefaultGoogleUserURL   = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -120,6 +124,9 @@ func (g *GoogleOAuth) Configured() bool {
 
 // ReadSession decrypts and validates the user's Google OAuth cookie.
 func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
+	if r == nil {
+		return nil, false
+	}
 	c, err := r.Cookie(GoogleOAuthCookieName)
 	if err != nil || strings.TrimSpace(c.Value) == "" {
 		return nil, false
@@ -276,7 +283,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 		}
 
 		gotState := strings.TrimSpace(r.URL.Query().Get("state"))
-		if gotState == "" || subtle.ConstantTimeCompare([]byte(gotState), []byte(savedState.State)) != 1 {
+		if gotState == "" || len(gotState) > maxOAuthStateLen || subtle.ConstantTimeCompare([]byte(gotState), []byte(savedState.State)) != 1 {
 			http.Redirect(w, r, returnTo+"?oauth_error=state_mismatch", http.StatusFound)
 			return
 		}
@@ -307,6 +314,10 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 		code := strings.TrimSpace(r.URL.Query().Get("code"))
 		if code == "" {
 			http.Redirect(w, r, returnTo+"?oauth_error=missing_code", http.StatusFound)
+			return
+		}
+		if len(code) > maxOAuthCodeLen {
+			http.Redirect(w, r, returnTo+"?oauth_error=invalid_code", http.StatusFound)
 			return
 		}
 
@@ -441,6 +452,9 @@ func (g *GoogleOAuth) exchangeCode(ctx context.Context, code, redirectURI, codeV
 	}
 	if out.AccessToken == "" {
 		return tokenResponse{}, errors.New("empty access token")
+	}
+	if len(out.AccessToken) > maxOAuthAccessTokenLen {
+		return tokenResponse{}, errors.New("access token too large")
 	}
 	return out, nil
 }
@@ -601,6 +615,9 @@ func (g *GoogleOAuth) openJSON(encoded string, dst any) error {
 }
 
 func (g *GoogleOAuth) openJSONWithAAD(encoded string, dst any, aad string) error {
+	if len(encoded) == 0 || len(encoded) > maxOAuthCookieLen || strings.ContainsAny(encoded, " \t\r\n") {
+		return errors.New("invalid ciphertext")
+	}
 	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
 		return err

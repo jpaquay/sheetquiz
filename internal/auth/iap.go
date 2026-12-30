@@ -35,6 +35,8 @@ const (
 	iapIssuer              = "https://cloud.google.com/iap"
 	proxyAuthMaxSkewSec    = 60
 	maxIAPTokenLen         = 8192
+	maxIAPKidLen           = 128
+	maxProxyAuthLen        = 128
 	jwkCacheTTL            = time.Hour
 	jwkRefreshCooldown     = 60 * time.Second
 )
@@ -104,6 +106,15 @@ func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 	if cfg.JWKURL == "" {
 		cfg.JWKURL = DefaultIAPJWKURL
 	}
+	if len(cfg.AdminEmails) > 0 {
+		adminCopy := make(map[string]struct{}, len(cfg.AdminEmails))
+		for raw := range cfg.AdminEmails {
+			if email := strings.ToLower(strings.TrimSpace(raw)); email != "" {
+				adminCopy[email] = struct{}{}
+			}
+		}
+		cfg.AdminEmails = adminCopy
+	}
 	var proxyKey []byte
 	if len(cfg.ProxySharedSecret) > 0 {
 		copied := make([]byte, len(cfg.ProxySharedSecret))
@@ -149,11 +160,16 @@ func VerifyProxyAssertion(secret []byte, iapJWT, proxyAuth string, now time.Time
 }
 
 func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now time.Time) bool {
-	if len(proxyKey) == 0 || strings.TrimSpace(iapJWT) == "" || strings.TrimSpace(proxyAuth) == "" {
+	if len(proxyKey) == 0 || len(iapJWT) > maxIAPTokenLen || len(proxyAuth) > maxProxyAuthLen {
 		return false
 	}
-	parts := strings.Split(strings.TrimSpace(proxyAuth), ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	iapJWT = strings.TrimSpace(iapJWT)
+	proxyAuth = strings.TrimSpace(proxyAuth)
+	if iapJWT == "" || proxyAuth == "" {
+		return false
+	}
+	parts := strings.Split(proxyAuth, ".")
+	if len(parts) != 2 || parts[0] == "" || len(parts[1]) != sha256.Size*2 {
 		return false
 	}
 	ts, err := strconv.ParseInt(parts[0], 10, 64)
@@ -217,7 +233,7 @@ func (v *IAPVerifier) VerifyRequest(ctx context.Context, r *http.Request) (*IAPI
 
 // VerifyToken cryptographically verifies a raw ES256 IAP JWT assertion.
 func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Time) (*IAPIdentity, error) {
-	if len(token) == 0 || len(token) > maxIAPTokenLen {
+	if len(token) == 0 || len(token) > maxIAPTokenLen || strings.ContainsAny(token, " \t\r\n") {
 		return nil, ErrIAPInvalidToken
 	}
 	parts := strings.Split(token, ".")
@@ -233,7 +249,7 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
-	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Alg != "ES256" || header.Kid == "" {
+	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Alg != "ES256" || header.Kid == "" || len(header.Kid) > maxIAPKidLen {
 		return nil, ErrIAPInvalidToken
 	}
 
@@ -385,7 +401,7 @@ func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 	v.mu.Unlock()
 
 	v.refreshMu.Lock()
-	if err == nil {
+	if err == nil || hasKeys {
 		v.lastRefreshAttempt = v.now().UTC()
 	}
 	call.err = err

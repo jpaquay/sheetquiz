@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	HostCookieName    = "sq_host"
-	PlayerCookieName  = "sq_player"
-	DefaultSessionTTL = 24 * time.Hour
+	HostCookieName     = "sq_host"
+	PlayerCookieName   = "sq_player"
+	DefaultSessionTTL  = 24 * time.Hour
+	maxSessionTokenLen = 512
 
 	subkeyLabelSessionHMAC = "sheetquiz:v1:session-hmac"
 	subkeyLabelProxyHMAC   = "sheetquiz:v1:proxy-hmac"
@@ -119,7 +120,7 @@ func (s *Signer) Verify(token, expectedRoom string) (Role, string, bool) {
 func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, string, bool) {
 	token = strings.TrimSpace(token)
 	expectedRoom = strings.ToUpper(strings.TrimSpace(expectedRoom))
-	if token == "" || expectedRoom == "" {
+	if token == "" || len(token) > maxSessionTokenLen || expectedRoom == "" {
 		return "", "", false
 	}
 
@@ -131,7 +132,7 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil || exp <= unixNow {
+		if err != nil || exp <= 0 || exp <= unixNow {
 			return "", "", false
 		}
 		payload := "h|" + parts[1] + "|" + parts[2]
@@ -141,11 +142,11 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 		return RoleHost, "", true
 
 	case "p":
-		if len(parts) != 5 || subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedRoom)) != 1 || parts[2] == "" || strings.Contains(parts[2], "|") {
+		if len(parts) != 5 || subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedRoom)) != 1 || strings.TrimSpace(parts[2]) == "" {
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[3], 10, 64)
-		if err != nil || exp <= unixNow {
+		if err != nil || exp <= 0 || exp <= unixNow {
 			return "", "", false
 		}
 		payload := "p|" + parts[1] + "|" + parts[2] + "|" + parts[3]

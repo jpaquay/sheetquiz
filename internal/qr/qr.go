@@ -51,6 +51,7 @@ func sanitizePrefix(raw string) string {
 	lower := strings.ToLower(clean)
 	if !strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "//") ||
 		strings.Contains(clean, "..") || strings.Contains(lower, "%2e") ||
+		strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") ||
 		strings.ContainsAny(clean, " \t\r\n\\?#@;") {
 		return ""
 	}
