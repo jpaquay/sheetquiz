@@ -1,17 +1,51 @@
 (() => {
+  const MIN_FREQ = 20;
+  const MAX_FREQ = 20000;
+  const MAX_OFFSET = 10;
+  const MIN_DURATION = 0.01;
+  const MAX_DURATION = 5;
+  const MIN_PEAK = 0.0001;
+  const MAX_PEAK = 1;
+  const MAX_ACTIVE_NODES = 24;
+  const ALLOWED_TYPES = { sine: 1, square: 1, sawtooth: 1, triangle: 1 };
+
   let ctx = null;
   let enabled = true;
+  const activeNodes = new Set();
 
   try {
     const saved = localStorage.getItem('sheetquiz_sound');
-    if (saved === 'off') enabled = false;
+    if (typeof saved === 'string' && saved.trim().toLowerCase() === 'off') enabled = false;
   } catch (_) {}
+
+  function disconnectNode(entry) {
+    if (!entry) return;
+    activeNodes.delete(entry);
+    try { entry.osc.onended = null; } catch (_) {}
+    try { if (typeof entry.osc.disconnect === 'function') entry.osc.disconnect(); } catch (_) {}
+    try { if (typeof entry.gain.disconnect === 'function') entry.gain.disconnect(); } catch (_) {}
+  }
+
+  function stopEntry(entry) {
+    if (!entry) return;
+    try { entry.osc.onended = null; } catch (_) {}
+    try { if (typeof entry.osc.stop === 'function') entry.osc.stop(); } catch (_) {}
+    disconnectNode(entry);
+  }
+
+  function stopAll() {
+    for (const entry of [...activeNodes]) {
+      stopEntry(entry);
+    }
+    activeNodes.clear();
+  }
 
   function ensureCtx() {
     if (!enabled) return null;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (typeof AudioCtx !== 'function') return null;
     if (ctx && ctx.state === 'closed') {
+      stopAll();
       ctx = null;
     }
     if (!ctx) {
@@ -32,27 +66,53 @@
   }
 
   function tone(freq, startOffset, duration, type = 'triangle', peak = 0.14) {
-    if (!Number.isFinite(freq) || freq <= 0 || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(peak) || peak <= 0) {
+    if (
+      !Number.isFinite(freq) || freq <= 0 ||
+      !Number.isFinite(startOffset) || startOffset < 0 ||
+      !Number.isFinite(duration) || duration <= 0 ||
+      !Number.isFinite(peak) || peak <= 0
+    ) {
       return;
     }
     const c = ensureCtx();
     if (!c || c.state === 'closed') return;
+
+    const safeFreq = Math.min(MAX_FREQ, Math.max(MIN_FREQ, freq));
+    const safeOffset = Math.min(MAX_OFFSET, Math.max(0, startOffset));
+    const safeDuration = Math.min(MAX_DURATION, Math.max(MIN_DURATION, duration));
+    const safePeak = Math.min(MAX_PEAK, Math.max(MIN_PEAK, peak));
+    const safeType = Object.prototype.hasOwnProperty.call(ALLOWED_TYPES, type) ? type : 'triangle';
+
+    while (activeNodes.size >= MAX_ACTIVE_NODES) {
+      const oldest = activeNodes.values().next().value;
+      if (!oldest) break;
+      stopEntry(oldest);
+    }
+
+    let entry = null;
     try {
-      const now = c.currentTime + startOffset;
+      const baseTime = Number.isFinite(c.currentTime) ? c.currentTime : 0;
+      const now = baseTime + safeOffset;
+      const attack = Math.min(0.015, safeDuration * 0.5);
       const osc = c.createOscillator();
       const gain = c.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, now);
+      entry = { osc, gain };
+      osc.type = safeType;
+      osc.frequency.setValueAtTime(safeFreq, now);
 
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.exponentialRampToValueAtTime(peak, now + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      gain.gain.setValueAtTime(MIN_PEAK, now);
+      gain.gain.exponentialRampToValueAtTime(safePeak, now + attack);
+      gain.gain.exponentialRampToValueAtTime(MIN_PEAK, now + safeDuration);
 
       osc.connect(gain);
       gain.connect(c.destination);
+      activeNodes.add(entry);
+      osc.onended = () => disconnectNode(entry);
       osc.start(now);
-      osc.stop(now + duration + 0.02);
-    } catch (_) {}
+      osc.stop(now + safeDuration + 0.02);
+    } catch (_) {
+      disconnectNode(entry);
+    }
   }
 
   function bell(freq, startOffset, duration = 0.28, peak = 0.12) {
@@ -72,6 +132,8 @@
     if (enabled) {
       ensureCtx();
       playTap();
+    } else {
+      stopAll();
     }
   }
 
@@ -138,6 +200,24 @@
     bell(C6, 0.82, 0.50, 0.15);
   }
 
+  function dispose() {
+    stopAll();
+    if (typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pointerdown', ensureCtx);
+      window.removeEventListener('keydown', ensureCtx);
+    }
+    if (ctx) {
+      const closing = ctx;
+      ctx = null;
+      if (closing.state !== 'closed' && typeof closing.close === 'function') {
+        try {
+          const res = closing.close();
+          if (res && typeof res.catch === 'function') res.catch(() => {});
+        } catch (_) {}
+      }
+    }
+  }
+
   // Unlock AudioContext on first user gesture so projector cues play smoothly.
   window.addEventListener('pointerdown', ensureCtx, { once: true, passive: true });
   window.addEventListener('keydown', ensureCtx, { once: true, passive: true });
@@ -145,6 +225,8 @@
   window.SheetQuizAudio = {
     isEnabled,
     setEnabled,
+    stopAll,
+    dispose,
     playJoin,
     playQuestionStart,
     playQuestionCueShort,

@@ -1,21 +1,42 @@
 window.SheetQuiz = (() => {
   const baseDir = new URL('.', window.location.href);
 
+  function safeString(val) {
+    if (val === null || val === undefined || typeof val === 'symbol') return '';
+    try {
+      return String(val);
+    } catch (_) {
+      return '';
+    }
+  }
+
   function apiUrl(path) {
-    return new URL(String(path).replace(/^\/+/, ''), baseDir).toString();
+    const cleaned = safeString(path)
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .replace(/^\/+/, '');
+    try {
+      const u = new URL(cleaned, baseDir);
+      if (u.origin !== baseDir.origin || (u.protocol !== 'http:' && u.protocol !== 'https:')) {
+        return baseDir.toString();
+      }
+      return u.toString();
+    } catch (_) {
+      return baseDir.toString();
+    }
   }
 
   function wsUrl(room, token, role) {
     const u = new URL('ws', baseDir);
     u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
-    u.searchParams.set('room', room);
+    u.searchParams.set('room', safeString(room));
+    role = safeString(role);
     if (role) u.searchParams.set('role', role);
-    if (token) u.searchParams.set('token', token);
+    if (token) u.searchParams.set('token', safeString(token));
     return u.toString();
   }
 
   function esc(str) {
-    return String(str ?? '')
+    return safeString(str)
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
@@ -24,14 +45,16 @@ window.SheetQuiz = (() => {
       .replace(/'/g, '&#39;');
   }
 
+  const MAX_IMAGE_URL_LEN = 4096;
   const DRIVE_FILE_PATH_RE = /^\/file\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]{10,})(?:\/|$)/;
   const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,}$/;
+  const DRIVE_SIZE_RE = /^[a-z0-9-]+$/i;
   const LH3_DRIVE_PATH_RE = /^\/d\/([a-zA-Z0-9_-]{10,})(?:=|$|\/)/;
   const IMAGE_FORMULA_RE = /^=\s*image\s*\(\s*(?:"([^"]+)"|'([^']+)')\s*(?:,.*)?\)$/is;
 
   function unwrapImageInput(raw) {
-    let s = String(raw ?? '').trim();
-    if (!s) return '';
+    let s = safeString(raw).trim();
+    if (!s || s.length > MAX_IMAGE_URL_LEN) return '';
     if (s.length >= 2) {
       const first = s[0];
       const last = s[s.length - 1];
@@ -85,7 +108,8 @@ window.SheetQuiz = (() => {
           }
         }
         if (id) {
-          const sz = u.pathname.toLowerCase() === '/thumbnail' ? ((u.searchParams.get('sz') || '').trim() || 'w1600') : 'w1600';
+          const rawSz = u.pathname.toLowerCase() === '/thumbnail' ? (u.searchParams.get('sz') || '').trim() : '';
+          const sz = rawSz && DRIVE_SIZE_RE.test(rawSz) ? rawSz : 'w1600';
           const out = new URL('https://drive.google.com/thumbnail');
           out.searchParams.set('id', id);
           out.searchParams.set('sz', sz);
@@ -109,9 +133,11 @@ window.SheetQuiz = (() => {
   }
 
   function imageFallbackUrl(raw) {
-    if (!raw) return '';
+    const s = safeString(raw).trim();
+    if (!s || s.length > MAX_IMAGE_URL_LEN || /[\u0000-\u001f\u007f]/.test(s)) return '';
     try {
-      const u = new URL(String(raw).trim(), window.location.href);
+      const u = new URL(s, window.location.href);
+      if (u.username || u.password || u.protocol !== 'https:') return '';
       const host = u.hostname.toLowerCase();
       if (host === 'drive.google.com' && u.pathname.toLowerCase() === '/thumbnail') {
         const id = (u.searchParams.get('id') || '').trim();
@@ -139,14 +165,14 @@ window.SheetQuiz = (() => {
 
   function wireQuestionImage(imgEl, fallbackEl) {
     if (!imgEl) return;
-    const triggerEl = imgEl.closest('.question-img-btn') || imgEl;
+    const triggerEl = (typeof imgEl.closest === 'function' && imgEl.closest('.question-img-btn')) || imgEl;
     const showFallback = () => {
       triggerEl.classList.add('hidden');
       if (fallbackEl) fallbackEl.classList.remove('hidden');
     };
     const handleError = () => {
       if (imgEl.dataset.fallbackTried !== '1') {
-        const nextSrc = imageFallbackUrl(imgEl.currentSrc || imgEl.src);
+        const nextSrc = safeImageUrl(imageFallbackUrl(imgEl.currentSrc || imgEl.src));
         if (nextSrc && nextSrc !== imgEl.src && nextSrc !== imgEl.currentSrc) {
           imgEl.dataset.fallbackTried = '1';
           imgEl.src = nextSrc;
@@ -189,6 +215,8 @@ window.SheetQuiz = (() => {
 
   const PLAYER_SESSIONS_KEY = 'sheetquiz_player_sessions';
   const PLAYER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+  const PLAYER_SESSION_CLOCK_SKEW_MS = 5 * 60 * 1000;
+  const MAX_PLAYER_SESSIONS = 32;
 
   function isSafeSessionKey(key) {
     return Boolean(key) && key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
@@ -205,7 +233,9 @@ window.SheetQuiz = (() => {
         if (!isSafeSessionKey(code) || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
         if (typeof entry.token !== 'string' || !entry.token) continue;
         const hasValidSavedAt = entry.savedAt == null || (typeof entry.savedAt === 'number' && Number.isFinite(entry.savedAt));
-        if (hasValidSavedAt && (entry.savedAt == null || now - entry.savedAt < PLAYER_SESSION_TTL_MS)) {
+        const withinWindow = entry.savedAt == null ||
+          (now - entry.savedAt < PLAYER_SESSION_TTL_MS && entry.savedAt <= now + PLAYER_SESSION_CLOCK_SKEW_MS);
+        if (hasValidSavedAt && withinWindow) {
           cleaned[code] = entry;
         }
       }
@@ -220,11 +250,19 @@ window.SheetQuiz = (() => {
       sessionStorage.setItem('sheetquiz_session', JSON.stringify(data));
     } catch (_) {}
     if (data && data.role === 'player' && data.room && typeof data.token === 'string' && data.token) {
-      const key = String(data.room).toUpperCase();
+      const key = safeString(data.room).toUpperCase();
       if (isSafeSessionKey(key)) {
         try {
           const all = readLocalPlayerSessions();
           all[key] = { ...data, savedAt: Date.now() };
+          const entries = Object.entries(all);
+          if (entries.length > MAX_PLAYER_SESSIONS) {
+            entries.sort((a, b) => (Number(a[1].savedAt) || 0) - (Number(b[1].savedAt) || 0));
+            const drop = entries.length - MAX_PLAYER_SESSIONS;
+            for (let i = 0; i < drop; i++) {
+              delete all[entries[i][0]];
+            }
+          }
           localStorage.setItem(PLAYER_SESSIONS_KEY, JSON.stringify(all));
         } catch (_) {}
       }
@@ -238,12 +276,13 @@ window.SheetQuiz = (() => {
       const parsed = raw ? JSON.parse(raw) : null;
       sess = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
     } catch (_) {}
-    if (sess && (!roomCode || (typeof sess.room === 'string' && sess.room.toUpperCase() === String(roomCode).toUpperCase()))) {
+    const safeRoom = safeString(roomCode);
+    if (sess && (!safeRoom || (typeof sess.room === 'string' && sess.room.toUpperCase() === safeRoom.toUpperCase()))) {
       return sess;
     }
-    if (roomCode) {
+    if (safeRoom) {
       const all = readLocalPlayerSessions();
-      const key = String(roomCode).toUpperCase();
+      const key = safeRoom.toUpperCase();
       if (isSafeSessionKey(key) && Object.prototype.hasOwnProperty.call(all, key)) return all[key];
     }
     return sess;
@@ -257,9 +296,9 @@ window.SheetQuiz = (() => {
       prev = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
       sessionStorage.removeItem('sheetquiz_session');
     } catch (_) {}
-    const targetRoom = roomCode || (prev && prev.role === 'player' ? prev.room : '');
+    const targetRoom = safeString(roomCode) || (prev && prev.role === 'player' ? safeString(prev.room) : '');
     if (targetRoom) {
-      const key = String(targetRoom).toUpperCase();
+      const key = targetRoom.toUpperCase();
       if (isSafeSessionKey(key)) {
         try {
           const all = readLocalPlayerSessions();
@@ -297,10 +336,11 @@ window.SheetQuiz = (() => {
   }
 
   const liveAnnouncer = document.getElementById('live-announcer');
+  const MAX_ANNOUNCE_LEN = 500;
   let announceTimer = 0;
   function announce(message) {
     if (!liveAnnouncer || !message) return;
-    const text = String(message).trim();
+    const text = safeString(message).trim().slice(0, MAX_ANNOUNCE_LEN);
     if (!text) return;
     clearTimeout(announceTimer);
     liveAnnouncer.textContent = '';
@@ -310,25 +350,30 @@ window.SheetQuiz = (() => {
   }
 
   const toastRegion = document.getElementById('toast-region');
+  let toastTimer = 0;
   function toast(message, isError = false, durationMs = 3200) {
-    const text = String(message || '').trim();
+    const text = safeString(message).trim().slice(0, MAX_ANNOUNCE_LEN);
     if (!text) return;
     announce(text);
     if (!toastRegion) return;
+    clearTimeout(toastTimer);
     const item = document.createElement('div');
     item.className = `sq-toast ${isError ? 'is-error' : ''}`;
     item.setAttribute('role', isError ? 'alert' : 'status');
     item.textContent = text;
     toastRegion.replaceChildren(item);
-    setTimeout(() => {
+    const safeDuration = Number.isFinite(durationMs)
+      ? Math.min(15000, Math.max(1200, durationMs))
+      : 3200;
+    toastTimer = setTimeout(() => {
       if (item.parentNode === toastRegion) {
         toastRegion.removeChild(item);
       }
-    }, Math.max(1200, durationMs));
+    }, safeDuration);
   }
 
   async function copyText(text) {
-    const val = String(text || '');
+    const val = safeString(text);
     if (!val) return false;
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -336,23 +381,35 @@ window.SheetQuiz = (() => {
         return true;
       }
     } catch (_) {}
+    let ta = null;
     try {
-      const ta = document.createElement('textarea');
+      ta = document.createElement('textarea');
       ta.value = val;
       ta.setAttribute('readonly', '');
       ta.className = 'sr-only';
       document.body.appendChild(ta);
       ta.select();
       const ok = document.execCommand('copy');
-      document.body.removeChild(ta);
       return Boolean(ok);
     } catch (_) {
       return false;
+    } finally {
+      if (ta && document.body && (!ta.parentNode || ta.parentNode === document.body)) {
+        try {
+          document.body.removeChild(ta);
+        } catch (_) {}
+      }
     }
   }
 
   function wireDialogBackdrop(dialogEl) {
-    if (!dialogEl || dialogEl.dataset?.backdropWired === '1' || (typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype && 'closedBy' in HTMLDialogElement.prototype)) return;
+    if (
+      !dialogEl ||
+      typeof dialogEl.getBoundingClientRect !== 'function' ||
+      typeof dialogEl.close !== 'function' ||
+      dialogEl.dataset?.backdropWired === '1' ||
+      (typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype && 'closedBy' in HTMLDialogElement.prototype)
+    ) return;
     if (dialogEl.dataset) dialogEl.dataset.backdropWired = '1';
     let pressedOutside = false;
     const isOutside = (e) => {
@@ -464,33 +521,44 @@ window.SheetQuiz = (() => {
   }
 
   function syncControls() {
+    if (!i18n) return;
     const lang = i18n.getLang();
-    frBtn.classList.toggle('active', lang === 'fr');
-    frBtn.setAttribute('aria-pressed', lang === 'fr' ? 'true' : 'false');
-    enBtn.classList.toggle('active', lang === 'en');
-    enBtn.setAttribute('aria-pressed', lang === 'en' ? 'true' : 'false');
+    if (frBtn) {
+      frBtn.classList.toggle('active', lang === 'fr');
+      frBtn.setAttribute('aria-pressed', lang === 'fr' ? 'true' : 'false');
+    }
+    if (enBtn) {
+      enBtn.classList.toggle('active', lang === 'en');
+      enBtn.setAttribute('aria-pressed', lang === 'en' ? 'true' : 'false');
+    }
 
     const isDark = document.documentElement.getAttribute('data-theme') !== 'light';
-    themeBtn.innerHTML = isDark ? ICON_SUN : ICON_MOON;
-    themeBtn.setAttribute('aria-label', i18n.t(isDark ? 'theme_to_light' : 'theme_to_dark'));
-    themeBtn.setAttribute('title', i18n.t(isDark ? 'theme_to_light' : 'theme_to_dark'));
+    if (themeBtn) {
+      themeBtn.innerHTML = isDark ? ICON_SUN : ICON_MOON;
+      themeBtn.setAttribute('aria-label', i18n.t(isDark ? 'theme_to_light' : 'theme_to_dark'));
+      themeBtn.setAttribute('title', i18n.t(isDark ? 'theme_to_light' : 'theme_to_dark'));
+    }
 
     const isChristmas = document.documentElement.getAttribute('data-season') === 'christmas';
-    christmasBtn.innerHTML = ICON_SNOWFLAKE;
-    christmasBtn.classList.toggle('season-active', isChristmas);
-    christmasBtn.setAttribute('aria-pressed', isChristmas ? 'true' : 'false');
-    christmasBtn.setAttribute('aria-label', i18n.t(isChristmas ? 'christmas_on' : 'christmas_off'));
-    christmasBtn.setAttribute('title', i18n.t(isChristmas ? 'christmas_on' : 'christmas_off'));
+    if (christmasBtn) {
+      christmasBtn.innerHTML = ICON_SNOWFLAKE;
+      christmasBtn.classList.toggle('season-active', isChristmas);
+      christmasBtn.setAttribute('aria-pressed', isChristmas ? 'true' : 'false');
+      christmasBtn.setAttribute('aria-label', i18n.t(isChristmas ? 'christmas_on' : 'christmas_off'));
+      christmasBtn.setAttribute('title', i18n.t(isChristmas ? 'christmas_on' : 'christmas_off'));
+    }
     if (editionPill) {
       editionPill.textContent = i18n.t(isChristmas ? 'edition_badge_christmas' : 'edition_badge');
     }
 
     const sOn = Boolean(audio && typeof audio.isEnabled === 'function' && audio.isEnabled());
-    soundBtn.innerHTML = sOn ? ICON_SOUND_ON : ICON_SOUND_OFF;
-    soundBtn.classList.toggle('muted-state', !sOn);
-    soundBtn.setAttribute('aria-pressed', sOn ? 'true' : 'false');
-    soundBtn.setAttribute('aria-label', i18n.t(sOn ? 'sound_on' : 'sound_off'));
-    soundBtn.setAttribute('title', i18n.t(sOn ? 'sound_on' : 'sound_off'));
+    if (soundBtn) {
+      soundBtn.innerHTML = sOn ? ICON_SOUND_ON : ICON_SOUND_OFF;
+      soundBtn.classList.toggle('muted-state', !sOn);
+      soundBtn.setAttribute('aria-pressed', sOn ? 'true' : 'false');
+      soundBtn.setAttribute('aria-label', i18n.t(sOn ? 'sound_on' : 'sound_off'));
+      soundBtn.setAttribute('title', i18n.t(sOn ? 'sound_on' : 'sound_off'));
+    }
 
     if (privacyCloseX) {
       privacyCloseX.setAttribute('aria-label', i18n.t('privacy_close_aria'));
@@ -503,47 +571,57 @@ window.SheetQuiz = (() => {
     }
   }
 
-  frBtn.addEventListener('click', () => {
-    i18n.setLang('fr');
-    syncControls();
-  });
-  enBtn.addEventListener('click', () => {
-    i18n.setLang('en');
-    syncControls();
-  });
-  themeBtn.addEventListener('click', () => {
-    const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
-    const target = cur === 'light' ? 'dark' : 'light';
-    const sys = systemTheme();
-    document.documentElement.setAttribute('data-theme', target);
-    try {
-      if (target === sys) {
-        localStorage.removeItem('sheetquiz_theme');
-        if (colorSchemeMeta) colorSchemeMeta.content = 'light dark';
+  if (frBtn) {
+    frBtn.addEventListener('click', () => {
+      if (i18n) i18n.setLang('fr');
+      syncControls();
+    });
+  }
+  if (enBtn) {
+    enBtn.addEventListener('click', () => {
+      if (i18n) i18n.setLang('en');
+      syncControls();
+    });
+  }
+  if (themeBtn) {
+    themeBtn.addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      const target = cur === 'light' ? 'dark' : 'light';
+      const sys = systemTheme();
+      document.documentElement.setAttribute('data-theme', target);
+      try {
+        if (target === sys) {
+          localStorage.removeItem('sheetquiz_theme');
+          if (colorSchemeMeta) colorSchemeMeta.content = 'light dark';
+        } else {
+          localStorage.setItem('sheetquiz_theme', target);
+          if (colorSchemeMeta) colorSchemeMeta.content = target;
+        }
+      } catch (_) {}
+      syncControls();
+    });
+  }
+  if (christmasBtn) {
+    christmasBtn.addEventListener('click', () => {
+      const isChristmas = document.documentElement.getAttribute('data-season') === 'christmas';
+      const next = isChristmas ? 'none' : 'christmas';
+      if (next === 'christmas') {
+        document.documentElement.setAttribute('data-season', 'christmas');
       } else {
-        localStorage.setItem('sheetquiz_theme', target);
-        if (colorSchemeMeta) colorSchemeMeta.content = target;
+        document.documentElement.removeAttribute('data-season');
       }
-    } catch (_) {}
-    syncControls();
-  });
-  christmasBtn.addEventListener('click', () => {
-    const isChristmas = document.documentElement.getAttribute('data-season') === 'christmas';
-    const next = isChristmas ? 'none' : 'christmas';
-    if (next === 'christmas') {
-      document.documentElement.setAttribute('data-season', 'christmas');
-    } else {
-      document.documentElement.removeAttribute('data-season');
-    }
-    try { localStorage.setItem('sheetquiz_season', next); } catch (_) {}
-    syncControls();
-  });
-  soundBtn.addEventListener('click', () => {
-    if (audio && typeof audio.setEnabled === 'function') {
-      audio.setEnabled(!audio.isEnabled());
-    }
-    syncControls();
-  });
+      try { localStorage.setItem('sheetquiz_season', next); } catch (_) {}
+      syncControls();
+    });
+  }
+  if (soundBtn) {
+    soundBtn.addEventListener('click', () => {
+      if (audio && typeof audio.setEnabled === 'function') {
+        audio.setEnabled(!audio.isEnabled());
+      }
+      syncControls();
+    });
+  }
 
   if (privacyOpenBtn && privacyDialog && typeof privacyDialog.showModal === 'function') {
     privacyOpenBtn.addEventListener('click', () => {
@@ -627,7 +705,7 @@ window.SheetQuiz = (() => {
     });
   }
   window.addEventListener('storage', (ev) => {
-    if (ev.key === 'sheetquiz_theme' || ev.key === 'sheetquiz_season') {
+    if (!ev || ev.key === null || ev.key === 'sheetquiz_theme' || ev.key === 'sheetquiz_season') {
       applyStoredTheme();
       applyStoredSeason();
       syncControls();
@@ -635,7 +713,9 @@ window.SheetQuiz = (() => {
   });
   window.addEventListener('sq:langchange', syncControls);
 
-  i18n.applyStaticTranslations();
+  if (i18n && typeof i18n.applyStaticTranslations === 'function') {
+    i18n.applyStaticTranslations();
+  }
   syncControls();
 
   function setVisible(el, visible) {
