@@ -515,6 +515,7 @@
         } catch (_) {
           return;
         }
+        if (!msg || typeof msg !== 'object') return;
         switch (msg.type) {
           case 'PONG':
             break;
@@ -549,7 +550,7 @@
           case 'TRANSCRIPT':
             if (!acceptingAudio || !activeAudioEpoch || activeAudioEpoch !== utteranceEpoch) return;
             if (msg.request_id != null && msg.request_id !== utteranceEpoch) return;
-            if (msg.text) {
+            if (typeof msg.text === 'string' && msg.text) {
               transcript = transcript ? `${transcript} ${msg.text}`.replace(/\s+/g, ' ').trim() : msg.text.trim();
               emitState();
             }
@@ -580,9 +581,10 @@
               emitVoiceFinished('completed', utteranceEpoch);
             }
             break;
-          case 'ERROR':
+          case 'ERROR': {
             clearTurnStartTimer();
-            if (triggerFallbackIfEligible(msg.error || 'Voice error')) {
+            const errText = typeof msg.error === 'string' && msg.error ? msg.error : 'Voice error';
+            if (triggerFallbackIfEligible(errText)) {
               return;
             }
             acceptingAudio = false;
@@ -591,10 +593,11 @@
             turnDone = true;
             flushAudioQueue();
             liveState = 'error';
-            lastError = msg.error || 'Voice error';
+            lastError = errText;
             emitState();
             emitVoiceFinished('error', utteranceEpoch);
             break;
+          }
         }
       });
 

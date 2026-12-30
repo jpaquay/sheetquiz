@@ -16,6 +16,7 @@ window.SheetQuiz = (() => {
 
   function esc(str) {
     return String(str ?? '')
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
@@ -52,7 +53,7 @@ window.SheetQuiz = (() => {
 
   function safeImageUrl(raw) {
     const cleaned = unwrapImageInput(raw);
-    if (!cleaned) return '';
+    if (!cleaned || /[\u0000-\u001f\u007f]/.test(cleaned)) return '';
     try {
       const u = new URL(cleaned, window.location.href);
       if (u.username || u.password) return '';
@@ -189,21 +190,28 @@ window.SheetQuiz = (() => {
   const PLAYER_SESSIONS_KEY = 'sheetquiz_player_sessions';
   const PLAYER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
+  function isSafeSessionKey(key) {
+    return Boolean(key) && key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+  }
+
   function readLocalPlayerSessions() {
+    const cleaned = Object.create(null);
     try {
       const raw = localStorage.getItem(PLAYER_SESSIONS_KEY);
-      const parsed = raw ? JSON.parse(raw) : {};
-      if (!parsed || typeof parsed !== 'object') return {};
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return cleaned;
       const now = Date.now();
-      const cleaned = {};
       for (const [code, entry] of Object.entries(parsed)) {
-        if (entry && entry.token && (!entry.savedAt || now - entry.savedAt < PLAYER_SESSION_TTL_MS)) {
+        if (!isSafeSessionKey(code) || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        if (typeof entry.token !== 'string' || !entry.token) continue;
+        const hasValidSavedAt = entry.savedAt == null || (typeof entry.savedAt === 'number' && Number.isFinite(entry.savedAt));
+        if (hasValidSavedAt && (entry.savedAt == null || now - entry.savedAt < PLAYER_SESSION_TTL_MS)) {
           cleaned[code] = entry;
         }
       }
       return cleaned;
     } catch (_) {
-      return {};
+      return cleaned;
     }
   }
 
@@ -211,12 +219,15 @@ window.SheetQuiz = (() => {
     try {
       sessionStorage.setItem('sheetquiz_session', JSON.stringify(data));
     } catch (_) {}
-    if (data && data.role === 'player' && data.room && data.token) {
-      try {
-        const all = readLocalPlayerSessions();
-        all[String(data.room).toUpperCase()] = { ...data, savedAt: Date.now() };
-        localStorage.setItem(PLAYER_SESSIONS_KEY, JSON.stringify(all));
-      } catch (_) {}
+    if (data && data.role === 'player' && data.room && typeof data.token === 'string' && data.token) {
+      const key = String(data.room).toUpperCase();
+      if (isSafeSessionKey(key)) {
+        try {
+          const all = readLocalPlayerSessions();
+          all[key] = { ...data, savedAt: Date.now() };
+          localStorage.setItem(PLAYER_SESSIONS_KEY, JSON.stringify(all));
+        } catch (_) {}
+      }
     }
   }
 
@@ -224,15 +235,16 @@ window.SheetQuiz = (() => {
     let sess = null;
     try {
       const raw = sessionStorage.getItem('sheetquiz_session');
-      sess = raw ? JSON.parse(raw) : null;
+      const parsed = raw ? JSON.parse(raw) : null;
+      sess = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
     } catch (_) {}
-    if (sess && (!roomCode || (sess.room && sess.room.toUpperCase() === String(roomCode).toUpperCase()))) {
+    if (sess && (!roomCode || (typeof sess.room === 'string' && sess.room.toUpperCase() === String(roomCode).toUpperCase()))) {
       return sess;
     }
     if (roomCode) {
       const all = readLocalPlayerSessions();
       const key = String(roomCode).toUpperCase();
-      if (all[key]) return all[key];
+      if (isSafeSessionKey(key) && Object.prototype.hasOwnProperty.call(all, key)) return all[key];
     }
     return sess;
   }
@@ -241,23 +253,29 @@ window.SheetQuiz = (() => {
     let prev = null;
     try {
       const raw = sessionStorage.getItem('sheetquiz_session');
-      prev = raw ? JSON.parse(raw) : null;
+      const parsed = raw ? JSON.parse(raw) : null;
+      prev = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
       sessionStorage.removeItem('sheetquiz_session');
     } catch (_) {}
     const targetRoom = roomCode || (prev && prev.role === 'player' ? prev.room : '');
     if (targetRoom) {
-      try {
-        const all = readLocalPlayerSessions();
-        delete all[String(targetRoom).toUpperCase()];
-        localStorage.setItem(PLAYER_SESSIONS_KEY, JSON.stringify(all));
-      } catch (_) {}
+      const key = String(targetRoom).toUpperCase();
+      if (isSafeSessionKey(key)) {
+        try {
+          const all = readLocalPlayerSessions();
+          delete all[key];
+          localStorage.setItem(PLAYER_SESSIONS_KEY, JSON.stringify(all));
+        } catch (_) {}
+      }
     }
   }
 
   function reconnectDelayWithJitter(currentDelay, maxDelay = 10000) {
-    const base = Math.max(250, currentDelay || 500);
-    const jittered = Math.round(base * (0.75 + Math.random() * 0.5));
-    const next = Math.min(maxDelay, Math.round(base * 2));
+    const cap = Number.isFinite(maxDelay) && maxDelay > 0 ? Math.max(250, maxDelay) : 10000;
+    const raw = Number(currentDelay);
+    const base = Number.isFinite(raw) && raw > 0 ? Math.min(cap, Math.max(250, raw)) : Math.min(cap, 500);
+    const jittered = Math.min(cap, Math.round(base * (0.75 + Math.random() * 0.5)));
+    const next = Math.min(cap, Math.round(base * 2));
     return { waitMs: jittered, nextDelay: next };
   }
 
@@ -350,7 +368,7 @@ window.SheetQuiz = (() => {
   }
 
   function trapFocusInContainer(e, containerEl) {
-    if (e.key !== 'Tab' || !containerEl) return;
+    if (!e || e.key !== 'Tab' || !containerEl) return;
     const focusables = Array.from(
       containerEl.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')
     ).filter((el) => !el.classList.contains('hidden') && el.offsetParent !== null);
@@ -360,13 +378,14 @@ window.SheetQuiz = (() => {
     const active = document.activeElement;
     if (!focusables.includes(active)) {
       e.preventDefault();
-      (e.shiftKey ? last : first).focus();
+      const target = e.shiftKey ? last : first;
+      if (typeof target.focus === 'function') target.focus();
     } else if (e.shiftKey && active === first) {
       e.preventDefault();
-      last.focus();
+      if (typeof last.focus === 'function') last.focus();
     } else if (!e.shiftKey && active === last) {
       e.preventDefault();
-      first.focus();
+      if (typeof first.focus === 'function') first.focus();
     }
   }
 

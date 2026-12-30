@@ -160,6 +160,7 @@
       } catch (_) {
         return;
       }
+      if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'KICKED') {
         isKicked = true;
         cancelAnimationFrame(timerRaf);

@@ -121,11 +121,20 @@ func isNonRetryableGeminiError(err error) bool {
 }
 
 func defaultSleep(ctx context.Context, d time.Duration) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if d <= 0 {
-		return ctx.Err()
+		return nil
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
+	if ctx == nil {
+		<-t.C
+		return nil
+	}
 	select {
 	case <-t.C:
 		return nil
@@ -134,16 +143,21 @@ func defaultSleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func isValidState(s BridgeState) bool {
+	_, ok := validStateTransitions[s]
+	return ok
+}
+
 func isValidTransition(from, to BridgeState) bool {
 	if from == StateClosed {
 		return false
 	}
+	allowed, ok := validStateTransitions[from]
+	if !ok || !isValidState(to) {
+		return false
+	}
 	if from == to {
 		return true
-	}
-	allowed, ok := validStateTransitions[from]
-	if !ok {
-		return false
 	}
 	return allowed[to]
 }
