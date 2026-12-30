@@ -81,21 +81,23 @@ var validStateTransitions = map[BridgeState]map[BridgeState]bool{
 
 // BridgeMetrics is a read-only snapshot of bridge state and deterministic counters.
 type BridgeMetrics struct {
-	State              BridgeState   `json:"state"`
-	Epoch              uint64        `json:"epoch"`
-	DroppedAudioFrames uint64        `json:"dropped_audio_frames"`
-	EvictedAudioFrames uint64        `json:"evicted_audio_frames"`
-	DrainedAudioFrames uint64        `json:"drained_audio_frames"`
-	StaleFramesDropped uint64        `json:"stale_frames_dropped"`
-	InterruptCount     uint64        `json:"interrupt_count"`
-	ReconnectAttempts  uint64        `json:"reconnect_attempts"`
-	ReconnectSuccesses uint64        `json:"reconnect_successes"`
-	ReconnectFailures  uint64        `json:"reconnect_failures"`
-	TransitionCount    uint64        `json:"transition_count"`
-	InvalidTransitions uint64        `json:"invalid_transitions"`
-	LastInterruptFlush time.Duration `json:"last_interrupt_flush"`
-	LastError          string        `json:"last_error,omitempty"`
-	Closed             bool          `json:"closed"`
+	State                BridgeState   `json:"state"`
+	Epoch                uint64        `json:"epoch"`
+	DroppedAudioFrames   uint64        `json:"dropped_audio_frames"`
+	EvictedAudioFrames   uint64        `json:"evicted_audio_frames"`
+	DrainedAudioFrames   uint64        `json:"drained_audio_frames"`
+	StaleFramesDropped   uint64        `json:"stale_frames_dropped"`
+	OversizedAudioFrames uint64        `json:"oversized_audio_frames"`
+	MalformedAudioFrames uint64        `json:"malformed_audio_frames"`
+	InterruptCount       uint64        `json:"interrupt_count"`
+	ReconnectAttempts    uint64        `json:"reconnect_attempts"`
+	ReconnectSuccesses   uint64        `json:"reconnect_successes"`
+	ReconnectFailures    uint64        `json:"reconnect_failures"`
+	TransitionCount      uint64        `json:"transition_count"`
+	InvalidTransitions   uint64        `json:"invalid_transitions"`
+	LastInterruptFlush   time.Duration `json:"last_interrupt_flush"`
+	LastError            string        `json:"last_error,omitempty"`
+	Closed               bool          `json:"closed"`
 }
 
 // StateTransition records a single state change for deterministic test inspection.
