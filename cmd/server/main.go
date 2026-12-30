@@ -680,7 +680,7 @@ func newHostProxyHandlerWithTransport(target *url.URL, iap *auth.IAPVerifier, pr
 			}
 			for k := range pr.Out.Header {
 				if strings.HasPrefix(strings.ToLower(k), "x-sheetquiz-") {
-					pr.Out.Header.Del(k)
+					delete(pr.Out.Header, k)
 				}
 			}
 			if rawJWT := strings.TrimSpace(pr.In.Header.Get(auth.IAPAssertionHeader)); rawJWT != "" && len(proxySecret) > 0 {
@@ -693,7 +693,7 @@ func newHostProxyHandlerWithTransport(target *url.URL, iap *auth.IAPVerifier, pr
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for k := range r.Header {
 			if strings.HasPrefix(strings.ToLower(k), "x-sheetquiz-") {
-				r.Header.Del(k)
+				delete(r.Header, k)
 			}
 		}
 		if iap != nil && iap.Required() {
@@ -783,7 +783,23 @@ func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker p
 	}
 }
 
-const maxCreateRoomBodyBytes = sheets.MaxCSVBytes + (256 << 10)
+const (
+	maxCreateRoomBodyBytes  = sheets.MaxCSVBytes + (256 << 10)
+	maxSheetURLLen          = 2048
+	maxGoogleAccessTokenLen = 4096
+	maxLangLen              = 32
+	handlerReadBodyTimeout  = 15 * time.Second
+	sheetFetchTimeout       = 25 * time.Second
+)
+
+func hasUnsafeHeaderValueChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
 
 type createRoomRequest struct {
 	SheetURL          string `json:"sheet_url"`
@@ -961,7 +977,13 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 		}
 
 		rc := http.NewResponseController(w)
-		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+		_ = rc.SetReadDeadline(time.Now().Add(handlerReadBodyTimeout))
+		readDeadlineActive := true
+		defer func() {
+			if readDeadlineActive {
+				_ = rc.SetReadDeadline(time.Time{})
+			}
+		}()
 
 		var req createRoomRequest
 		if mediaType == "multipart/form-data" {
@@ -986,6 +1008,19 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 			}
 		}
 		_ = rc.SetReadDeadline(time.Time{})
+		readDeadlineActive = false
+
+		if len(strings.TrimSpace(req.Lang)) > maxLangLen {
+			req.Lang = ""
+		}
+		if len(strings.TrimSpace(req.SheetURL)) > maxSheetURLLen {
+			writeError(w, http.StatusBadRequest, "sheet_url exceeds maximum length")
+			return
+		}
+		if pickerTok := strings.TrimSpace(req.GoogleAccessToken); pickerTok != "" && (len(pickerTok) > maxGoogleAccessTokenLen || hasUnsafeHeaderValueChar(pickerTok)) {
+			writeError(w, http.StatusUnauthorized, "google_picker_token_expired")
+			return
+		}
 
 		var (
 			spec *sheets.QuizSpec
@@ -1016,15 +1051,17 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 				writeError(w, http.StatusBadRequest, "sheet_url or questions_csv is required")
 				return
 			}
+			sheetCtx, cancelSheet := context.WithTimeout(r.Context(), sheetFetchTimeout)
+			defer cancelSheet()
 			if pickerTok := strings.TrimSpace(req.GoogleAccessToken); pickerTok != "" {
-				spec, err = sheets.LoadFromURLWithOAuth(r.Context(), req.SheetURL, pickerTok)
+				spec, err = sheets.LoadFromURLWithOAuth(sheetCtx, req.SheetURL, pickerTok)
 				if errors.Is(err, sheets.ErrOAuthTokenExpired) {
 					writeError(w, http.StatusUnauthorized, "google_picker_token_expired")
 					return
 				}
 			} else if googleOAuth != nil {
 				if oauthSess, ok := googleOAuth.ReadSession(r); ok {
-					spec, err = sheets.LoadFromURLWithOAuth(r.Context(), req.SheetURL, oauthSess.AccessToken)
+					spec, err = sheets.LoadFromURLWithOAuth(sheetCtx, req.SheetURL, oauthSess.AccessToken)
 					if errors.Is(err, sheets.ErrOAuthTokenExpired) {
 						googleOAuth.ClearSession(w, r)
 						writeError(w, http.StatusUnauthorized, "google_oauth_expired")
@@ -1033,7 +1070,7 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 				}
 			}
 			if spec == nil && err == nil {
-				spec, err = sheets.LoadFromURL(r.Context(), req.SheetURL)
+				spec, err = sheets.LoadFromURL(sheetCtx, req.SheetURL)
 				if errors.Is(err, sheets.ErrPublicSheetAuthGate) {
 					switch {
 					case picker.Enabled() && googleOAuth != nil && googleOAuth.Configured():
@@ -1303,7 +1340,13 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 		}
 
 		rc := http.NewResponseController(w)
-		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+		_ = rc.SetReadDeadline(time.Now().Add(handlerReadBodyTimeout))
+		readDeadlineActive := true
+		defer func() {
+			if readDeadlineActive {
+				_ = rc.SetReadDeadline(time.Time{})
+			}
+		}()
 		var req struct {
 			Name string `json:"name"`
 		}
@@ -1317,6 +1360,7 @@ func handleJoinRoom(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 			return
 		}
 		_ = rc.SetReadDeadline(time.Time{})
+		readDeadlineActive = false
 
 		var cookiePlayerID string
 		if c, err := r.Cookie(auth.PlayerCookieName); err == nil {
@@ -2167,6 +2211,12 @@ func newIPRateLimiter(burst int, window time.Duration) *ipRateLimiter {
 }
 
 func newIPRateLimiterWithCap(burst int, window time.Duration, maxBuckets int) *ipRateLimiter {
+	if burst <= 0 {
+		burst = 1
+	}
+	if window <= 0 {
+		window = time.Minute
+	}
 	if maxBuckets <= 0 {
 		maxBuckets = defaultMaxRateLimitBuckets
 	}

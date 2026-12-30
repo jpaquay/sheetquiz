@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,11 @@ func TestSanitizePrefixEncodedTraversalAndControls(t *testing.T) {
 		"/quiz/%5cadmin",
 		"/quiz/%5Cadmin",
 		"/quiz/%00",
+		"/quiz/%0a",
+		"/quiz/%0D",
+		"/quiz/%252e%252e/admin",
+		"/quiz/./admin",
+		"/quiz/.",
 		"/quiz\r\nX-Injected: 1",
 		"/quiz?a=b",
 		"/quiz#frag",
@@ -131,5 +137,91 @@ func TestHandlerConcurrentLRUEvictionAndConditionalRace(t *testing.T) {
 	close(errCh)
 	for e := range errCh {
 		t.Fatal(e)
+	}
+}
+
+func TestQRBoundsNilHubByteBudgetAndIfNoneMatchRace(t *testing.T) {
+	// 1. Nil hub returns 503 instead of panicking.
+	nilRec := httptest.NewRecorder()
+	Handler(nil, "https://quiz.example.com").ServeHTTP(nilRec, httptest.NewRequest(http.MethodGet, "/api/rooms/ABC123/qr", nil))
+	if nilRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil hub status = %d, want 503", nilRec.Code)
+	}
+
+	// 2. sanitizePublicBaseURL rejects traversal, encoded CRLF, and double encoding.
+	for _, bad := range []string{
+		"https://quiz.example.com/a/../b",
+		"https://quiz.example.com/a/%2e%2e/b",
+		"https://quiz.example.com/a/%0d%0ab",
+		"https://quiz.example.com/a/%252eb",
+		"https://quiz.example.com:notaport",
+	} {
+		if got := sanitizePublicBaseURL(bad); got != "" {
+			t.Fatalf("sanitizePublicBaseURL(%q) = %q, want empty", bad, got)
+		}
+	}
+
+	// 3. ifNoneMatchMatches rejects empty etag, oversized headers, and caps tag count.
+	etag := `"abc123"`
+	if ifNoneMatchMatches(`"abc123"`, "") {
+		t.Fatal("empty etag must never match")
+	}
+	if ifNoneMatchMatches(`"`+strings.Repeat("a", maxIfNoneMatchLen)+`"`, etag) {
+		t.Fatal("oversized If-None-Match header must not match")
+	}
+	manyTags := strings.Repeat(`"x",`, maxIfNoneMatchTags) + etag
+	if ifNoneMatchMatches(manyTags, etag) {
+		t.Fatal("If-None-Match tag past maxIfNoneMatchTags must not be scanned")
+	}
+	exactLimit := strings.Repeat(`"x",`, maxIfNoneMatchTags-1) + etag
+	if !ifNoneMatchMatches(exactLimit, etag) {
+		t.Fatal("If-None-Match tag at maxIfNoneMatchTags boundary should match")
+	}
+
+	// 4. pngLRUCache byte-budget eviction and Content-Length consistency under -race.
+	bc := newPNGLRUCacheWithByteLimit(16, 10)
+	bc.put("too-big", make([]byte, 11))
+	if _, ok := bc.get("too-big"); ok {
+		t.Fatal("entry exceeding byte limit must not be cached")
+	}
+	bc.put("empty", nil)
+	if _, ok := bc.get("empty"); ok {
+		t.Fatal("empty entry must not be cached")
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				k := fmt.Sprintf("k-%d-%d", id, i%5)
+				bc.put(k, []byte{1, 2, 3, 4})
+				_, _ = bc.get(k)
+			}
+		}(g)
+	}
+	wg.Wait()
+	bc.mu.Lock()
+	if bc.curBytes > bc.maxBytes || len(bc.entries) > bc.maxSize {
+		t.Fatalf("cache budget violated: curBytes=%d maxBytes=%d entries=%d maxSize=%d", bc.curBytes, bc.maxBytes, len(bc.entries), bc.maxSize)
+	}
+	bc.mu.Unlock()
+
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	h := Handler(hub, "https://quiz.example.com")
+	req := httptest.NewRequest(http.MethodGet, "/api/rooms/"+room.Code+"/qr", nil)
+	req.SetPathValue("code", room.Code)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET qr status = %d, want 200", rec.Code)
+	}
+	if wantCL := strconv.Itoa(rec.Body.Len()); rec.Header().Get("Content-Length") != wantCL {
+		t.Fatalf("Content-Length = %q, want %q", rec.Header().Get("Content-Length"), wantCL)
 	}
 }
