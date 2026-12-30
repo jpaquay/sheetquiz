@@ -987,16 +987,41 @@ func (b *upstreamBridge) sendAudioFrameForEpoch(frame outFrame, frameEpoch uint6
 
 // sendControlFrame delivers critical control frames without dropping when audioCh is full.
 func (b *upstreamBridge) sendControlFrame(frame outFrame) {
+	b.sendControlFrameForEpoch(frame, 0)
+}
+
+// sendControlFrameForEpoch delivers a control frame scoped to frameEpoch (0 means unscoped).
+// The fast path executes the epoch check and non-blocking enqueue atomically under b.mu so a
+// superseded epoch cannot emit stale control frames after Stop()/Speak() returns.
+func (b *upstreamBridge) sendControlFrameForEpoch(frame outFrame, frameEpoch uint64) bool {
 	b.mu.Lock()
-	closed := b.closed
-	b.mu.Unlock()
-	if closed {
-		return
+	if b.closed {
+		b.mu.Unlock()
+		return false
+	}
+	if frameEpoch != 0 && frameEpoch != b.epoch {
+		b.staleFramesDropped.Add(1)
+		b.mu.Unlock()
+		return false
+	}
+	if b.ctrlCh == nil {
+		b.mu.Unlock()
+		return false
 	}
 	select {
 	case b.ctrlCh <- frame:
+		b.mu.Unlock()
+		return true
+	default:
+	}
+	b.mu.Unlock()
+	select {
+	case b.ctrlCh <- frame:
+		return true
 	case <-b.doneCh:
+		return false
 	case <-b.writerDone:
+		return false
 	}
 }
 
@@ -1013,11 +1038,15 @@ func (b *upstreamBridge) sendJSONForEpoch(v any, frameEpoch uint64) {
 }
 
 func (b *upstreamBridge) sendControlJSON(v any) {
+	b.sendControlJSONForEpoch(v, 0)
+}
+
+func (b *upstreamBridge) sendControlJSONForEpoch(v any, frameEpoch uint64) bool {
 	data, err := json.Marshal(v)
 	if err != nil {
-		return
+		return false
 	}
-	b.sendControlFrame(outFrame{msgType: websocket.MessageText, data: data})
+	return b.sendControlFrameForEpoch(outFrame{msgType: websocket.MessageText, data: data}, frameEpoch)
 }
 
 func (b *upstreamBridge) sendBinary(pcm []byte) {
@@ -1057,18 +1086,26 @@ func (b *upstreamBridge) sendBinaryForEpoch(pcm []byte, frameEpoch uint64) {
 }
 
 func (b *upstreamBridge) sendStatus(state, detail string) {
-	b.sendControlJSON(map[string]string{
+	b.sendStatusForEpoch(state, detail, 0)
+}
+
+func (b *upstreamBridge) sendStatusForEpoch(state, detail string, frameEpoch uint64) bool {
+	return b.sendControlJSONForEpoch(map[string]string{
 		"type":   "STATUS",
 		"state":  state,
 		"detail": detail,
-	})
+	}, frameEpoch)
 }
 
 func (b *upstreamBridge) sendError(msg string) {
-	b.sendControlJSON(map[string]string{
+	b.sendErrorForEpoch(msg, 0)
+}
+
+func (b *upstreamBridge) sendErrorForEpoch(msg string, frameEpoch uint64) bool {
+	return b.sendControlJSONForEpoch(map[string]string{
 		"type":  "ERROR",
 		"error": msg,
-	})
+	}, frameEpoch)
 }
 
 func (b *upstreamBridge) Stop() {
@@ -1237,6 +1274,8 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 			b.transitionLocked(StateInterrupted)
 		}
 		b.drainAudioQueueLocked()
+	} else if staleConn != nil {
+		b.drainAudioQueueLocked()
 	}
 	resumeHandle := b.resumeHandle
 	if resumeHandle != "" {
@@ -1268,9 +1307,9 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	}
 
 	if resumeHandle != "" {
-		b.sendStatus("resuming", "")
+		b.sendStatusForEpoch("resuming", "", startEpoch)
 	} else {
-		b.sendStatus("connecting", "")
+		b.sendStatusForEpoch("connecting", "", startEpoch)
 	}
 	newConn, err := b.dialAndSetupWithRetry(dialCtx, lang, voice, resumeHandle, startEpoch)
 	if err != nil {
@@ -1312,6 +1351,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 			b.conn = nil
 			b.epoch++
 			b.turnActive = false
+			b.turnsOnConn = 0
 			b.lastError = err.Error()
 			b.transitionLocked(StateError)
 		}
@@ -1373,7 +1413,7 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 		}
 
 		b.reconnectAttempts.Add(1)
-		b.sendStatus("reconnecting", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries))
+		b.sendStatusForEpoch("reconnecting", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries), startEpoch)
 
 		delay := b.reconnectBackoff(retry)
 		if sleepErr := b.sleepFn(ctx, delay); sleepErr != nil {
@@ -1398,7 +1438,7 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 			return nil, context.Canceled
 		}
 		if resumeHandle != "" {
-			b.sendStatus("resuming", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries))
+			b.sendStatusForEpoch("resuming", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries), startEpoch)
 		}
 
 		conn, err = b.dialAndSetup(ctx, lang, voice, resumeHandle)
@@ -1615,6 +1655,8 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				_ = conn.Close(websocket.StatusNormalClosure, "idle timeout")
+			} else {
+				_ = conn.CloseNow()
 			}
 			b.mu.Lock()
 			isCurrent := b.conn == conn && b.epoch == epoch
@@ -1625,7 +1667,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 			}
 			b.mu.Unlock()
 			if isCurrent {
-				b.sendStatus("idle", "")
+				b.sendStatusForEpoch("idle", "", epoch)
 			}
 			return
 		}
@@ -1659,7 +1701,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 				b.staleFramesDropped.Add(1)
 				return
 			}
-			b.sendError(formattedErr)
+			b.sendErrorForEpoch(formattedErr, epoch)
 			continue
 		}
 
@@ -1682,7 +1724,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 				b.staleFramesDropped.Add(1)
 				return
 			}
-			b.sendStatus("reconnecting", msg.GoAway.TimeLeft)
+			b.sendStatusForEpoch("reconnecting", msg.GoAway.TimeLeft, epoch)
 		}
 
 		if sc := msg.ServerContent; sc != nil {
@@ -1693,7 +1735,9 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 					wasActive := b.turnActive
 					b.turnActive = false
 					b.interruptCount.Add(1)
-					b.transitionLocked(StateInterrupted)
+					if b.state != StateError {
+						b.transitionLocked(StateInterrupted)
+					}
 					if wasActive {
 						b.drainAudioQueueLocked()
 					}
@@ -1705,9 +1749,9 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 					b.staleFramesDropped.Add(1)
 					return
 				}
-				b.sendControlJSON(map[string]string{"type": "INTERRUPTED"})
+				b.sendControlJSONForEpoch(map[string]string{"type": "INTERRUPTED"}, epoch)
 				if sc.TurnComplete {
-					b.sendControlJSON(map[string]string{"type": "TURN_COMPLETE"})
+					b.sendControlJSONForEpoch(map[string]string{"type": "TURN_COMPLETE"}, epoch)
 				}
 				continue
 			}
@@ -1754,7 +1798,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 					b.staleFramesDropped.Add(1)
 					return
 				}
-				b.sendControlJSON(map[string]string{"type": "TURN_COMPLETE"})
+				b.sendControlJSONForEpoch(map[string]string{"type": "TURN_COMPLETE"}, epoch)
 			}
 		}
 	}

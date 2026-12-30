@@ -54,6 +54,8 @@ var (
 	maxMetaCSVRows      = 100
 	maxQuestionsCSVRows = 2000
 	maxCSVColumns       = 256
+	maxFloatInputBytes  = 128
+	maxErrValueRunes    = 64
 )
 
 // QuizSpec represents a validated, immutable quiz loaded from Google Sheets or demo data.
@@ -98,7 +100,7 @@ func NormalizeQuizLang(raw string) (string, error) {
 	if v == "en" || strings.HasPrefix(v, "en-") || strings.HasPrefix(v, "en_") || v == "english" || v == "anglais" {
 		return "en", nil
 	}
-	return "", fmt.Errorf("Meta lang %q must be 'fr' or 'en'", raw)
+	return "", fmt.Errorf("Meta lang %q must be 'fr' or 'en'", truncateForErr(raw, maxErrValueRunes))
 }
 
 func parsePracticeFlag(raw string) (bool, error) {
@@ -109,7 +111,7 @@ func parsePracticeFlag(raw string) (bool, error) {
 	case "true", "1", "yes", "oui", "y", "o", "vrai", "waar", "ja":
 		return true, nil
 	default:
-		return false, fmt.Errorf("invalid practice flag %q (expected true/false)", raw)
+		return false, fmt.Errorf("invalid practice flag %q (expected true/false)", truncateForErr(raw, maxErrValueRunes))
 	}
 }
 
@@ -581,7 +583,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 		if rawTime := cell(row, headers, "default_time_sec"); rawTime != "" {
 			v, err := strconv.Atoi(rawTime)
 			if err != nil || v < 5 || v > 300 {
-				return nil, fmt.Errorf("Meta default_time_sec %q must be an integer between 5 and 300", rawTime)
+				return nil, fmt.Errorf("Meta default_time_sec %q must be an integer between 5 and 300", truncateForErr(rawTime, maxErrValueRunes))
 			}
 			spec.DefaultTimeSec = v
 		}
@@ -590,7 +592,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 				v = "speed"
 			}
 			if v != "standard" && v != "speed" {
-				return nil, fmt.Errorf("Meta scoring_mode %q must be 'speed' or 'standard'", v)
+				return nil, fmt.Errorf("Meta scoring_mode %q must be 'speed' or 'standard'", truncateForErr(v, maxErrValueRunes))
 			}
 			spec.ScoringMode = v
 		}
@@ -681,7 +683,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 		if rawTime := cell(row, qHeaders, "time_sec"); rawTime != "" {
 			v, err := strconv.Atoi(rawTime)
 			if err != nil || v < 5 || v > 300 {
-				return nil, fmt.Errorf("row %d: time_sec %q must be between 5 and 300", i+2, rawTime)
+				return nil, fmt.Errorf("row %d: time_sec %q must be between 5 and 300", i+2, truncateForErr(rawTime, maxErrValueRunes))
 			}
 			tSec = v
 		}
@@ -707,7 +709,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 		if rawMult := cell(row, qHeaders, "points_multiplier"); rawMult != "" {
 			v, err := ParseFlexibleFloat(rawMult)
 			if err != nil || v <= 0 || v > 10 {
-				return nil, fmt.Errorf("row %d: invalid points_multiplier %q (must be > 0 and <= 10)", i+2, rawMult)
+				return nil, fmt.Errorf("row %d: invalid points_multiplier %q (must be > 0 and <= 10)", i+2, truncateForErr(rawMult, maxErrValueRunes))
 			}
 			pointsMult = v
 		}
@@ -732,13 +734,13 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			if len(indexedOpts) < 2 {
 				return nil, fmt.Errorf("row %d: need at least 2 options", i+2)
 			}
-			rawOpt := cell(row, qHeaders, "correct_option")
+			rawOpt := sanitizeSheetText(cell(row, qHeaders, "correct_option"))
 			if rawOpt == "" {
-				rawOpt = cell(row, qHeaders, "correct_answer")
+				rawOpt = sanitizeSheetText(cell(row, qHeaders, "correct_answer"))
 			}
 			correctIdx := resolveMCQCorrectIndex(rawOpt, indexedOpts)
 			if correctIdx < 0 {
-				return nil, fmt.Errorf("row %d: invalid correct_option %q (expected A..D matching non-empty options)", i+2, rawOpt)
+				return nil, fmt.Errorf("row %d: invalid correct_option %q (expected A..D matching non-empty options)", i+2, truncateForErr(rawOpt, maxErrValueRunes))
 			}
 			spec.Questions = append(spec.Questions, QuestionSpec{
 				Index:            len(spec.Questions),
@@ -759,11 +761,14 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			if rawAns == "" {
 				rawAns = cell(row, qHeaders, "correct_option")
 			}
-			if rawAns == "" || strings.HasPrefix(strings.ToUpper(rawAns), "TODO") {
+			sanitizedRawAns := sanitizeSheetText(rawAns)
+			if sanitizedRawAns == "" || strings.HasPrefix(strings.ToUpper(sanitizedRawAns), "TODO") {
 				return nil, fmt.Errorf("row %d: open question missing correct_answer", i+2)
 			}
 			var accepted []string
-			for _, part := range strings.Split(rawAns, "|") {
+			rest := rawAns
+			for {
+				part, after, hasMore := strings.Cut(rest, "|")
 				trimmed := sanitizeSheetText(part)
 				if trimmed != "" {
 					if utf8.RuneCountInString(trimmed) > MaxAnswerRunes {
@@ -774,6 +779,10 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 					}
 					accepted = append(accepted, trimmed)
 				}
+				if !hasMore {
+					break
+				}
+				rest = after
 			}
 			if len(accepted) == 0 {
 				return nil, fmt.Errorf("row %d: open question missing correct_answer", i+2)
@@ -783,13 +792,16 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			if rawType == QuestionTypeNumber {
 				for _, ans := range accepted {
 					if _, err := ParseFlexibleFloat(ans); err != nil {
-						return nil, fmt.Errorf("row %d: number question correct_answer %q is not numeric", i+2, ans)
+						return nil, fmt.Errorf("row %d: number question correct_answer %q is not numeric", i+2, truncateForErr(ans, maxErrValueRunes))
 					}
 				}
 				if rawTol := cell(row, qHeaders, "tolerance"); rawTol != "" {
 					v, err := ParseFlexibleFloat(rawTol)
 					if err != nil || v < 0 {
-						return nil, fmt.Errorf("row %d: invalid tolerance %q", i+2, rawTol)
+						return nil, fmt.Errorf("row %d: invalid tolerance %q", i+2, truncateForErr(rawTol, maxErrValueRunes))
+					}
+					if v == 0 {
+						v = 0 // normalize -0.0
 					}
 					tol = v
 				}
@@ -812,7 +824,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			})
 
 		default:
-			return nil, fmt.Errorf("row %d: unsupported question type %q", i+2, rawType)
+			return nil, fmt.Errorf("row %d: unsupported question type %q", i+2, truncateForErr(rawType, maxErrValueRunes))
 		}
 	}
 
@@ -822,10 +834,27 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 	return spec, nil
 }
 
+func truncateForErr(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var count int
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx] + "…"
+		}
+		count++
+	}
+	return s
+}
+
 // ParseFlexibleFloat parses numbers supporting US/EU decimal and thousands separators
 // (e.g. "1,000" -> 1000, "1,234.56" -> 1234.56, "1.234,56" -> 1234.56, "3,14" -> 3.14).
 func ParseFlexibleFloat(raw string) (float64, error) {
 	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" || len(cleaned) > maxFloatInputBytes {
+		return 0, strconv.ErrSyntax
+	}
 	cleaned = strings.ReplaceAll(cleaned, " ", "")
 	cleaned = strings.ReplaceAll(cleaned, "\u00a0", "")
 	cleaned = strings.ReplaceAll(cleaned, "\u202f", "")
@@ -1181,7 +1210,7 @@ func fetchTabCSVBytes(ctx context.Context, client *http.Client, baseURL, sheetID
 	if len(prefix) > 512 {
 		prefix = prefix[:512]
 	}
-	trimmed := bytes.ToLower(bytes.TrimSpace(prefix))
+	trimmed := bytes.ToLower(bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(prefix), []byte("\xef\xbb\xbf"))))
 	if strings.Contains(ct, "text/html") || bytes.HasPrefix(trimmed, []byte("<!doctype html")) || bytes.HasPrefix(trimmed, []byte("<html")) {
 		return nil, ErrPublicSheetAuthGate
 	}
@@ -1476,6 +1505,11 @@ func validateHTTPSURL(raw string, requireHTTPS bool) error {
 	if len(trimmed) > MaxURLLength {
 		return fmt.Errorf("URL exceeds %d characters", MaxURLLength)
 	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || isUnsafeFormatRune(r) {
+			return errors.New("URL contains invalid control or format characters")
+		}
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.User != nil {
 		return errors.New("must be a valid URL without userinfo")
@@ -1512,7 +1546,7 @@ func indexHeaders(row []string) map[string]int {
 	}
 	m := make(map[string]int, limit)
 	for i := 0; i < limit; i++ {
-		clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(row[i]), "\ufeff"))
+		clean := strings.ToLower(sanitizeSheetText(row[i]))
 		if clean == "" {
 			continue
 		}
