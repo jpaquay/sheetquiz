@@ -21,6 +21,7 @@ const (
 
 const (
 	DefaultMaxReconnectAttempts = 3
+	MaxAllowedReconnectAttempts = 10
 	DefaultReconnectBaseBackoff = 150 * time.Millisecond
 	DefaultReconnectMaxBackoff  = 2 * time.Second
 	DefaultInterruptFlushSLA    = 150 * time.Millisecond
@@ -89,6 +90,7 @@ type BridgeMetrics struct {
 	StaleFramesDropped   uint64        `json:"stale_frames_dropped"`
 	OversizedAudioFrames uint64        `json:"oversized_audio_frames"`
 	MalformedAudioFrames uint64        `json:"malformed_audio_frames"`
+	MalformedJSONFrames  uint64        `json:"malformed_json_frames"`
 	InterruptCount       uint64        `json:"interrupt_count"`
 	ReconnectAttempts    uint64        `json:"reconnect_attempts"`
 	ReconnectSuccesses   uint64        `json:"reconnect_successes"`

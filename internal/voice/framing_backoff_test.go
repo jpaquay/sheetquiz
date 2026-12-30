@@ -16,6 +16,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jpaquay/sheetquiz/internal/auth"
+	"github.com/jpaquay/sheetquiz/internal/game"
+	"github.com/jpaquay/sheetquiz/internal/sheets"
 )
 
 func TestDecodeBoundedPCM16AndMaxChunkSize(t *testing.T) {
@@ -449,4 +452,252 @@ func TestDialAndSetupWithRetryNegativeMaxAttemptsAndNonRetryable(t *testing.T) {
 			t.Fatalf("unexpected metrics: %+v", m)
 		}
 	})
+}
+
+func TestDialAndSetupFastFailsOnMalformedAndBinaryFrames(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		// Alternating binary and malformed JSON frames exceeding maxInvalidSetupFrames.
+		for i := range maxInvalidSetupFrames + 2 {
+			if i%2 == 0 {
+				_ = conn.Write(r.Context(), websocket.MessageBinary, []byte{0x01, 0x02})
+			} else {
+				_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{not-json`))
+			}
+		}
+		// Keep socket open to prove fast-fail rather than waiting for 15s dial deadline.
+		for {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	writerDone := make(chan struct{})
+	defer close(writerDone)
+	b := newUpstreamBridge(Config{
+		APIKey:               "test-key",
+		Endpoint:             "ws" + strings.TrimPrefix(srv.URL, "http"),
+		MaxReconnectAttempts: -1,
+	}, make(chan outFrame, 16), make(chan outFrame, 8), writerDone)
+	defer b.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := b.Speak(ctx, "en", DefaultVoice, "malformed setup", 0, 1)
+	if err == nil || !strings.Contains(err.Error(), "too many non-text or malformed frames") {
+		t.Fatalf("expected malformed setup frame error, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("setup fast-fail took too long: %v", elapsed)
+	}
+	if got := b.Metrics().MalformedJSONFrames; got != maxInvalidSetupFrames {
+		t.Fatalf("MalformedJSONFrames = %d, want %d", got, maxInvalidSetupFrames)
+	}
+}
+
+func TestReadUpstreamLoopCountsMalformedJSONAndBinaryAndResetsCarry(t *testing.T) {
+	oddChunk := base64.StdEncoding.EncodeToString([]byte{0x11, 0x22, 0x33})
+	nextChunk := base64.StdEncoding.EncodeToString([]byte{0x44, 0x55})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close(websocket.StatusNormalClosure, "")
+		if _, _, err := c.Read(r.Context()); err != nil {
+			return
+		}
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{}}`))
+		if _, _, err := c.Read(r.Context()); err != nil {
+			return
+		}
+		// 1. Odd PCM chunk emits [0x11,0x22] and carries 0x33.
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"`+oddChunk+`"}}]}}}`))
+		// 2. Malformed JSON must increment MalformedJSONFrames and clear carry 0x33.
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"broken":`))
+		// 3. Valid chunk immediately after must NOT be shifted by 0x33.
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"`+nextChunk+`"}}]}}}`))
+		// 4. Unexpected binary frame must increment MalformedJSONFrames and not break loop.
+		_ = c.Write(r.Context(), websocket.MessageBinary, []byte{0xBE, 0xEF})
+		// 5. Turn completes cleanly.
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"serverContent":{"turnComplete":true}}`))
+		_ = c.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer srv.Close()
+
+	ctrlCh := make(chan outFrame, 32)
+	audioCh := make(chan outFrame, 32)
+	writerDone := make(chan struct{})
+	defer close(writerDone)
+	b := newUpstreamBridge(Config{
+		APIKey:              "test-key",
+		Endpoint:            "ws" + strings.TrimPrefix(srv.URL, "http"),
+		IdleUpstreamTimeout: 5 * time.Second,
+	}, ctrlCh, audioCh, writerDone)
+	defer b.Close()
+
+	if err := b.Speak(context.Background(), "en", DefaultVoice, "carry reset", 0, 1); err != nil {
+		t.Fatalf("Speak: %v", err)
+	}
+	b.wg.Wait()
+
+	var gotPCM []byte
+	for len(audioCh) > 0 {
+		gotPCM = append(gotPCM, (<-audioCh).data...)
+	}
+	wantPCM := []byte{0x11, 0x22, 0x44, 0x55}
+	if !bytes.Equal(gotPCM, wantPCM) {
+		t.Fatalf("got PCM = %x, want %x", gotPCM, wantPCM)
+	}
+	if m := b.Metrics(); m.MalformedJSONFrames != 2 {
+		t.Fatalf("MalformedJSONFrames = %d, want 2 (metrics=%+v)", m.MalformedJSONFrames, m)
+	}
+}
+
+func TestMaxReconnectAttemptsHardCap(t *testing.T) {
+	svc := NewService(Config{MaxReconnectAttempts: 9999})
+	defer svc.Close()
+	if svc.cfg.MaxReconnectAttempts != MaxAllowedReconnectAttempts {
+		t.Fatalf("NewService MaxReconnectAttempts = %d, want %d", svc.cfg.MaxReconnectAttempts, MaxAllowedReconnectAttempts)
+	}
+
+	var dials atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dials.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	writerDone := make(chan struct{})
+	defer close(writerDone)
+	b := newUpstreamBridge(Config{
+		APIKey:               "test-key",
+		Endpoint:             "ws" + strings.TrimPrefix(srv.URL, "http"),
+		MaxReconnectAttempts: 9999,
+		Sleep:                func(context.Context, time.Duration) error { return nil },
+	}, make(chan outFrame, 64), make(chan outFrame, 8), writerDone)
+	defer b.Close()
+
+	// Also verify dialAndSetupWithRetry enforces the cap even if struct field was mutated directly.
+	b.cfg.MaxReconnectAttempts = 500
+	if err := b.Speak(context.Background(), "en", DefaultVoice, "capped", 0, 1); err == nil {
+		t.Fatal("expected dial failure")
+	}
+	wantDials := int32(1 + MaxAllowedReconnectAttempts)
+	if dials.Load() != wantDials {
+		t.Fatalf("dials = %d, want %d", dials.Load(), wantDials)
+	}
+	if got := b.Metrics().ReconnectAttempts; got != uint64(MaxAllowedReconnectAttempts) {
+		t.Fatalf("ReconnectAttempts = %d, want %d", got, MaxAllowedReconnectAttempts)
+	}
+}
+
+func TestSendControlFrameForEpochSlowPathCancelledByEpochBump(t *testing.T) {
+	ctrlCh := make(chan outFrame, 1)
+	audioCh := make(chan outFrame, 4)
+	writerDone := make(chan struct{})
+	defer close(writerDone)
+
+	b := newUpstreamBridge(Config{}, ctrlCh, audioCh, writerDone)
+	defer b.Close()
+
+	// Saturate ctrlCh so the next epoch-scoped send enters the slow path.
+	ctrlCh <- outFrame{msgType: websocket.MessageText, data: []byte(`{"type":"FILL"}`)}
+
+	b.mu.Lock()
+	b.epoch = 5
+	b.mu.Unlock()
+
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- b.sendStatusForEpoch("speaking", "stale", 5)
+	}()
+
+	// Give the sender a moment to enter the slow-path select, then bump the epoch
+	// directly while keeping ctrlCh full so only <-epochCh can unblock it.
+	time.Sleep(15 * time.Millisecond)
+	b.mu.Lock()
+	b.bumpEpochLocked()
+	b.mu.Unlock()
+
+	select {
+	case ok := <-resCh:
+		if ok {
+			t.Fatal("expected epoch-superseded slow-path send to return false")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow-path send did not unblock after epoch bump")
+	}
+
+	if got := b.Metrics().StaleFramesDropped; got != 1 {
+		t.Fatalf("StaleFramesDropped = %d, want 1", got)
+	}
+
+	// Drain ctrlCh and verify the stale status frame was never enqueued.
+	for len(ctrlCh) > 0 {
+		raw := string((<-ctrlCh).data)
+		if strings.Contains(raw, `"stale"`) {
+			t.Fatalf("stale control frame leaked into ctrlCh: %s", raw)
+		}
+	}
+}
+
+func TestHandleWSIgnoresBinaryAndMalformedJSONFrames(t *testing.T) {
+	signer, err := auth.NewSigner("ws-frame-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	svc := NewService(Config{APIKey: "test-key"})
+	defer svc.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ws/voice", svc.HandleWS(hub, signer))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/voice?room=" + room.Code + "&token=" + signer.SignHost(room.Code)
+	c, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close(websocket.StatusNormalClosure, "")
+
+	if err := c.Write(ctx, websocket.MessageBinary, []byte{0x01, 0x02, 0x03}); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	if err := c.Write(ctx, websocket.MessageText, []byte(`{malformed`)); err != nil {
+		t.Fatalf("write malformed: %v", err)
+	}
+	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"PING"}`)); err != nil {
+		t.Fatalf("write PING: %v", err)
+	}
+
+	for {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("read waiting for PONG: %v", err)
+		}
+		if strings.Contains(string(data), `"PONG"`) {
+			return
+		}
+	}
 }
