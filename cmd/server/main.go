@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/jpaquay/sheetquiz/internal/auth"
@@ -214,7 +215,7 @@ func main() {
 		if err != nil || targetURL.Scheme == "" || targetURL.Host == "" {
 			log.Fatalf("invalid HOST_PROXY_TARGET %q", cfg.hostProxyTarget)
 		}
-		handler = buildHostProxyHandler(mux, targetURL, iapVerifier, signer.KeyMaterial(), buildContentSecurityPolicy(cfg.gaMeasurementID != "", cfg.picker.Enabled(), allowInsecureWS))
+		handler = buildHostProxyHandler(mux, targetURL, iapVerifier, signer.KeyMaterial(), buildContentSecurityPolicy(validGAMeasurementID(cfg.gaMeasurementID) != "", cfg.picker.Enabled(), allowInsecureWS))
 	} else {
 		googleOAuth, err := auth.NewGoogleOAuth(auth.GoogleOAuthConfig{
 			ClientID:      cfg.googleClientID,
@@ -1116,15 +1117,20 @@ func sanitizeCSVCell(s string) string {
 		return s
 	}
 	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r', '\n', '\v', '\f':
+	case '=', '+', '-', '@', '|', '\t', '\r', '\n', '\v', '\f':
 		return "'" + s
 	}
 	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r)
+		if r == '\t' || r == '\r' || r == '\n' || r == '\v' || r == '\f' {
+			return false
+		}
+		return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.IsControl(r)
 	})
 	if trimmed != "" {
-		switch trimmed[0] {
-		case '=', '+', '-', '@', '\t', '\r', '\n':
+		r, _ := utf8.DecodeRuneInString(trimmed)
+		switch r {
+		case '=', '+', '-', '@', '|', '\t', '\r', '\n', '\v', '\f',
+			'\uff1d', '\uff0b', '\uff0d', '\uff20':
 			return "'" + s
 		}
 	}
@@ -1132,8 +1138,9 @@ func sanitizeCSVCell(s string) string {
 }
 
 func sanitizeFilenameCode(code string) string {
+	const maxFilenameCodeLen = 32
 	var b strings.Builder
-	for i := 0; i < len(code); i++ {
+	for i := 0; i < len(code) && b.Len() < maxFilenameCodeLen; i++ {
 		ch := code[i]
 		if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
 			b.WriteByte(ch)
@@ -1776,14 +1783,23 @@ type securityHeadersResponseWriter struct {
 
 func setHeaderOnce(h http.Header, key, fallback string) {
 	vals := h.Values(key)
-	if len(vals) == 0 {
+	var chosen string
+	for i := len(vals) - 1; i >= 0; i-- {
+		if v := strings.TrimSpace(vals[i]); v != "" {
+			chosen = v
+			break
+		}
+	}
+	if chosen == "" {
 		if fallback != "" {
 			h.Set(key, fallback)
+		} else if len(vals) > 0 {
+			h.Del(key)
 		}
 		return
 	}
-	if len(vals) > 1 {
-		h.Set(key, vals[len(vals)-1])
+	if len(vals) != 1 || vals[0] != chosen {
+		h.Set(key, chosen)
 	}
 }
 
@@ -1844,11 +1860,30 @@ func securityHeadersMiddleware(csp string, next http.Handler) http.Handler {
 	})
 }
 
+func headerContainsToken(vals []string, want string) bool {
+	for _, v := range vals {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isWebSocketRequest(r *http.Request) bool {
-	if r.URL.Path == "/ws" || r.URL.Path == "/ws/voice" {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	if r.URL.Path != "/ws" && r.URL.Path != "/ws/voice" {
+		return false
+	}
+	if r.Method == http.MethodConnect && strings.EqualFold(strings.TrimSpace(r.Proto), "websocket") {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
+	return r.Method == http.MethodGet &&
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") &&
+		headerContainsToken(r.Header.Values("Connection"), "upgrade")
 }
 
 func cacheControlMiddleware(next http.Handler) http.Handler {

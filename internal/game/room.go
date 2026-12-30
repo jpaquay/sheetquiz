@@ -1848,16 +1848,24 @@ func (r *Room) computeQuestionStats(qIdx int) *QuestionStats {
 }
 
 func (r *Room) computePodiumStats() *PodiumStats {
-	scoredPlayed := 0
+	scoredOrder := make([]int, 0, len(r.CompletedOrder))
+	seen := make(map[int]struct{}, len(r.CompletedOrder))
 	for _, qIdx := range r.CompletedOrder {
+		if qIdx < 0 || qIdx >= len(r.Quiz.Questions) {
+			continue
+		}
+		if _, dup := seen[qIdx]; dup {
+			continue
+		}
+		seen[qIdx] = struct{}{}
 		if !r.isQuestionPractice(qIdx) {
-			scoredPlayed++
+			scoredOrder = append(scoredOrder, qIdx)
 		}
 	}
 	stats := &PodiumStats{
-		TotalQuestionsPlayed: scoredPlayed,
+		TotalQuestionsPlayed: len(scoredOrder),
 	}
-	if scoredPlayed == 0 || len(r.Players) == 0 {
+	if len(scoredOrder) == 0 || len(r.Players) == 0 {
 		return stats
 	}
 
@@ -1875,10 +1883,7 @@ func (r *Room) computePodiumStats() *PodiumStats {
 		var curStreak int
 		var maxStreak int
 
-		for _, qIdx := range r.CompletedOrder {
-			if r.isQuestionPractice(qIdx) {
-				continue
-			}
+		for _, qIdx := range scoredOrder {
 			ans, ok := p.Answers[qIdx]
 			if !ok {
 				curStreak = 0
