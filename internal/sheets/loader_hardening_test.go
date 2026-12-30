@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -181,5 +182,84 @@ func TestFetchTabCSVBytesDetectsBOMPrefixedHTMLAuthGate(t *testing.T) {
 	_, err := fetchTabCSVBytes(context.Background(), srv.Client(), srv.URL, "sheet-id", "Meta")
 	if err != ErrPublicSheetAuthGate {
 		t.Fatalf("expected ErrPublicSheetAuthGate for BOM-prefixed HTML, got %v", err)
+	}
+}
+
+func TestLoaderHardenedBoundsNilAndConcurrentRace(t *testing.T) {
+	// ExtractSheetID rejects oversized inputs, oversized IDs, and control/format runes.
+	longID := strings.Repeat("a", maxSheetIDLen+1)
+	for _, bad := range []string{
+		strings.Repeat("a", MaxURLLength+1),
+		"https://docs.google.com/spreadsheets/d/" + longID + "/edit",
+		longID,
+		"https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms\u200b/edit",
+		"1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms\x00",
+	} {
+		if got, err := ExtractSheetID(bad); err == nil {
+			t.Fatalf("ExtractSheetID(%q) succeeded with %q, expected error", truncateForErr(bad, 40), got)
+		}
+	}
+
+	// readBounded and ParseCSV fail closed on nil reader or negative limit without panicking.
+	if _, err := readBounded(nil, MaxCSVBytes); err == nil {
+		t.Fatal("expected error for nil reader")
+	}
+	if _, err := readBounded(strings.NewReader("ok"), -1); err == nil {
+		t.Fatal("expected error for negative read limit")
+	}
+	if _, err := ParseCSV("nil-meta", nil, strings.NewReader("question,correct_answer\nQ?,A\n")); err == nil {
+		t.Fatal("expected error for nil metaCSV reader")
+	}
+	if _, err := ParseCSV("nil-q", strings.NewReader(""), nil); err == nil {
+		t.Fatal("expected error for nil questionsCSV reader")
+	}
+
+	// ParseFlexibleFloat rejects Go-only underscore separators and hex floats while preserving scientific notation.
+	for _, bad := range []string{"1_000", "0x1p2", "0X1.0p0", "1e9999"} {
+		if v, err := ParseFlexibleFloat(bad); err == nil {
+			t.Fatalf("ParseFlexibleFloat(%q) = %v, expected error", bad, v)
+		}
+	}
+	for _, tc := range []struct {
+		in   string
+		want float64
+	}{
+		{"1e6", 1e6},
+		{"1.5e-2", 0.015},
+	} {
+		got, err := ParseFlexibleFloat(tc.in)
+		if err != nil || math.Abs(got-tc.want) > 1e-12 {
+			t.Fatalf("ParseFlexibleFloat(%q) = (%v, %v), want (%v, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	// Concurrent ParseCSV / ExtractSheetID / NormalizeImageURL stress under -race.
+	metaCSV := "title,default_time_sec,scoring_mode,lang\nRace Quiz,20,speed,en\n"
+	qCSV := "type,question,option_a,option_b,correct_option\nmcq,Q?,A,B,A\n"
+	sheetURL := "https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit"
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				id, err := ExtractSheetID(sheetURL)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := ParseCSV(id, strings.NewReader(metaCSV), strings.NewReader(qCSV)); err != nil {
+					errCh <- err
+					return
+				}
+				_ = NormalizeImageURL("gs://bucket/path/img.png")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent sheets helper failed: %v", err)
 	}
 }

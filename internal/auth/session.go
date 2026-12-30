@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -75,52 +76,99 @@ func NewSigner(secret string) (*Signer, error) {
 
 // SignHost generates a host session token scoped to roomCode with an expiration claim.
 func (s *Signer) SignHost(roomCode string) string {
+	if s == nil {
+		return ""
+	}
 	return s.SignHostWithTTL(roomCode, s.ttl)
 }
 
 // SignHostWithTTL generates a host session token scoped to roomCode that expires after ttl.
 func (s *Signer) SignHostWithTTL(roomCode string, ttl time.Duration) string {
+	if s == nil || len(s.sessionKey) == 0 {
+		return ""
+	}
 	cleanRoom := strings.ToUpper(strings.TrimSpace(roomCode))
-	if cleanRoom == "" || strings.Contains(cleanRoom, "|") {
+	if cleanRoom == "" || hasInvalidTokenChars(cleanRoom) {
 		return ""
 	}
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
-	exp := s.now().UTC().Add(ttl).Unix()
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	exp := nowFn().UTC().Add(ttl).Unix()
+	if exp <= 0 {
+		return ""
+	}
 	payload := "h|" + cleanRoom + "|" + strconv.FormatInt(exp, 10)
-	return payload + "|" + s.macHex(payload)
+	tok := payload + "|" + s.macHex(payload)
+	if len(tok) > maxSessionTokenLen {
+		return ""
+	}
+	return tok
 }
 
 // SignPlayer generates a player session token scoped to roomCode and playerID with an expiration claim.
 func (s *Signer) SignPlayer(roomCode, playerID string) string {
+	if s == nil {
+		return ""
+	}
 	return s.SignPlayerWithTTL(roomCode, playerID, s.ttl)
 }
 
 // SignPlayerWithTTL generates a player session token scoped to roomCode and playerID that expires after ttl.
 func (s *Signer) SignPlayerWithTTL(roomCode, playerID string, ttl time.Duration) string {
+	if s == nil || len(s.sessionKey) == 0 {
+		return ""
+	}
 	cleanRoom := strings.ToUpper(strings.TrimSpace(roomCode))
-	if cleanRoom == "" || strings.Contains(cleanRoom, "|") || strings.Contains(playerID, "|") || strings.TrimSpace(playerID) == "" {
+	if cleanRoom == "" || hasInvalidTokenChars(cleanRoom) || playerID == "" || hasInvalidTokenChars(playerID) {
 		return ""
 	}
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
-	exp := s.now().UTC().Add(ttl).Unix()
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	exp := nowFn().UTC().Add(ttl).Unix()
+	if exp <= 0 {
+		return ""
+	}
 	payload := "p|" + cleanRoom + "|" + playerID + "|" + strconv.FormatInt(exp, 10)
-	return payload + "|" + s.macHex(payload)
+	tok := payload + "|" + s.macHex(payload)
+	if len(tok) > maxSessionTokenLen {
+		return ""
+	}
+	return tok
 }
 
 // Verify validates a token against expectedRoom at the current time and returns its role and playerID (empty for host).
 func (s *Signer) Verify(token, expectedRoom string) (Role, string, bool) {
-	return s.VerifyAt(token, expectedRoom, s.now())
+	if s == nil {
+		return "", "", false
+	}
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return s.VerifyAt(token, expectedRoom, nowFn())
 }
 
 // VerifyAt validates a token against expectedRoom at now and enforces the embedded exp claim.
 func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, string, bool) {
+	if s == nil || len(s.sessionKey) == 0 {
+		return "", "", false
+	}
+	if len(token) > maxSessionTokenLen || len(expectedRoom) > maxSessionTokenLen {
+		return "", "", false
+	}
 	token = strings.TrimSpace(token)
 	expectedRoom = strings.ToUpper(strings.TrimSpace(expectedRoom))
-	if token == "" || len(token) > maxSessionTokenLen || expectedRoom == "" {
+	if token == "" || expectedRoom == "" || hasInvalidTokenChars(expectedRoom) {
 		return "", "", false
 	}
 
@@ -129,6 +177,9 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 	switch parts[0] {
 	case "h":
 		if len(parts) != 4 || subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedRoom)) != 1 {
+			return "", "", false
+		}
+		if !isASCIIDigits(parts[2]) {
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[2], 10, 64)
@@ -142,7 +193,10 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 		return RoleHost, "", true
 
 	case "p":
-		if len(parts) != 5 || subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedRoom)) != 1 || strings.TrimSpace(parts[2]) == "" {
+		if len(parts) != 5 || subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedRoom)) != 1 || parts[2] == "" || hasInvalidTokenChars(parts[2]) {
+			return "", "", false
+		}
+		if !isASCIIDigits(parts[3]) {
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[3], 10, 64)
@@ -158,6 +212,27 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 	default:
 		return "", "", false
 	}
+}
+
+func hasInvalidTokenChars(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == '|' || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // SetHostCookie writes the signed host token as an HttpOnly SameSite=Lax cookie.
@@ -222,6 +297,9 @@ func IsHTTPS(r *http.Request) bool {
 // KeyMaterial returns a 32-byte domain-separated key derived from the signer secret.
 // Callers passing this to proxy HMAC or OAuth AES-GCM further derive purpose-specific subkeys.
 func (s *Signer) KeyMaterial() []byte {
+	if s == nil || len(s.secret) == 0 {
+		return nil
+	}
 	return DeriveSubkey(s.secret, subkeyLabelKeyMaterial)
 }
 

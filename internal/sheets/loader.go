@@ -54,6 +54,7 @@ var (
 	maxMetaCSVRows      = 100
 	maxQuestionsCSVRows = 2000
 	maxCSVColumns       = 256
+	maxSheetIDLen       = 128
 	maxFloatInputBytes  = 128
 	maxErrValueRunes    = 64
 )
@@ -122,21 +123,29 @@ func isAllowedSheetsHost(host string) bool {
 
 // ExtractSheetID extracts a Google Spreadsheet ID from a full https:// Google Sheets URL or raw ID string.
 func ExtractSheetID(raw string) (string, error) {
+	if len(raw) > MaxURLLength {
+		return "", errors.New("invalid Google Sheet URL or ID")
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errors.New("invalid Google Sheet URL or ID")
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || isUnsafeFormatRune(r) {
+			return "", errors.New("invalid Google Sheet URL or ID")
+		}
 	}
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
 		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || !isAllowedSheetsHost(u.Hostname()) {
 			return "", errors.New("invalid Google Sheet URL or ID")
 		}
-		if m := sheetIDRegex.FindStringSubmatch(u.Path); len(m) == 2 {
+		if m := sheetIDRegex.FindStringSubmatch(u.Path); len(m) == 2 && len(m[1]) <= maxSheetIDLen {
 			return m[1], nil
 		}
 		return "", errors.New("invalid Google Sheet URL or ID")
 	}
-	if rawIDRegex.MatchString(raw) {
+	if len(raw) <= maxSheetIDLen && rawIDRegex.MatchString(raw) {
 		return raw, nil
 	}
 	return "", errors.New("invalid Google Sheet URL or ID")
@@ -481,6 +490,12 @@ func readCSVRecords(data []byte, maxRows int) ([][]string, error) {
 }
 
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	if r == nil {
+		return nil, errors.New("nil reader")
+	}
+	if limit < 0 {
+		return nil, errors.New("negative read limit")
+	}
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err
@@ -859,6 +874,10 @@ func ParseFlexibleFloat(raw string) (float64, error) {
 	cleaned = strings.ReplaceAll(cleaned, "\u00a0", "")
 	cleaned = strings.ReplaceAll(cleaned, "\u202f", "")
 	if cleaned == "" {
+		return 0, strconv.ErrSyntax
+	}
+	// Reject Go-specific underscore separators and hexadecimal float literals.
+	if strings.ContainsAny(cleaned, "_xX") {
 		return 0, strconv.ErrSyntax
 	}
 
