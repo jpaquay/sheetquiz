@@ -475,3 +475,215 @@ func TestGoogleOAuthBoundsNilAndConcurrentRace(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestGoogleOAuthNonceVerificationRevokeRecoveryAndDuplicateParamsRace(t *testing.T) {
+	makeIDToken := func(nonce string) string {
+		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+		claims, _ := json.Marshal(map[string]any{"nonce": nonce, "sub": "u1"})
+		pl := base64.RawURLEncoding.EncodeToString(claims)
+		return hdr + "." + pl + ".sig"
+	}
+
+	var mode atomic.Value
+	mode.Store("ok")
+	var revokeCount atomic.Int32
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			m := mode.Load().(string)
+			resp := map[string]any{
+				"access_token": "tok-recovery",
+				"expires_in":   3600,
+				"token_type":   "Bearer",
+			}
+			switch m {
+			case "bad_token_type":
+				resp["token_type"] = "Basic"
+			case "unsafe_token":
+				resp["access_token"] = "tok\r\nX-Injected: 1"
+			case "huge_id_token":
+				resp["id_token"] = strings.Repeat("a", maxOAuthIDTokenLen+1)
+			case "nonce_mismatch":
+				resp["id_token"] = makeIDToken("wrong-nonce")
+			case "malformed_id_token":
+				resp["id_token"] = "not-a-jwt"
+			case "nonce_ok":
+				_ = r.ParseForm()
+				resp["id_token"] = makeIDToken(r.FormValue("code"))
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case "/userinfo":
+			if mode.Load().(string) == "userinfo_bad_email" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"email":          "not-an-email",
+					"email_verified": true,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"email":          "host@example.com",
+				"email_verified": true,
+			})
+		case "/revoke":
+			revokeCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oauthSrv.Close()
+
+	// 1. Non-HTTP AuthURL fails with 500 instead of redirecting to javascript:.
+	badAuth, err := NewGoogleOAuth(GoogleOAuthConfig{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		AuthURL:      "javascript:alert(1)",
+		CookieKey:    []byte("oauth-bad-scheme-cookie-key-32b"),
+	})
+	if err != nil {
+		t.Fatalf("NewGoogleOAuth badAuth: %v", err)
+	}
+	badRec := httptest.NewRecorder()
+	badAuth.HandleStart(nil).ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, "https://quiz.example.com/start", nil))
+	if badRec.Code != http.StatusInternalServerError {
+		t.Fatalf("non-http AuthURL status = %d, want 500", badRec.Code)
+	}
+
+	goAuth, err := NewGoogleOAuth(GoogleOAuthConfig{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		AuthURL:      oauthSrv.URL + "/auth",
+		TokenURL:     oauthSrv.URL + "/token",
+		UserInfoURL:  oauthSrv.URL + "/userinfo",
+		RevokeURL:    oauthSrv.URL + "/revoke",
+		CookieKey:    []byte("oauth-nonce-recovery-key-32bytes"),
+	})
+	if err != nil {
+		t.Fatalf("NewGoogleOAuth: %v", err)
+	}
+
+	startFlow := func() (string, string, *http.Cookie) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		goAuth.HandleStart(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/start?return_to=/host", nil))
+		if rec.Code != http.StatusFound {
+			t.Fatalf("start status = %d, want 302", rec.Code)
+		}
+		loc, _ := url.Parse(rec.Header().Get("Location"))
+		var sc *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == oauthStateCookieName {
+				sc = c
+			}
+		}
+		if sc == nil {
+			t.Fatal("missing state cookie")
+		}
+		return loc.Query().Get("state"), loc.Query().Get("nonce"), sc
+	}
+
+	// 2. exchangeCode rejects non-Bearer token_type, unsafe control chars, and oversized id_token.
+	for _, m := range []string{"bad_token_type", "unsafe_token", "huge_id_token"} {
+		mode.Store(m)
+		if _, err := goAuth.exchangeCode(context.Background(), "c", "https://quiz.example.com/cb", "v"); err == nil {
+			t.Fatalf("expected exchangeCode error for mode=%s", m)
+		}
+	}
+
+	// 3. Duplicate state and code query parameters fail closed.
+	st, _, sc := startFlow()
+	dupStateReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?state="+url.QueryEscape(st)+"&state=evil&code=ok", nil)
+	dupStateReq.AddCookie(sc)
+	dupStateRec := httptest.NewRecorder()
+	goAuth.HandleCallback(nil).ServeHTTP(dupStateRec, dupStateReq)
+	if got := dupStateRec.Header().Get("Location"); got != "/host?oauth_error=state_mismatch" {
+		t.Fatalf("duplicate state redirect = %q, want /host?oauth_error=state_mismatch", got)
+	}
+
+	st2, _, sc2 := startFlow()
+	dupCodeReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?state="+url.QueryEscape(st2)+"&code=a&code=b", nil)
+	dupCodeReq.AddCookie(sc2)
+	dupCodeRec := httptest.NewRecorder()
+	goAuth.HandleCallback(nil).ServeHTTP(dupCodeRec, dupCodeReq)
+	if got := dupCodeRec.Header().Get("Location"); got != "/host?oauth_error=invalid_code" {
+		t.Fatalf("duplicate code redirect = %q, want /host?oauth_error=invalid_code", got)
+	}
+
+	// 4. id_token nonce mismatch, malformed id_token, and invalid userinfo email trigger best-effort token revoke.
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{"nonce_mismatch", "/host?oauth_error=nonce_mismatch"},
+		{"malformed_id_token", "/host?oauth_error=nonce_mismatch"},
+		{"userinfo_bad_email", "/host?oauth_error=userinfo_failed"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			mode.Store(tc.mode)
+			before := revokeCount.Load()
+			s, _, cookie := startFlow()
+			req := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?state="+url.QueryEscape(s)+"&code=ok", nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			goAuth.HandleCallback(nil).ServeHTTP(rec, req)
+			if got := rec.Header().Get("Location"); got != tc.want {
+				t.Fatalf("redirect = %q, want %q", got, tc.want)
+			}
+			if revokeCount.Load() != before+1 {
+				t.Fatalf("expected best-effort revoke on %s: got delta %d", tc.mode, revokeCount.Load()-before)
+			}
+		})
+	}
+
+	// 5. Valid matching id_token nonce succeeds concurrently under -race.
+	mode.Store("nonce_ok")
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 4; i++ {
+				rec := httptest.NewRecorder()
+				goAuth.HandleStart(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/start?return_to=/host", nil))
+				loc, _ := url.Parse(rec.Header().Get("Location"))
+				s, n := loc.Query().Get("state"), loc.Query().Get("nonce")
+				var cookie *http.Cookie
+				for _, c := range rec.Result().Cookies() {
+					if c.Name == oauthStateCookieName {
+						cookie = c
+					}
+				}
+				if cookie == nil {
+					errCh <- errors.New("missing state cookie")
+					return
+				}
+				cbReq := httptest.NewRequest(http.MethodGet, "https://quiz.example.com/api/oauth/google/callback?state="+url.QueryEscape(s)+"&code="+url.QueryEscape(n), nil)
+				cbReq.AddCookie(cookie)
+				cbRec := httptest.NewRecorder()
+				goAuth.HandleCallback(nil).ServeHTTP(cbRec, cbReq)
+				if got := cbRec.Header().Get("Location"); got != "/host?oauth=connected" {
+					errCh <- fmt.Errorf("nonce_ok redirect = %q", got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	// 6. ReadSession rejects cookies containing unsafe control chars in access token.
+	badSess, _ := goAuth.sealJSONWithAAD(GoogleOAuthSession{
+		Email:       "host@example.com",
+		AccessToken: "tok\nheader",
+		ExpiresAt:   goAuth.now().UTC().Add(time.Hour).Unix(),
+	}, oauthAADSession)
+	badSessReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	badSessReq.AddCookie(&http.Cookie{Name: GoogleOAuthCookieName, Value: badSess})
+	if _, ok := goAuth.ReadSession(badSessReq); ok {
+		t.Fatal("ReadSession must reject access token with control chars")
+	}
+}

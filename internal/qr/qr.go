@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/jpaquay/sheetquiz/internal/auth"
 	"github.com/jpaquay/sheetquiz/internal/game"
@@ -50,8 +52,11 @@ func sanitizePrefix(raw string) string {
 	}
 	lower := strings.ToLower(clean)
 	if !strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "//") ||
-		strings.Contains(clean, "..") || strings.Contains(lower, "%2e") ||
-		strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") ||
+		strings.Contains(clean, "..") || strings.Contains(clean, "/./") || strings.HasSuffix(clean, "/.") ||
+		strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") ||
+		strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") ||
+		strings.Contains(lower, "%0a") || strings.Contains(lower, "%0d") ||
+		strings.Contains(lower, "%25") ||
 		strings.ContainsAny(clean, " \t\r\n\\?#@;") {
 		return ""
 	}
@@ -60,9 +65,12 @@ func sanitizePrefix(raw string) string {
 
 const (
 	maxQRCacheEntries   = 256
+	maxQRCacheBytes     = 4 << 20
 	maxPublicBaseURLLen = 512
 	maxQRPayloadBytes   = 512
 	maxQRRoomCodeLen    = 32
+	maxIfNoneMatchLen   = 4096
+	maxIfNoneMatchTags  = 32
 )
 
 func sanitizePublicBaseURL(raw string) string {
@@ -78,6 +86,24 @@ func sanitizePublicBaseURL(raw string) string {
 	u, err := url.Parse(clean)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return ""
+	}
+	if sanitizeHost(u.Host) == "" {
+		return ""
+	}
+	if u.Path != "" {
+		for i := 0; i < len(u.Path); i++ {
+			if u.Path[i] < 0x20 || u.Path[i] == 0x7f {
+				return ""
+			}
+		}
+		lowerRaw := strings.ToLower(clean)
+		if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "\\") ||
+			strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%2f") ||
+			strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%00") ||
+			strings.Contains(lowerRaw, "%0a") || strings.Contains(lowerRaw, "%0d") ||
+			strings.Contains(lowerRaw, "%25") {
+			return ""
+		}
 	}
 	return clean
 }
@@ -132,18 +158,24 @@ func computeETag(joinURL string) string {
 
 func ifNoneMatchMatches(headerVal, etag string) bool {
 	raw := strings.TrimSpace(headerVal)
-	if raw == "" {
+	if raw == "" || etag == "" || len(raw) > maxIfNoneMatchLen {
 		return false
 	}
 	if raw == "*" {
 		return true
 	}
-	for _, part := range strings.Split(raw, ",") {
+	rest := raw
+	for checked := 0; checked < maxIfNoneMatchTags; checked++ {
+		part, after, hasMore := strings.Cut(rest, ",")
 		candidate := strings.TrimSpace(part)
 		candidate = strings.TrimPrefix(candidate, "W/")
 		if candidate == etag {
 			return true
 		}
+		if !hasMore {
+			break
+		}
+		rest = after
 	}
 	return false
 }
@@ -154,20 +186,30 @@ type qrCacheEntry struct {
 }
 
 type pngLRUCache struct {
-	mu      sync.Mutex
-	maxSize int
-	entries map[string]*list.Element
-	order   *list.List
+	mu       sync.Mutex
+	maxSize  int
+	maxBytes int
+	curBytes int
+	entries  map[string]*list.Element
+	order    *list.List
 }
 
 func newPNGLRUCache(maxSize int) *pngLRUCache {
+	return newPNGLRUCacheWithByteLimit(maxSize, maxQRCacheBytes)
+}
+
+func newPNGLRUCacheWithByteLimit(maxSize, maxBytes int) *pngLRUCache {
 	if maxSize <= 0 {
 		maxSize = maxQRCacheEntries
 	}
+	if maxBytes <= 0 {
+		maxBytes = maxQRCacheBytes
+	}
 	return &pngLRUCache{
-		maxSize: maxSize,
-		entries: make(map[string]*list.Element, maxSize),
-		order:   list.New(),
+		maxSize:  maxSize,
+		maxBytes: maxBytes,
+		entries:  make(map[string]*list.Element, maxSize),
+		order:    list.New(),
 	}
 }
 
@@ -183,29 +225,47 @@ func (c *pngLRUCache) get(key string) ([]byte, bool) {
 }
 
 func (c *pngLRUCache) put(key string, png []byte) {
+	if len(png) == 0 || len(png) > c.maxBytes {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.entries[key]; ok {
+		entry := elem.Value.(*qrCacheEntry)
+		c.curBytes -= len(entry.png)
+		entry.png = png
+		c.curBytes += len(png)
 		c.order.MoveToFront(elem)
-		elem.Value.(*qrCacheEntry).png = png
+		c.evictLocked()
 		return
 	}
-	for len(c.entries) >= c.maxSize {
+	elem := c.order.PushFront(&qrCacheEntry{key: key, png: png})
+	c.entries[key] = elem
+	c.curBytes += len(png)
+	c.evictLocked()
+}
+
+func (c *pngLRUCache) evictLocked() {
+	for len(c.entries) > c.maxSize || c.curBytes > c.maxBytes {
 		tail := c.order.Back()
 		if tail == nil {
 			break
 		}
+		entry := tail.Value.(*qrCacheEntry)
 		c.order.Remove(tail)
-		delete(c.entries, tail.Value.(*qrCacheEntry).key)
+		delete(c.entries, entry.key)
+		c.curBytes -= len(entry.png)
 	}
-	elem := c.order.PushFront(&qrCacheEntry{key: key, png: png})
-	c.entries[key] = elem
 }
 
 // Handler returns an HTTP handler that serves a cached 320x320 PNG QR code for GET /api/rooms/{code}/qr.
 func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 	cache := newPNGLRUCache(maxQRCacheEntries)
 	return func(w http.ResponseWriter, r *http.Request) {
+		if hub == nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
 		if len(code) == 0 || len(code) > maxQRRoomCodeLen {
 			http.Error(w, "room not found", http.StatusNotFound)
@@ -217,7 +277,7 @@ func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 		}
 
 		joinURL := JoinURL(r, publicBaseURL, code)
-		if len(joinURL) == 0 || len(joinURL) > maxQRPayloadBytes {
+		if len(joinURL) == 0 || len(joinURL) > maxQRPayloadBytes || !utf8.ValidString(joinURL) {
 			http.Error(w, "QR payload exceeds maximum length", http.StatusBadRequest)
 			return
 		}
@@ -242,7 +302,7 @@ func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 		if !ok {
 			var err error
 			pngBytes, err = qrcode.Encode(joinURL, qrcode.Medium, 320)
-			if err != nil {
+			if err != nil || len(pngBytes) == 0 {
 				http.Error(w, "failed to generate QR code", http.StatusInternalServerError)
 				return
 			}
@@ -250,6 +310,7 @@ func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 		}
 
 		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Content-Length", strconv.Itoa(len(pngBytes)))
 		_, _ = w.Write(pngBytes)
 	}
 }

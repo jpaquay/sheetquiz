@@ -29,6 +29,9 @@ const (
 	maxOAuthStateLen       = 256
 	maxOAuthCodeLen        = 2048
 	maxOAuthAccessTokenLen = 4096
+	maxOAuthIDTokenLen     = 8192
+	maxOAuthEmailLen       = 254
+	oauthRevokeTimeout     = 3 * time.Second
 	DefaultGoogleAuthURL   = "https://accounts.google.com/o/oauth2/v2/auth"
 	DefaultGoogleTokenURL  = "https://oauth2.googleapis.com/token"
 	DefaultGoogleUserURL   = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -135,7 +138,9 @@ func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
 	if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err != nil {
 		return nil, false
 	}
-	if strings.TrimSpace(sess.AccessToken) == "" || strings.TrimSpace(sess.Email) == "" || sess.ExpiresAt <= g.now().UTC().Unix()+30 {
+	if strings.TrimSpace(sess.AccessToken) == "" || len(sess.AccessToken) > maxOAuthAccessTokenLen || hasUnsafeOAuthTokenChar(sess.AccessToken) ||
+		strings.TrimSpace(sess.Email) == "" || len(sess.Email) > maxOAuthEmailLen ||
+		sess.ExpiresAt <= g.now().UTC().Unix()+30 {
 		return nil, false
 	}
 	return &sess, true
@@ -220,7 +225,7 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 		})
 
 		u, err := url.Parse(g.cfg.AuthURL)
-		if err != nil {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			http.Error(w, "invalid oauth auth url", http.StatusInternalServerError)
 			return
 		}
@@ -282,13 +287,18 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			return
 		}
 
-		gotState := strings.TrimSpace(r.URL.Query().Get("state"))
+		q := r.URL.Query()
+		if len(q["state"]) > 1 {
+			http.Redirect(w, r, returnTo+"?oauth_error=state_mismatch", http.StatusFound)
+			return
+		}
+		gotState := strings.TrimSpace(q.Get("state"))
 		if gotState == "" || len(gotState) > maxOAuthStateLen || subtle.ConstantTimeCompare([]byte(gotState), []byte(savedState.State)) != 1 {
 			http.Redirect(w, r, returnTo+"?oauth_error=state_mismatch", http.StatusFound)
 			return
 		}
 
-		if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
+		if errParam := strings.TrimSpace(q.Get("error")); errParam != "" {
 			http.Redirect(w, r, returnTo+"?oauth_error="+url.QueryEscape(sanitizeOAuthError(errParam)), http.StatusFound)
 			return
 		}
@@ -311,7 +321,11 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			}
 		}
 
-		code := strings.TrimSpace(r.URL.Query().Get("code"))
+		if len(q["code"]) > 1 {
+			http.Redirect(w, r, returnTo+"?oauth_error=invalid_code", http.StatusFound)
+			return
+		}
+		code := strings.TrimSpace(q.Get("code"))
 		if code == "" {
 			http.Redirect(w, r, returnTo+"?oauth_error=missing_code", http.StatusFound)
 			return
@@ -327,14 +341,24 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			return
 		}
 
+		if tok.IDToken != "" && savedState.Nonce != "" {
+			if err := verifyIDTokenNonce(tok.IDToken, savedState.Nonce); err != nil {
+				g.revokeTokenBestEffort(r.Context(), tok.AccessToken)
+				http.Redirect(w, r, returnTo+"?oauth_error=nonce_mismatch", http.StatusFound)
+				return
+			}
+		}
+
 		email, err := g.fetchUserEmail(r.Context(), tok.AccessToken)
 		if err != nil || email == "" {
+			g.revokeTokenBestEffort(r.Context(), tok.AccessToken)
 			http.Redirect(w, r, returnTo+"?oauth_error=userinfo_failed", http.StatusFound)
 			return
 		}
 
 		if iap != nil && iap.Required() {
 			if !iap.IsAllowedEmail(email) && (iapIdent == nil || !constantTimeEqualFold(email, iapIdent.Email)) {
+				g.revokeTokenBestEffort(r.Context(), tok.AccessToken)
 				http.Redirect(w, r, returnTo+"?oauth_error=unauthorized_email", http.StatusFound)
 				return
 			}
@@ -353,6 +377,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			ExpiresAt:   expiresAt,
 		}, oauthAADSession)
 		if err != nil {
+			g.revokeTokenBestEffort(r.Context(), tok.AccessToken)
 			http.Redirect(w, r, returnTo+"?oauth_error=session_encrypt_failed", http.StatusFound)
 			return
 		}
@@ -377,16 +402,15 @@ func (g *GoogleOAuth) HandleDisconnect() http.HandlerFunc {
 		var accessToken string
 		if c, err := r.Cookie(GoogleOAuthCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 			var sess GoogleOAuthSession
-			if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err == nil && strings.TrimSpace(sess.AccessToken) != "" {
+			if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err == nil &&
+				strings.TrimSpace(sess.AccessToken) != "" &&
+				len(sess.AccessToken) <= maxOAuthAccessTokenLen &&
+				!hasUnsafeOAuthTokenChar(sess.AccessToken) {
 				accessToken = sess.AccessToken
 			}
 		}
 		g.ClearSession(w, r)
-		if accessToken != "" {
-			revokeCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-			_ = g.revokeToken(revokeCtx, accessToken)
-			cancel()
-		}
+		g.revokeTokenBestEffort(r.Context(), accessToken)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{"connected": false})
@@ -416,10 +440,57 @@ func (g *GoogleOAuth) revokeToken(ctx context.Context, token string) error {
 	return nil
 }
 
+func (g *GoogleOAuth) revokeTokenBestEffort(ctx context.Context, token string) {
+	if strings.TrimSpace(token) == "" || len(token) > maxOAuthAccessTokenLen || hasUnsafeOAuthTokenChar(token) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	revokeCtx, cancel := context.WithTimeout(ctx, oauthRevokeTimeout)
+	defer cancel()
+	_ = g.revokeToken(revokeCtx, token)
+}
+
+func hasUnsafeOAuthTokenChar(tok string) bool {
+	for i := 0; i < len(tok); i++ {
+		if tok[i] <= 0x20 || tok[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyIDTokenNonce(idToken, expectedNonce string) error {
+	if len(idToken) == 0 || len(idToken) > maxOAuthIDTokenLen || hasUnsafeOAuthTokenChar(idToken) {
+		return errors.New("invalid id_token")
+	}
+	parts := strings.Split(idToken, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return errors.New("malformed id_token")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return errors.New("invalid id_token payload")
+	}
+	var claims struct {
+		Nonce string `json:"nonce"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return errors.New("invalid id_token claims")
+	}
+	if claims.Nonce == "" || len(claims.Nonce) > maxOAuthStateLen ||
+		subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
+		return errors.New("id_token nonce mismatch")
+	}
+	return nil
+}
+
 type tokenResponse struct {
 	AccessToken string `json:"access_token"`
 	ExpiresIn   int    `json:"expires_in"`
 	TokenType   string `json:"token_type"`
+	IDToken     string `json:"id_token"`
 }
 
 func (g *GoogleOAuth) exchangeCode(ctx context.Context, code, redirectURI, codeVerifier string) (tokenResponse, error) {
@@ -453,8 +524,14 @@ func (g *GoogleOAuth) exchangeCode(ctx context.Context, code, redirectURI, codeV
 	if out.AccessToken == "" {
 		return tokenResponse{}, errors.New("empty access token")
 	}
-	if len(out.AccessToken) > maxOAuthAccessTokenLen {
-		return tokenResponse{}, errors.New("access token too large")
+	if len(out.AccessToken) > maxOAuthAccessTokenLen || hasUnsafeOAuthTokenChar(out.AccessToken) {
+		return tokenResponse{}, errors.New("invalid access token")
+	}
+	if tt := strings.TrimSpace(out.TokenType); tt != "" && !strings.EqualFold(tt, "Bearer") {
+		return tokenResponse{}, errors.New("unsupported token type")
+	}
+	if len(out.IDToken) > maxOAuthIDTokenLen {
+		return tokenResponse{}, errors.New("id_token too large")
 	}
 	return out, nil
 }
@@ -485,7 +562,11 @@ func (g *GoogleOAuth) fetchUserEmail(ctx context.Context, accessToken string) (s
 	if !info.EmailVerified {
 		return "", errors.New("google account email is not verified")
 	}
-	return strings.ToLower(strings.TrimSpace(info.Email)), nil
+	email := strings.ToLower(strings.TrimSpace(info.Email))
+	if email == "" || len(email) > maxOAuthEmailLen || !strings.Contains(email, "@") || hasUnsafeOAuthTokenChar(email) {
+		return "", errors.New("invalid google account email")
+	}
+	return email, nil
 }
 
 func sanitizeHostHeader(raw string) string {

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -527,6 +529,83 @@ func TestHTTPMethodAndContentTypeValidation(t *testing.T) {
 			_ = resp.Body.Close()
 			if resp.StatusCode != want {
 				t.Errorf("concurrent join[%d] status=%d, want %d", idx, resp.StatusCode, want)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestCreateRoomBoundsRateLimiterAndProxyHeaderRace(t *testing.T) {
+	// 1. newIPRateLimiterWithCap guards non-positive burst and window against NaN/Inf.
+	lim := newIPRateLimiterWithCap(0, 0, 0)
+	if !lim.Allow("198.51.100.1") {
+		t.Fatal("expected first request allowed with normalized burst=1 window=1m")
+	}
+	if lim.Allow("198.51.100.1") {
+		t.Fatal("expected second immediate request throttled with burst=1")
+	}
+
+	// 2. Host proxy strips non-canonical x-sheetquiz- headers inserted directly into r.Header.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for k := range r.Header {
+			if strings.HasPrefix(strings.ToLower(k), "x-sheetquiz-") {
+				t.Errorf("upstream leaked spoofed header %q", k)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	targetURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	proxy := newHostProxyHandler(targetURL, nil, nil)
+	preq := httptest.NewRequest(http.MethodGet, "http://proxy.local/", nil)
+	preq.Header["x-sheetquiz-spoofed"] = []string{"evil"}
+	prec := httptest.NewRecorder()
+	proxy.ServeHTTP(prec, preq)
+	if prec.Code != http.StatusOK {
+		t.Fatalf("proxy status = %d, want 200", prec.Code)
+	}
+
+	// 3. Concurrent handleCreateRoom bounds checks (oversized sheet_url, unsafe token, invalid body)
+	// and valid demo creation with oversized lang reset cleanly under -race.
+	signer, err := auth.NewSigner("create-room-bounds-race-secret")
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	iap := auth.NewIAPVerifier(auth.IAPConfig{Required: false})
+	h := handleCreateRoom(hub, signer, iap, nil, pickerConfig{}, "https://quiz.example.com")
+
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var payload map[string]any
+			wantStatus := http.StatusBadRequest
+			switch idx % 4 {
+			case 0:
+				payload = map[string]any{"sheet_url": "https://docs.google.com/spreadsheets/d/" + strings.Repeat("x", maxSheetURLLen)}
+			case 1:
+				payload = map[string]any{"sheet_url": "https://docs.google.com/spreadsheets/d/abc", "google_access_token": "tok\r\nX-Injected: 1"}
+				wantStatus = http.StatusUnauthorized
+			case 2:
+				payload = map[string]any{"sheet_url": "https://docs.google.com/spreadsheets/d/abc", "google_access_token": strings.Repeat("t", maxGoogleAccessTokenLen+1)}
+				wantStatus = http.StatusUnauthorized
+			default:
+				payload = map[string]any{"demo": true, "lang": strings.Repeat("e", maxLangLen+1)}
+				wantStatus = http.StatusCreated
+			}
+			body, _ := json.Marshal(payload)
+			req := httptest.NewRequest(http.MethodPost, "https://quiz.example.com/api/rooms", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != wantStatus {
+				t.Errorf("case %d status = %d, want %d (body=%s)", idx, rec.Code, wantStatus, rec.Body.String())
 			}
 		}(i)
 	}
