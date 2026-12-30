@@ -1238,4 +1238,47 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.equal(prevented, 2);
     assert.deepEqual(focusCalls, ['last', 'first']);
   });
+
+  it('keyboard a11y: dialog Escape precedence, shortcut guards, and shortcuts dialog contract hold', () => {
+    const html = readWeb('index.html');
+    const host = readWeb('host.js');
+    const analytics = readWeb('analytics.js');
+
+    // host.js must check open <dialog> BEFORE closing navOpen on Escape so modal dialogs close first on desktop.
+    const openDialogIdx = host.indexOf("const openDialog = document.querySelector('dialog[open]');");
+    const escapeNavIdx = host.indexOf("if (e.key === 'Escape' && navOpen && !openDialog)");
+    assert.ok(openDialogIdx !== -1 && escapeNavIdx !== -1, 'host.js must guard Escape drawer close with !openDialog');
+    assert.ok(openDialogIdx < escapeNavIdx, 'host.js must query dialog[open] before Escape drawer handler');
+
+    // host.js shortcut handler guards editable targets, dialogs, modifiers, and interactive controls.
+    assert.ok(
+      host.includes("tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable)"),
+      'host.js must ignore shortcuts inside editable fields'
+    );
+    assert.ok(
+      host.includes("if (openDialog && e.key !== '?')"),
+      'host.js must ignore non-help shortcuts while a modal dialog is open'
+    );
+    assert.ok(
+      host.includes("!(target && target.closest('button, a, summary, [role=\"button\"]'))"),
+      'host.js must not intercept Space/Enter on interactive controls'
+    );
+    for (const keyCheck of ["e.key === '?'", "e.code === 'KeyN'", "e.code === 'KeyP'", "e.code === 'KeyL'", "e.code === 'ArrowLeft'", "e.code === 'ArrowRight'"]) {
+      assert.ok(host.includes(keyCheck), `host.js must handle keyboard shortcut ${keyCheck}`);
+    }
+
+    // #shortcuts-dialog must expose accessible name, light-dismiss, autofocus button, and complete legend.
+    const dlgMatch = html.match(/<dialog id="shortcuts-dialog"[\s\S]*?<\/dialog>/);
+    assert.ok(dlgMatch, 'index.html must define #shortcuts-dialog');
+    const dlg = dlgMatch[0];
+    assert.ok(dlg.includes('closedby="any"') && dlg.includes('aria-labelledby="shortcuts-dialog-title"'), 'shortcuts-dialog must support closedby and aria-labelledby');
+    assert.ok(dlg.includes('aria-label="Close keyboard shortcuts"'), 'shortcuts-dialog close button must have aria-label');
+    assert.ok(dlg.includes('autofocus'), 'shortcuts-dialog must provide an autofocus dismiss button');
+    for (const legend of ['<kbd>Space</kbd>', '<kbd>→</kbd>', '<kbd>←</kbd>', '<kbd>N</kbd>', '<kbd>V</kbd>', '<kbd>P</kbd>', '<kbd>+</kbd>', '<kbd>L</kbd>', '<kbd>?</kbd>', '<kbd>Esc</kbd>']) {
+      assert.ok(dlg.includes(legend), `shortcuts-dialog must document ${legend}`);
+    }
+
+    // analytics.js consent banner supports Escape dismissal.
+    assert.ok(analytics.includes("if (e.key === 'Escape' && bannerEl)"), 'analytics.js must dismiss consent banner on Escape');
+  });
 });

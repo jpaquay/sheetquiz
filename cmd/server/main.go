@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/jpaquay/sheetquiz/internal/auth"
@@ -1115,13 +1116,15 @@ func sanitizeCSVCell(s string) string {
 		return s
 	}
 	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r', '\n':
+	case '=', '+', '-', '@', '\t', '\r', '\n', '\v', '\f':
 		return "'" + s
 	}
-	trimmed := strings.TrimLeft(s, " \t\r\n\v\f")
+	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r)
+	})
 	if trimmed != "" {
 		switch trimmed[0] {
-		case '=', '+', '-', '@':
+		case '=', '+', '-', '@', '\t', '\r', '\n':
 			return "'" + s
 		}
 	}
