@@ -314,3 +314,92 @@ func TestLeaderboardAndPodiumStatsEdgeCases(t *testing.T) {
 		t.Fatalf("expected deterministic leaderboard tie-break [pub-a, pub-b], got %+v", lb)
 	}
 }
+
+func TestWebhookSummaryJSONEscapingEmptyAndTies(t *testing.T) {
+	// Both nil and empty slice serialize standings as [] (never null).
+	for _, tc := range []struct {
+		name string
+		in   []PlayerState
+	}{
+		{"nil slice", nil},
+		{"empty slice", []PlayerState{}},
+	} {
+		raw, err := buildWebhookPayload("EMP001", "<script>alert('x')</script> & \"=1+1\"\u2028\u2029", tc.in)
+		if err != nil {
+			t.Fatalf("%s: buildWebhookPayload: %v", tc.name, err)
+		}
+		s := string(raw)
+		if !strings.Contains(s, `"standings":[]`) {
+			t.Fatalf("%s: expected empty standings array, got %s", tc.name, s)
+		}
+		if strings.Contains(s, "<script>") || strings.ContainsRune(s, '\u2028') || strings.ContainsRune(s, '\u2029') {
+			t.Fatalf("%s: JSON payload did not escape HTML/line separators: %s", tc.name, s)
+		}
+	}
+
+	// Deterministic tie-break ordering + full JSON round-trip with Unicode and special chars.
+	quiz := newTestQuizSpec()
+	r := NewRoom("TIE234", quiz)
+	r.Start(context.Background())
+	defer r.Stop()
+
+	names := []string{
+		`Zoë`,
+		`<img src=x> & "quote"`,
+		`=SUM(A1:A2)`,
+		`Same`,
+		`Same`,
+	}
+	for _, name := range names {
+		if _, err := r.JoinPlayer(context.Background(), name); err != nil {
+			t.Fatalf("JoinPlayer(%q): %v", name, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	var snapshots [8][]PlayerState
+	for i := range snapshots {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			st, err := r.Standings(context.Background())
+			if err != nil {
+				t.Errorf("Standings[%d]: %v", idx, err)
+				return
+			}
+			snapshots[idx] = st
+		}(i)
+	}
+	wg.Wait()
+
+	wantNames := []string{`<img src=x> & "quote"`, `=SUM(A1:A2)`, `Same`, `Same #2`, `Zoë`}
+	for idx, st := range snapshots {
+		if len(st) != len(wantNames) {
+			t.Fatalf("Standings[%d] len = %d, want %d", idx, len(st), len(wantNames))
+		}
+		raw, err := buildWebhookPayload(r.Code, "Été 2026 <quiz>", st)
+		if err != nil {
+			t.Fatalf("buildWebhookPayload[%d]: %v", idx, err)
+		}
+		if strings.Contains(string(raw), "<img") || strings.Contains(string(raw), "<quiz>") {
+			t.Fatalf("un-escaped HTML in webhook JSON: %s", raw)
+		}
+		var parsed struct {
+			RoomCode  string            `json:"room_code"`
+			QuizTitle string            `json:"quiz_title"`
+			EndedAt   string            `json:"ended_at"`
+			Standings []WebhookStanding `json:"standings"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("unmarshal webhook JSON: %v", err)
+		}
+		if parsed.RoomCode != r.Code || parsed.QuizTitle != "Été 2026 <quiz>" || parsed.EndedAt == "" {
+			t.Fatalf("unexpected webhook envelope: %+v", parsed)
+		}
+		for i, want := range wantNames {
+			if parsed.Standings[i].Rank != i+1 || parsed.Standings[i].Name != want || parsed.Standings[i].Score != 0 {
+				t.Fatalf("Standings[%d][%d] = %+v, want rank=%d name=%q score=0", idx, i, parsed.Standings[i], i+1, want)
+			}
+		}
+	}
+}
