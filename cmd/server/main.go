@@ -1538,7 +1538,7 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string, track
 					err := conn.Write(writeCtx, websocket.MessageText, data)
 					cancel()
 					if err != nil {
-						_ = conn.Close(websocket.StatusGoingAway, "write failed")
+						_ = conn.CloseNow()
 						return
 					}
 				case <-ticker.C:
@@ -1546,7 +1546,7 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string, track
 					err := conn.Ping(pingCtx)
 					cancel()
 					if err != nil {
-						_ = conn.Close(websocket.StatusGoingAway, "ping timeout")
+						_ = conn.CloseNow()
 						return
 					}
 				case <-room.Done():

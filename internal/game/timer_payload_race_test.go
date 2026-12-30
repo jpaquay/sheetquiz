@@ -184,6 +184,8 @@ func TestClampAnswerTextControlCharsInvalidUTF8AndBounds(t *testing.T) {
 	}{
 		{"empty", "", ""},
 		{"control chars only", "\x00\x01\x07\x1b\x1f\x7f\u0085", ""},
+		{"unicode Cf bidi and zero-width only", "\u200b\u202e\u2066\u2069\ufeff\u00ad", ""},
+		{"unicode Cf embedded stripped", "\u202ePa\u200bris\ufeff\u00ad", "Paris"},
 		{"invalid utf8 only", "\xff\xfe\xfd", ""},
 		{"ansi and nul stripped", "Café\x00\x07\x1b 🎉", "Café 🎉"},
 		{"whitespace controls normalized", "  \tfoo\n\rbar\t  ", "foo  bar"},
@@ -248,8 +250,15 @@ func TestClampAnswerTextControlCharsInvalidUTF8AndBounds(t *testing.T) {
 		t.Fatalf("expected empty_answer with sanitized text, got %+v", ack)
 	}
 
-	// Embedded control chars in valid answer still grade cleanly and never persist control bytes.
-	r.handleInbound(InboundMsg{PlayerID: p.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Text: "Pa\x00ris\x07"}, timer)
+	// Zero-width/bidi format-only submission must also be rejected as empty_answer.
+	r.handleInbound(InboundMsg{PlayerID: p.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Text: "\u200b\u202e\u2066\ufeff"}, timer)
+	ack = drainAck()
+	if ack.Accepted || ack.Reason != "empty_answer" || ack.Text != "" {
+		t.Fatalf("expected empty_answer for Cf-only text, got %+v", ack)
+	}
+
+	// Embedded control and bidi chars in valid answer still grade cleanly and never persist unsafe runes.
+	r.handleInbound(InboundMsg{PlayerID: p.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Text: "\u202ePa\x00ris\x07\u200b"}, timer)
 	ack = drainAck()
 	if !ack.Accepted || ack.Text != "Paris" {
 		t.Fatalf("expected accepted sanitized Paris, got %+v", ack)

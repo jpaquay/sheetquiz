@@ -990,9 +990,9 @@
           <button type="button" class="btn btn-secondary nav-mini-btn" data-nav-action="next" ${canNext ? '' : 'disabled'}>${SQ.esc(t('nav_next_q'))} →</button>
         </div>
         <div class="nav-quick-phases">
-          <button type="button" class="chip-pill ${s.phase === 'LOBBY' ? 'active' : ''}" data-phase="LOBBY">${SQ.esc(t('nav_jump_lobby'))}</button>
-          <button type="button" class="chip-pill ${s.phase === 'LEADERBOARD' ? 'active' : ''}" data-phase="LEADERBOARD">${SQ.esc(t('nav_jump_leaderboard'))}</button>
-          <button type="button" class="chip-pill ${s.phase === 'PODIUM' ? 'active' : ''}" data-phase="PODIUM">${SQ.esc(t('nav_jump_podium'))}</button>
+          <button type="button" class="chip-pill ${s.phase === 'LOBBY' ? 'active' : ''}" data-phase="LOBBY" aria-pressed="${s.phase === 'LOBBY' ? 'true' : 'false'}">${SQ.esc(t('nav_jump_lobby'))}</button>
+          <button type="button" class="chip-pill ${s.phase === 'LEADERBOARD' ? 'active' : ''}" data-phase="LEADERBOARD" aria-pressed="${s.phase === 'LEADERBOARD' ? 'true' : 'false'}">${SQ.esc(t('nav_jump_leaderboard'))}</button>
+          <button type="button" class="chip-pill ${s.phase === 'PODIUM' ? 'active' : ''}" data-phase="PODIUM" aria-pressed="${s.phase === 'PODIUM' ? 'true' : 'false'}">${SQ.esc(t('nav_jump_podium'))}</button>
         </div>
       `;
       quickEl.querySelectorAll('[data-nav-action]').forEach((btn) => {
@@ -1038,7 +1038,7 @@
           : '';
         return `
           <div class="nav-q-item status-${SQ.esc(st)} ${isCurrent ? 'current' : ''}">
-            <button type="button" class="nav-q-main" data-goto-idx="${q.index}">
+            <button type="button" class="nav-q-main" data-goto-idx="${q.index}"${isCurrent ? ' aria-current="true"' : ''}>
               <div class="nav-q-top">
                 <span class="nav-q-num">Q${q.index + 1}</span>
                 <span class="nav-q-status status-${SQ.esc(st)}">${SQ.esc(statusLabel)}</span>
@@ -1708,7 +1708,7 @@
           const answers = s.open_answers || [];
           const chips = answers.length
             ? answers.map((a) => `
-                <button type="button" class="open-answer-chip open-override-btn ${a.correct ? 'ok' : 'miss'}" data-override-player="${SQ.esc(a.player_id)}" data-override-next="${a.correct ? '0' : '1'}" aria-label="${SQ.esc(t(a.correct ? 'host_override_mark_miss' : 'host_override_mark_ok', { name: a.player_name }))}">
+                <button type="button" class="open-answer-chip open-override-btn ${a.correct ? 'ok' : 'miss'}" data-override-player="${SQ.esc(a.player_id)}" data-override-next="${a.correct ? '0' : '1'}" aria-pressed="${a.correct ? 'true' : 'false'}" aria-label="${SQ.esc(t(a.correct ? 'host_override_mark_miss' : 'host_override_mark_ok', { name: a.player_name }))}">
                   <span>${a.correct ? '✓' : '✗'} <strong>${SQ.esc(a.player_name)}</strong></span>
                   <span>${SQ.esc(a.text)}</span>
                 </button>

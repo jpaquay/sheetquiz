@@ -2123,7 +2123,7 @@ func clampAnswerText(raw string) string {
 				continue
 			}
 			r = ' '
-		} else if unicode.IsControl(r) {
+		} else if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		if count == 0 && unicode.IsSpace(r) {
