@@ -1341,6 +1341,10 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			r.sendPlayerAck(p.ID, false, msg.QuestionIndex, msg.Choice, msg.Text, "already_answered")
 			return // Enforce single submission per question
 		}
+		if r.QIndex < 0 || r.QIndex >= len(r.Quiz.Questions) {
+			r.sendPlayerAck(p.ID, false, msg.QuestionIndex, msg.Choice, msg.Text, "round_not_active")
+			return
+		}
 		q := r.Quiz.Questions[r.QIndex]
 		now := time.Now().UTC()
 		if now.After(r.QDeadline) {
@@ -1471,7 +1475,7 @@ func (r *Room) resolvePlayer(targetID string) *PlayerState {
 }
 
 func applyPointsMultiplier(pts int, mult float64) int {
-	if mult <= 0 || mult == 1 {
+	if math.IsNaN(mult) || math.IsInf(mult, 0) || mult <= 0 || mult == 1 {
 		return pts
 	}
 	return int(math.Round(float64(pts) * mult))

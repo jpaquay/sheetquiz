@@ -1597,12 +1597,14 @@ func authenticateWS(r *http.Request, signer *auth.Signer, roomCode string) (auth
 	roleHint := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
 	matchesHint := func(role auth.Role) bool {
 		switch roleHint {
+		case "":
+			return true
 		case "host":
 			return role == auth.RoleHost
 		case "player":
 			return role == auth.RolePlayer
 		default:
-			return true
+			return false
 		}
 	}
 
@@ -1610,6 +1612,9 @@ func authenticateWS(r *http.Request, signer *auth.Signer, roomCode string) (auth
 		if role, pid, ok := signer.Verify(tok, roomCode); ok && matchesHint(role) {
 			return role, pid, true
 		}
+		// Fail closed when an explicit token query parameter is invalid, expired,
+		// wrong-room, or mismatched with role rather than silently falling back to cookies.
+		return "", "", false
 	}
 	if roleHint != "player" {
 		if c, err := r.Cookie(auth.HostCookieName); err == nil {
