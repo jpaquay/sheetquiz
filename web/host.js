@@ -609,6 +609,7 @@
       } catch (_) {
         return;
       }
+      if (!msg || typeof msg !== 'object') return;
       handleServerMessage(msg);
     });
 

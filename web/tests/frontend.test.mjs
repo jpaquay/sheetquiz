@@ -1472,4 +1472,151 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(player.includes("const retryBtn = roomCode\n      ? `<button type=\"button\" class=\"btn btn-secondary btn-compact\" id=\"player-ws-retry-btn\">"), 'player.js must omit retry button when roomCode is cleared');
     assert.ok(host.includes("clearTimeout(reconnectTimer);\n        clearReadingTimers();\n        cancelAnimationFrame(timerRaf);"), 'host.js reset button must clear pending timers before leaving');
   });
+
+  it('hardening edge cases: control-char sanitization, reconnect ceiling, prototype-safe sessions, and malformed WS JSON guards', async () => {
+    const noop = () => {};
+    const makeStorage = () => {
+      const map = new Map();
+      return {
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => map.set(k, String(v)),
+        removeItem: (k) => map.delete(k),
+      };
+    };
+    const makeEl = () => ({
+      classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+      setAttribute: noop,
+      getAttribute: () => '',
+      addEventListener: noop,
+      removeAttribute: noop,
+      querySelectorAll: () => [],
+      textContent: '',
+      innerHTML: '',
+    });
+
+    const localStore = makeStorage();
+    const sessionStore = makeStorage();
+    const createdSockets = [];
+    class FakeWS {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 3;
+      constructor(url) {
+        this.url = url;
+        this.readyState = FakeWS.CONNECTING;
+        this.listeners = new Map();
+        createdSockets.push(this);
+      }
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) || [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatch(type, ev = {}) {
+        for (const fn of [...(this.listeners.get(type) || [])]) fn(ev);
+      }
+      send() {}
+      close() { this.readyState = FakeWS.CLOSED; }
+      simulateOpen() { this.readyState = FakeWS.OPEN; this.dispatch('open'); }
+      simulateMessage(data) { this.dispatch('message', { data }); }
+    }
+
+    const sandbox = {
+      window: {
+        location: { href: 'https://quiz.netdev.be/host', origin: 'https://quiz.netdev.be', protocol: 'https:', hostname: 'quiz.netdev.be', pathname: '/host', search: '' },
+        addEventListener: noop,
+        dispatchEvent: noop,
+        matchMedia: () => ({ matches: false, addEventListener: noop }),
+      },
+      document: {
+        documentElement: { lang: 'en', setAttribute: noop, getAttribute: () => 'dark', removeAttribute: noop },
+        getElementById: () => makeEl(),
+        querySelector: () => makeEl(),
+        querySelectorAll: () => [],
+        createElement: () => makeEl(),
+      },
+      navigator: { language: 'en-US' },
+      localStorage: localStore,
+      sessionStorage: sessionStore,
+      HTMLDialogElement: { prototype: { closedBy: '' } },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      WebSocket: FakeWS,
+      URL,
+      Uint8Array,
+      DataView,
+      ArrayBuffer,
+      Image: class {},
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({ gemini_live_enabled: true, model: 'gemini-4-live', default_voice: 'Puck', available_voices: ['Puck'], sample_rate: 24000 }),
+      }),
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: noop,
+    };
+    sandbox.window.window = sandbox.window;
+    vm.createContext(sandbox);
+    vm.runInContext(readWeb('i18n.js'), sandbox);
+    vm.runInContext(readWeb('sound.js'), sandbox);
+    vm.runInContext(readWeb('core.js'), sandbox);
+    vm.runInContext(readWeb('voice.js'), sandbox);
+
+    const { SheetQuiz: SQ, SheetQuizVoice: voice } = sandbox.window;
+
+    // Control characters stripped by esc() while preserving tab/newline/CR.
+    assert.equal(SQ.esc('A\x00\x07\x1b\x7fB\t\nC'), 'AB\t\nC');
+
+    // Control characters rejected by safeImageUrl() including GCS URLs.
+    assert.equal(SQ.safeImageUrl('https://storage.googleapis.com/bkt/a\x00.png'), '');
+    assert.equal(SQ.safeImageUrl('https://example.com/a\nb.png'), '');
+
+    // reconnectDelayWithJitter strictly respects maxDelay and non-finite/negative inputs.
+    for (let i = 0; i < 20; i++) {
+      const capped = SQ.reconnectDelayWithJitter(50000, 4000);
+      assert.ok(Number.isFinite(capped.waitMs) && capped.waitMs >= 3000 && capped.waitMs <= 4000, `unexpected waitMs=${capped.waitMs}`);
+      assert.equal(capped.nextDelay, 4000);
+    }
+    const inf = SQ.reconnectDelayWithJitter(Infinity, 5000);
+    assert.ok(Number.isFinite(inf.waitMs) && inf.waitMs <= 5000 && inf.nextDelay <= 5000);
+    const negCap = SQ.reconnectDelayWithJitter(1000, -50);
+    assert.ok(negCap.waitMs >= 750 && negCap.waitMs <= 1250 && negCap.nextDelay === 2000);
+
+    // Prototype-pollution resilience in session storage helpers.
+    localStore.setItem('sheetquiz_player_sessions', '{"__proto__":{"token":"evil"},"constructor":{"token":"evil"},"GOOD":{"token":"ok-tok"},"BAD":{"token":123},"FUTURE":{"token":"x","savedAt":null}}');
+    assert.equal(SQ.loadSession('__proto__'), null);
+    assert.equal(SQ.loadSession('constructor'), null);
+    assert.equal(SQ.loadSession('toString'), null);
+    assert.equal(SQ.loadSession('BAD'), null);
+    assert.equal(SQ.loadSession('GOOD').token, 'ok-tok');
+    localStore.setItem('sheetquiz_player_sessions', '["not-an-object"]');
+    assert.equal(SQ.loadSession('GOOD'), null);
+    sessionStore.setItem('sheetquiz_session', '"string-session"');
+    assert.equal(SQ.loadSession('GOOD'), null);
+
+    // trapFocusInContainer handles null event safely.
+    assert.doesNotThrow(() => SQ.trapFocusInContainer(null, { querySelectorAll: () => [] }));
+
+    // host.js, player.js, and voice.js guard non-object WS JSON payloads.
+    for (const file of ['host.js', 'player.js', 'voice.js']) {
+      assert.ok(readWeb(file).includes("if (!msg || typeof msg !== 'object') return;"), `${file} must ignore non-object WS JSON payloads`);
+    }
+
+    // voice.js handles JSON null, non-string TRANSCRIPT.text, and non-string ERROR.error without throwing.
+    voice.setRoom('TEST', 'tok-1');
+    const p = voice.speakQuestion({ type: 'mcq', prompt: 'Q?', options: ['A', 'B'] }, 0, 1, 'en');
+    for (let i = 0; i < 20 && createdSockets.length === 0; i++) await Promise.resolve();
+    const sock = createdSockets[0];
+    sock.simulateOpen();
+    await p;
+    assert.doesNotThrow(() => {
+      sock.simulateMessage('null');
+      sock.simulateMessage('123');
+      sock.simulateMessage(JSON.stringify({ type: 'SPEAKING_START', request_id: 1 }));
+      sock.simulateMessage(JSON.stringify({ type: 'TRANSCRIPT', text: 42, request_id: 1 }));
+      sock.simulateMessage(JSON.stringify({ type: 'ERROR', error: { nested: true } }));
+    });
+    assert.equal(voice.getState().transcript, '');
+    assert.equal(voice.getState().state, 'idle');
+  });
 });

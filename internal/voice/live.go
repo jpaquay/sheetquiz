@@ -827,9 +827,10 @@ func newUpstreamBridge(cfg Config, ctrlCh, audioCh chan outFrame, writerDone <-c
 }
 
 // transitionLocked validates and applies a state change while holding b.mu.
-// Self-transitions are idempotent no-ops. Transitions out of StateClosed are rejected.
+// Self-transitions on valid states are idempotent no-ops. Transitions out of StateClosed
+// or to/from unknown states are rejected.
 func (b *upstreamBridge) transitionLocked(next BridgeState) bool {
-	if b.state == next {
+	if b.state == next && isValidState(next) {
 		return true
 	}
 	if !isValidTransition(b.state, next) {
@@ -1209,7 +1210,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 
 		// Emit SPEAKING_START before writing the turn so the client accepts incoming
 		// audio/transcript/turnComplete frames even if Gemini responds immediately.
-		b.emitSpeakingStart(qIndex, voice, lang, requestID)
+		b.emitSpeakingStartForEpoch(qIndex, voice, lang, requestID, reuseEpoch)
 
 		wCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err := conn.Write(wCtx, websocket.MessageText, raw)
@@ -1339,7 +1340,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	b.wg.Add(1)
 	b.mu.Unlock()
 
-	b.emitSpeakingStart(qIndex, voice, lang, requestID)
+	b.emitSpeakingStartForEpoch(qIndex, voice, lang, requestID, epoch)
 	go b.readUpstreamLoop(newConn, epoch)
 
 	wCtx, cancel := context.WithTimeout(dialCtx, 10*time.Second)
@@ -1364,7 +1365,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 }
 
 func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice, resumeHandle string, startEpoch uint64) (*websocket.Conn, error) {
-	conn, err := b.dialAndSetup(ctx, lang, voice, resumeHandle)
+	conn, err := b.dialAndSetupForEpoch(ctx, lang, voice, resumeHandle, startEpoch)
 	if err == nil {
 		if resumeHandle != "" {
 			b.reconnectSuccesses.Add(1)
@@ -1441,7 +1442,7 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 			b.sendStatusForEpoch("resuming", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries), startEpoch)
 		}
 
-		conn, err = b.dialAndSetup(ctx, lang, voice, resumeHandle)
+		conn, err = b.dialAndSetupForEpoch(ctx, lang, voice, resumeHandle, startEpoch)
 		if err == nil {
 			b.reconnectSuccesses.Add(1)
 			return conn, nil
@@ -1473,6 +1474,10 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 }
 
 func (b *upstreamBridge) emitSpeakingStart(qIndex int, voice, lang string, requestID int64) {
+	b.emitSpeakingStartForEpoch(qIndex, voice, lang, requestID, 0)
+}
+
+func (b *upstreamBridge) emitSpeakingStartForEpoch(qIndex int, voice, lang string, requestID int64, frameEpoch uint64) {
 	ev := map[string]any{
 		"type":           "SPEAKING_START",
 		"question_index": qIndex,
@@ -1482,10 +1487,14 @@ func (b *upstreamBridge) emitSpeakingStart(qIndex int, voice, lang string, reque
 	if requestID != 0 {
 		ev["request_id"] = requestID
 	}
-	b.sendControlJSON(ev)
+	b.sendControlJSONForEpoch(ev, frameEpoch)
 }
 
 func (b *upstreamBridge) dialAndSetup(ctx context.Context, lang, voice, resumeHandle string) (*websocket.Conn, error) {
+	return b.dialAndSetupForEpoch(ctx, lang, voice, resumeHandle, 0)
+}
+
+func (b *upstreamBridge) dialAndSetupForEpoch(ctx context.Context, lang, voice, resumeHandle string, frameEpoch uint64) (*websocket.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
@@ -1569,7 +1578,7 @@ func (b *upstreamBridge) dialAndSetup(ctx context.Context, lang, voice, resumeHa
 		}
 	}
 
-	b.sendStatus("connected", "")
+	b.sendStatusForEpoch("connected", "", frameEpoch)
 	return conn, nil
 }
 
@@ -1585,10 +1594,48 @@ func sanitizeClientVoiceError(err error) string {
 	return "voice service temporarily unavailable"
 }
 
+const (
+	maxGeminiErrorMsgRunes = 512
+	maxResumeHandleBytes   = 4096
+)
+
+func sanitizeControlText(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	runes := 0
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if maxRunes > 0 && runes >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isValidResumeHandle(handle string) bool {
+	if handle == "" || len(handle) > maxResumeHandleBytes {
+		return false
+	}
+	for i := 0; i < len(handle); i++ {
+		if handle[i] < 0x21 || handle[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func formatGeminiError(e *geminiErrorPayload) error {
-	msg := strings.TrimSpace(e.Message)
+	msg := sanitizeControlText(e.Message, maxGeminiErrorMsgRunes)
 	if msg == "" {
-		msg = strings.TrimSpace(e.Status)
+		msg = sanitizeControlText(e.Status, maxGeminiErrorMsgRunes)
 	}
 	if msg == "" {
 		msg = "unknown upstream error"
@@ -1705,7 +1752,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 			continue
 		}
 
-		if msg.SessionResumptionUpdate != nil && msg.SessionResumptionUpdate.NewHandle != "" {
+		if msg.SessionResumptionUpdate != nil && isValidResumeHandle(msg.SessionResumptionUpdate.NewHandle) {
 			b.mu.Lock()
 			if b.conn == conn && b.epoch == epoch {
 				b.resumeHandle = msg.SessionResumptionUpdate.NewHandle

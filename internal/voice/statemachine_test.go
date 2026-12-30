@@ -637,3 +637,149 @@ func TestZeroGoroutineLeakOnCloseStopAndCancel(t *testing.T) {
 	}
 	t.Fatalf("goroutine leak detected: baseline=%d final=%d", baseline, runtime.NumGoroutine())
 }
+
+func TestStateMachineRejectsMalformedStatesAndDefaultSleepCancelPrecedence(t *testing.T) {
+	if isValidState("") || isValidState("bogus") {
+		t.Fatal("empty/unknown state must be invalid")
+	}
+	if isValidTransition("bogus", "bogus") {
+		t.Fatal("self-transition on unknown state must be rejected")
+	}
+	if isValidTransition(StateIdle, "bogus") || isValidTransition(StateIdle, "") {
+		t.Fatal("transition to unknown/empty state must be rejected")
+	}
+	if isValidTransition(StateClosed, StateClosed) {
+		t.Fatal("closed->closed transition must not be valid in transition table")
+	}
+
+	b := newUpstreamBridge(Config{}, make(chan outFrame, 8), make(chan outFrame, 8), make(chan struct{}))
+	b.mu.Lock()
+	if b.transitionLocked("bogus") || b.transitionLocked("") {
+		t.Fatal("bridge must reject malformed target states")
+	}
+	if b.state != StateIdle {
+		t.Fatalf("bridge state mutated to %q", b.state)
+	}
+	// Corrupt state directly to ensure self-transition guard rejects unknown states too.
+	b.state = "bogus"
+	if b.transitionLocked("bogus") {
+		t.Fatal("self-transition on corrupted unknown state must be rejected")
+	}
+	b.state = StateIdle
+	b.mu.Unlock()
+	if got := b.Metrics().InvalidTransitions; got != 3 {
+		t.Fatalf("InvalidTransitions = %d, want 3", got)
+	}
+	// Double Close remains idempotent with zero extra invalid transitions.
+	b.Close()
+	b.Close()
+	if got := b.Metrics().InvalidTransitions; got != 3 {
+		t.Fatalf("double Close incremented InvalidTransitions to %d", got)
+	}
+
+	// Already-canceled context takes deterministic precedence over duration in defaultSleep.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := defaultSleep(ctx, 5*time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("defaultSleep canceled = %v, want context.Canceled", err)
+	}
+	if err := defaultSleep(context.Background(), 0); err != nil {
+		t.Fatalf("defaultSleep zero duration = %v, want nil", err)
+	}
+	if err := defaultSleep(nil, 0); err != nil {
+		t.Fatalf("defaultSleep nil ctx zero duration = %v, want nil", err)
+	}
+}
+
+func TestVoiceEpochFencedDialAndSpeakingStartAndMalformedUpstreamEvents(t *testing.T) {
+	// 1. formatGeminiError strips control chars and bounds length.
+	longMsg := strings.Repeat("a", maxGeminiErrorMsgRunes+100) + "\r\n\x1b[31mINJECT"
+	errMsg := formatGeminiError(&geminiErrorPayload{Code: 500, Message: longMsg}).Error()
+	if strings.ContainsAny(errMsg, "\r\n\x1b") {
+		t.Fatalf("formatGeminiError leaked control chars: %q", errMsg)
+	}
+	if len(errMsg) > maxGeminiErrorMsgRunes+64 {
+		t.Fatalf("formatGeminiError exceeded length bound: len=%d", len(errMsg))
+	}
+
+	// 2. isValidResumeHandle rejects empty, control chars, whitespace, and oversized handles.
+	if isValidResumeHandle("") || isValidResumeHandle("bad\nhandle") || isValidResumeHandle("bad handle") || isValidResumeHandle(strings.Repeat("x", maxResumeHandleBytes+1)) {
+		t.Fatal("invalid resume handles must be rejected")
+	}
+	if !isValidResumeHandle("valid-handle_123.abc") {
+		t.Fatal("valid resume handle rejected")
+	}
+
+	// 3. Stale-epoch emitSpeakingStartForEpoch and dialAndSetupForEpoch drop stale control frames.
+	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{}}`))
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		// Emit malformed upstream resume handle + malformed JSON null + error with control chars.
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"sessionResumptionUpdate":{"newHandle":"bad\r\nhandle"}}`))
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`null`))
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"error":{"code":502,"message":"boom\r\nfake"}}`))
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer mockGemini.Close()
+
+	ctrlCh := make(chan outFrame, 32)
+	audioCh := make(chan outFrame, 32)
+	writerDone := make(chan struct{})
+	defer close(writerDone)
+
+	b := newUpstreamBridge(Config{
+		APIKey:              "test-key",
+		Endpoint:            "ws" + strings.TrimPrefix(mockGemini.URL, "http"),
+		Model:               DefaultModel,
+		Voice:               DefaultVoice,
+		IdleUpstreamTimeout: 3 * time.Second,
+	}, ctrlCh, audioCh, writerDone)
+	defer b.Close()
+
+	b.mu.Lock()
+	b.epoch = 5
+	b.mu.Unlock()
+
+	b.emitSpeakingStartForEpoch(0, DefaultVoice, "en", 1, 4)
+	if len(ctrlCh) != 0 {
+		t.Fatalf("stale SPEAKING_START leaked: %d frames", len(ctrlCh))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	staleConn, err := b.dialAndSetupForEpoch(ctx, "en", DefaultVoice, "", 4)
+	if err != nil {
+		t.Fatalf("dialAndSetupForEpoch: %v", err)
+	}
+	_ = staleConn.CloseNow()
+	if len(ctrlCh) != 0 {
+		t.Fatalf("stale STATUS:connected leaked from dialAndSetupForEpoch: %s", string((<-ctrlCh).data))
+	}
+
+	// Valid turn receives malformed resume handle (ignored), JSON null (ignored), and sanitized error.
+	if err := b.Speak(ctx, "en", DefaultVoice, "Malformed test", 0, 9); err != nil {
+		t.Fatalf("Speak: %v", err)
+	}
+	b.wg.Wait()
+
+	b.mu.Lock()
+	rh := b.resumeHandle
+	lastErr := b.lastError
+	b.mu.Unlock()
+	if rh != "" {
+		t.Fatalf("expected invalid resume handle to be ignored, got %q", rh)
+	}
+	if strings.ContainsAny(lastErr, "\r\n") || !strings.Contains(lastErr, "boomfake") {
+		t.Fatalf("expected sanitized lastError without CR/LF, got %q", lastErr)
+	}
+}

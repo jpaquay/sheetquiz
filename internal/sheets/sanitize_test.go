@@ -18,7 +18,8 @@ func TestSanitizeSheetTextAndParseRowsHardening(t *testing.T) {
 		{"preserves ZWJ emoji", "Family 👨\u200d👩\u200d👧 Quiz", "Family 👨\u200d👩\u200d👧 Quiz"},
 		{"preserves ZWNJ", "می\u200cروم", "می\u200cروم"},
 		{"drops invalid utf8 byte", "A\xffB", "AB"},
-		{"format and control only becomes empty", "\x00\u200b\u202e\ufeff", ""},
+		{"strips unicode tags line separators word joiner", "Hi\u180e\u2028\u2029\u2060\u2061\u206f\U000e0001\U000e007f!", "Hi!"},
+		{"format and control only becomes empty", "\x00\u200b\u202e\ufeff\u2060\U000e0001", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -68,5 +69,15 @@ func TestSanitizeSheetTextAndParseRowsHardening(t *testing.T) {
 		{"text", "Valid?", "\u200b\u202e\x00"},
 	}); err == nil {
 		t.Fatal("expected error when open question correct_answer becomes empty after sanitization")
+	}
+
+	for _, badURL := range []string{
+		"https://example.com/a\u2028b.png",
+		"https://example.com/a\u2060b.png",
+		"https://example.com/a\U000e0001b.png",
+	} {
+		if err := validateHTTPSURL(badURL, true); err == nil {
+			t.Fatalf("validateHTTPSURL(%q) should reject unsafe format runes", badURL)
+		}
 	}
 }

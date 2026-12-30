@@ -1558,14 +1558,22 @@ func indexHeaders(row []string) map[string]int {
 }
 
 func isUnsafeFormatRune(r rune) bool {
+	if r >= '\U000e0000' && r <= '\U000e007f' {
+		// Unicode Tags block (invisible ASCII smuggling / prompt injection).
+		return true
+	}
 	switch r {
 	case '\u00ad', // soft hyphen
 		'\u061c',           // Arabic letter mark
+		'\u180e',           // Mongolian vowel separator
 		'\u200b',           // zero-width space
 		'\u200e', '\u200f', // LRM / RLM
+		'\u2028', '\u2029', // line / paragraph separators
 		'\u202a', '\u202b', '\u202c', '\u202d', // bidi embeddings/overrides
 		'\u202e',
+		'\u2060', '\u2061', '\u2062', '\u2063', '\u2064', // word joiner & invisible math operators
 		'\u2066', '\u2067', '\u2068', '\u2069', // bidi isolates
+		'\u206a', '\u206b', '\u206c', '\u206d', '\u206e', '\u206f', // deprecated format controls
 		'\ufeff',                     // BOM / ZWNBSP
 		'\ufff9', '\ufffa', '\ufffb': // interlinear annotation controls
 		return true
