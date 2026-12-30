@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"strconv"
@@ -64,7 +65,7 @@ func ParseAdminEmails(raw string) map[string]struct{} {
 	out := make(map[string]struct{})
 	for _, part := range strings.Split(raw, ",") {
 		email := strings.ToLower(strings.TrimSpace(part))
-		if email != "" {
+		if email != "" && !hasUnsafeHeaderRune(email) && !strings.ContainsAny(email, " \t\r\n") {
 			out[email] = struct{}{}
 		}
 	}
@@ -140,11 +141,15 @@ func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 // SignProxyAssertion signs an HMAC-SHA256 attestation binding now's Unix timestamp and the SHA-256 of iapJWT.
 // Format: "<unix_ts>.<hex_hmac_sha256(key=proxySubkey(secret), msg=ts+\n+sha256hex(iapJWT))>".
 func SignProxyAssertion(secret []byte, iapJWT string, now time.Time) string {
-	if len(secret) == 0 || strings.TrimSpace(iapJWT) == "" {
+	if len(secret) == 0 || len(iapJWT) > maxIAPTokenLen || strings.TrimSpace(iapJWT) == "" || strings.ContainsAny(iapJWT, " \t\r\n") {
+		return ""
+	}
+	unixNow := now.UTC().Unix()
+	if unixNow <= 0 {
 		return ""
 	}
 	proxyKey := DeriveSubkey(secret, subkeyLabelProxyHMAC)
-	ts := strconv.FormatInt(now.UTC().Unix(), 10)
+	ts := strconv.FormatInt(unixNow, 10)
 	msg := proxyAssertionMessage(ts, iapJWT)
 	mac := hmac.New(sha256.New, proxyKey)
 	_, _ = mac.Write([]byte(msg))
@@ -165,7 +170,7 @@ func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now 
 	}
 	iapJWT = strings.TrimSpace(iapJWT)
 	proxyAuth = strings.TrimSpace(proxyAuth)
-	if iapJWT == "" || proxyAuth == "" {
+	if iapJWT == "" || proxyAuth == "" || strings.ContainsAny(iapJWT, " \t\r\n") {
 		return false
 	}
 	parts := strings.Split(proxyAuth, ".")
@@ -173,11 +178,18 @@ func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now 
 		return false
 	}
 	ts, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || ts <= 0 {
+	if err != nil || ts <= 0 || strconv.FormatInt(ts, 10) != parts[0] {
 		return false
 	}
-	diff := now.UTC().Unix() - ts
-	if diff < -proxyAuthMaxSkewSec || diff > proxyAuthMaxSkewSec {
+	unixNow := now.UTC().Unix()
+	if ts > unixNow {
+		if ts-unixNow > proxyAuthMaxSkewSec {
+			return false
+		}
+	} else if unixNow-ts > proxyAuthMaxSkewSec {
+		return false
+	}
+	if !isLowerHex(parts[1]) {
 		return false
 	}
 	gotMAC, err := hex.DecodeString(parts[1])
@@ -187,6 +199,57 @@ func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now 
 	expected := hmac.New(sha256.New, proxyKey)
 	_, _ = expected.Write([]byte(proxyAssertionMessage(parts[0], iapJWT)))
 	return hmac.Equal(gotMAC, expected.Sum(nil))
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasUnsafeHeaderRune(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func singleHeaderValue(h http.Header, name string) (val string, ok bool) {
+	if h == nil {
+		return "", true
+	}
+	for _, raw := range h.Values(name) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if val != "" {
+			return "", false
+		}
+		val = trimmed
+	}
+	return val, true
+}
+
+func isExpiredWithSkew(exp, unixNow, skew int64) bool {
+	if unixNow < math.MinInt64+skew {
+		return false
+	}
+	return exp <= unixNow-skew
+}
+
+func isFutureWithSkew(ts, unixNow, skew int64) bool {
+	if unixNow > math.MaxInt64-skew {
+		return false
+	}
+	return ts > unixNow+skew
 }
 
 func proxyAssertionMessage(ts, iapJWT string) string {
@@ -215,17 +278,26 @@ func (v *IAPVerifier) VerifyRequest(ctx context.Context, r *http.Request) (*IAPI
 		return nil, ErrIAPMissingHeader
 	}
 	now := v.now().UTC()
-	if token := strings.TrimSpace(r.Header.Get(IAPAssertionHeader)); token != "" {
+	token, ok := singleHeaderValue(r.Header, IAPAssertionHeader)
+	if !ok {
+		return nil, ErrIAPInvalidToken
+	}
+	if token != "" {
 		return v.VerifyToken(ctx, token, now)
 	}
 
-	proxiedJWT := strings.TrimSpace(r.Header.Get(ProxyIAPAssertionHeader))
-	proxyAuth := strings.TrimSpace(r.Header.Get(ProxyAuthHeader))
-	if len(v.proxyKey) > 0 && proxiedJWT != "" && proxyAuth != "" {
-		if !verifyProxyAssertionWithKey(v.proxyKey, proxiedJWT, proxyAuth, now) {
+	if len(v.proxyKey) > 0 {
+		proxiedJWT, okJWT := singleHeaderValue(r.Header, ProxyIAPAssertionHeader)
+		proxyAuth, okAuth := singleHeaderValue(r.Header, ProxyAuthHeader)
+		if !okJWT || !okAuth {
 			return nil, ErrIAPInvalidProxyAuth
 		}
-		return v.VerifyToken(ctx, proxiedJWT, now)
+		if proxiedJWT != "" && proxyAuth != "" {
+			if !verifyProxyAssertionWithKey(v.proxyKey, proxiedJWT, proxyAuth, now) {
+				return nil, ErrIAPInvalidProxyAuth
+			}
+			return v.VerifyToken(ctx, proxiedJWT, now)
+		}
 	}
 
 	return nil, ErrIAPMissingHeader
@@ -233,7 +305,7 @@ func (v *IAPVerifier) VerifyRequest(ctx context.Context, r *http.Request) (*IAPI
 
 // VerifyToken cryptographically verifies a raw ES256 IAP JWT assertion.
 func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Time) (*IAPIdentity, error) {
-	if len(token) == 0 || len(token) > maxIAPTokenLen || strings.ContainsAny(token, " \t\r\n") {
+	if len(token) == 0 || len(token) > maxIAPTokenLen || strings.ContainsAny(token, " \t\r\n") || hasUnsafeHeaderRune(token) {
 		return nil, ErrIAPInvalidToken
 	}
 	parts := strings.Split(token, ".")
@@ -246,10 +318,17 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		return nil, ErrIAPInvalidToken
 	}
 	var header struct {
-		Alg string `json:"alg"`
-		Kid string `json:"kid"`
+		Alg  string   `json:"alg"`
+		Kid  string   `json:"kid"`
+		Crit []string `json:"crit"`
 	}
-	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Alg != "ES256" || header.Kid == "" || len(header.Kid) > maxIAPKidLen {
+	if err := json.Unmarshal(headerBytes, &header); err != nil ||
+		header.Alg != "ES256" ||
+		header.Kid == "" ||
+		len(header.Kid) > maxIAPKidLen ||
+		len(header.Crit) > 0 ||
+		hasUnsafeHeaderRune(header.Kid) ||
+		strings.ContainsAny(header.Kid, " \t\r\n") {
 		return nil, ErrIAPInvalidToken
 	}
 
@@ -293,12 +372,15 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 	if !v.matchesAudience(claims.Aud) {
 		return nil, ErrIAPInvalidAudience
 	}
-	// Allow 30s clock skew on exp/iat/nbf and require valid iat/exp bounds.
-	unixNow := now.Unix()
-	if claims.Exp <= 0 || claims.Exp <= unixNow-30 || claims.Iat <= 0 || claims.Iat > unixNow+30 || claims.Exp <= claims.Iat {
+	// Allow 30s clock skew on exp/iat/nbf and require valid iat/nbf/exp bounds.
+	unixNow := now.UTC().Unix()
+	if claims.Exp <= 0 || isExpiredWithSkew(claims.Exp, unixNow, 30) || claims.Iat <= 0 || isFutureWithSkew(claims.Iat, unixNow, 30) || claims.Exp <= claims.Iat {
 		return nil, ErrIAPInvalidToken
 	}
-	if claims.Nbf < 0 || (claims.Nbf > 0 && claims.Nbf > unixNow+30) {
+	if claims.Nbf < 0 || (claims.Nbf > 0 && (isFutureWithSkew(claims.Nbf, unixNow, 30) || claims.Nbf >= claims.Exp)) {
+		return nil, ErrIAPInvalidToken
+	}
+	if hasUnsafeHeaderRune(claims.Email) || hasUnsafeHeaderRune(claims.Sub) {
 		return nil, ErrIAPInvalidToken
 	}
 
@@ -432,6 +514,8 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 			Kid string `json:"kid"`
 			Kty string `json:"kty"`
 			Crv string `json:"crv"`
+			Use string `json:"use"`
+			Alg string `json:"alg"`
 			X   string `json:"x"`
 			Y   string `json:"y"`
 		} `json:"keys"`
@@ -442,7 +526,10 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 
 	parsed := make(map[string]*ecdsa.PublicKey, len(jwks.Keys))
 	for _, k := range jwks.Keys {
-		if k.Kty != "EC" || k.Crv != "P-256" || k.Kid == "" {
+		if k.Kty != "EC" || k.Crv != "P-256" || k.Kid == "" || len(k.Kid) > maxIAPKidLen || hasUnsafeHeaderRune(k.Kid) || strings.ContainsAny(k.Kid, " \t\r\n") {
+			continue
+		}
+		if (k.Use != "" && k.Use != "sig") || (k.Alg != "" && k.Alg != "ES256") {
 			continue
 		}
 		xBytes, err1 := base64.RawURLEncoding.DecodeString(k.X)

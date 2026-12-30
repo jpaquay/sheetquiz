@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -730,4 +731,204 @@ func TestGoogleOAuthNonceVerificationRevokeRecoveryAndDuplicateParamsRace(t *tes
 	if _, ok := goAuth.ReadSession(badSessReq); ok {
 		t.Fatal("ReadSession must reject access token with control chars")
 	}
+}
+
+func TestIAPHeaderSmugglingClaimBoundsAndJWKFilteringRace(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	xBytes, yBytes := make([]byte, 32), make([]byte, 32)
+	priv.PublicKey.X.FillBytes(xBytes)
+	priv.PublicKey.Y.FillBytes(yBytes)
+	xB64 := base64.RawURLEncoding.EncodeToString(xBytes)
+	yB64 := base64.RawURLEncoding.EncodeToString(yBytes)
+
+	jwkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{
+				{"kid": "k-enc", "kty": "EC", "crv": "P-256", "use": "enc", "x": xB64, "y": yB64},
+				{"kid": "k-es384", "kty": "EC", "crv": "P-256", "alg": "ES384", "x": xB64, "y": yB64},
+				{"kid": "k-bad\r\n", "kty": "EC", "crv": "P-256", "x": xB64, "y": yB64},
+				{"kid": strings.Repeat("z", maxIAPKidLen+1), "kty": "EC", "crv": "P-256", "x": xB64, "y": yB64},
+				{"kid": "k-sig", "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256", "x": xB64, "y": yB64},
+			},
+		})
+	}))
+	defer jwkSrv.Close()
+
+	// ParseAdminEmails drops entries containing control characters or internal whitespace.
+	admins := ParseAdminEmails("admin@example.com, bad\r\n@example.com, bad email@example.com, \x00evil@example.com")
+	if len(admins) != 1 {
+		t.Fatalf("ParseAdminEmails len = %d, want 1 (%v)", len(admins), admins)
+	}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nowUnix := now.Unix()
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	verifier := NewIAPVerifier(IAPConfig{
+		Required:          true,
+		Audience:          "/projects/1/apps/sq",
+		AdminEmails:       admins,
+		JWKURL:            jwkSrv.URL,
+		ProxySharedSecret: secret,
+	})
+	verifier.now = func() time.Time { return now }
+
+	validJWT := signTestIAPJWT(t, priv, "k-sig", map[string]any{
+		"iss":   iapIssuer,
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"iat":   nowUnix - 5,
+		"nbf":   nowUnix - 5,
+		"exp":   nowUnix + 300,
+	})
+
+	// 1. Duplicate non-empty IAP assertion and proxy headers fail closed.
+	dupDirect := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	dupDirect.Header.Add(IAPAssertionHeader, "garbage")
+	dupDirect.Header.Add(IAPAssertionHeader, validJWT)
+	if _, err := verifier.VerifyRequest(context.Background(), dupDirect); !errors.Is(err, ErrIAPInvalidToken) {
+		t.Fatalf("duplicate IAP header err = %v, want ErrIAPInvalidToken", err)
+	}
+
+	sig := SignProxyAssertion(secret, validJWT, now)
+	dupProxyJWT := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	dupProxyJWT.Header.Add(ProxyIAPAssertionHeader, validJWT)
+	dupProxyJWT.Header.Add(ProxyIAPAssertionHeader, validJWT)
+	dupProxyJWT.Header.Set(ProxyAuthHeader, sig)
+	if _, err := verifier.VerifyRequest(context.Background(), dupProxyJWT); !errors.Is(err, ErrIAPInvalidProxyAuth) {
+		t.Fatalf("duplicate proxy JWT header err = %v, want ErrIAPInvalidProxyAuth", err)
+	}
+
+	dupProxyAuth := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	dupProxyAuth.Header.Set(ProxyIAPAssertionHeader, validJWT)
+	dupProxyAuth.Header.Add(ProxyAuthHeader, "bad")
+	dupProxyAuth.Header.Add(ProxyAuthHeader, sig)
+	if _, err := verifier.VerifyRequest(context.Background(), dupProxyAuth); !errors.Is(err, ErrIAPInvalidProxyAuth) {
+		t.Fatalf("duplicate proxy auth header err = %v, want ErrIAPInvalidProxyAuth", err)
+	}
+
+	// 2. Non-canonical timestamp, uppercase hex MAC, and non-positive/oversized SignProxyAssertion fail closed.
+	dot := strings.IndexByte(sig, '.')
+	macHex := sig[dot+1:]
+	for _, badSig := range []string{
+		"+" + sig,
+		"0" + sig,
+		sig[:dot+1] + strings.ToUpper(macHex),
+		"9223372036854775807." + macHex,
+	} {
+		if VerifyProxyAssertion(secret, validJWT, badSig, now) {
+			t.Fatalf("expected non-canonical/overflow proxyAuth %q to fail", badSig)
+		}
+	}
+	if SignProxyAssertion(secret, validJWT, time.Unix(0, 0).UTC()) != "" {
+		t.Fatal("SignProxyAssertion must reject ts <= 0")
+	}
+	if SignProxyAssertion(secret, validJWT+" \n", now) != "" {
+		t.Fatal("SignProxyAssertion must reject whitespace/newline JWT")
+	}
+	if SignProxyAssertion(secret, strings.Repeat("a", maxIAPTokenLen+1), now) != "" {
+		t.Fatal("SignProxyAssertion must reject oversized JWT")
+	}
+
+	// 3. Unsupported RFC 7515 crit header, kid control chars, nbf >= exp, and control chars in claims fail closed.
+	// crit header signed properly.
+	critHdr, _ := json.Marshal(map[string]any{"alg": "ES256", "kid": "k-sig", "crit": []string{"exp"}})
+	validPay, _ := json.Marshal(map[string]any{
+		"iss": iapIssuer, "aud": "/projects/1/apps/sq", "sub": "u1", "email": "admin@example.com",
+		"iat": nowUnix - 5, "exp": nowUnix + 300,
+	})
+	critIn := base64.RawURLEncoding.EncodeToString(critHdr) + "." + base64.RawURLEncoding.EncodeToString(validPay)
+	critTok := signRawES256(t, priv, critIn)
+	if _, err := verifier.VerifyToken(context.Background(), critTok, now); !errors.Is(err, ErrIAPInvalidToken) {
+		t.Fatalf("expected crit header JWT to fail with ErrIAPInvalidToken, got %v", err)
+	}
+
+	// nbf >= exp with both within skew window must fail closed.
+	nbfAfterExp := signTestIAPJWT(t, priv, "k-sig", map[string]any{
+		"iss": iapIssuer, "aud": "/projects/1/apps/sq", "sub": "u1", "email": "admin@example.com",
+		"iat": nowUnix - 20, "nbf": nowUnix + 10, "exp": nowUnix + 5,
+	})
+	if _, err := verifier.VerifyToken(context.Background(), nbfAfterExp, now); !errors.Is(err, ErrIAPInvalidToken) {
+		t.Fatalf("expected nbf >= exp JWT to fail with ErrIAPInvalidToken, got %v", err)
+	}
+
+	// Control characters inside email or sub claims must fail closed.
+	for _, tc := range []map[string]any{
+		{"iss": iapIssuer, "aud": "/projects/1/apps/sq", "sub": "u1\r\ninject", "email": "admin@example.com", "iat": nowUnix - 5, "exp": nowUnix + 300},
+		{"iss": iapIssuer, "aud": "/projects/1/apps/sq", "sub": "u1", "email": "admin\x00@example.com", "iat": nowUnix - 5, "exp": nowUnix + 300},
+	} {
+		tok := signTestIAPJWT(t, priv, "k-sig", tc)
+		if _, err := verifier.VerifyToken(context.Background(), tok, now); !errors.Is(err, ErrIAPInvalidToken) {
+			t.Fatalf("expected control-char claim JWT to fail with ErrIAPInvalidToken, got %v", err)
+		}
+	}
+
+	// 4. JWK filtering skipped non-sig, non-ES256, control-char, and oversized kids while keeping k-sig.
+	for _, skippedKid := range []string{"k-enc", "k-es384"} {
+		tok := signTestIAPJWT(t, priv, skippedKid, map[string]any{
+			"iss": iapIssuer, "aud": "/projects/1/apps/sq", "sub": "u1", "email": "admin@example.com",
+			"iat": nowUnix - 5, "exp": nowUnix + 300,
+		})
+		if _, err := verifier.VerifyToken(context.Background(), tok, now); !errors.Is(err, ErrIAPUnknownKey) {
+			t.Fatalf("expected filtered JWK %q to return ErrIAPUnknownKey, got %v", skippedKid, err)
+		}
+	}
+
+	// 5. Concurrent VerifyRequest across valid, duplicate-header, and invalid tokens under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 12)
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				switch (id + i) % 3 {
+				case 0:
+					req := httptest.NewRequest(http.MethodGet, "/", nil)
+					req.Header.Set(IAPAssertionHeader, validJWT)
+					if _, err := verifier.VerifyRequest(context.Background(), req); err != nil {
+						errCh <- err
+						return
+					}
+				case 1:
+					req := httptest.NewRequest(http.MethodGet, "/", nil)
+					req.Header.Add(IAPAssertionHeader, validJWT)
+					req.Header.Add(IAPAssertionHeader, validJWT)
+					if _, err := verifier.VerifyRequest(context.Background(), req); !errors.Is(err, ErrIAPInvalidToken) {
+						errCh <- fmt.Errorf("expected ErrIAPInvalidToken, got %v", err)
+						return
+					}
+				case 2:
+					req := httptest.NewRequest(http.MethodGet, "/", nil)
+					req.Header.Set(ProxyIAPAssertionHeader, validJWT)
+					req.Header.Set(ProxyAuthHeader, sig)
+					if _, err := verifier.VerifyRequest(context.Background(), req); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+}
+
+func signRawES256(t *testing.T, priv *ecdsa.PrivateKey, signingInput string) string {
+	t.Helper()
+	h := sha256.Sum256([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, h[:])
+	if err != nil {
+		t.Fatalf("ecdsa.Sign: %v", err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 }

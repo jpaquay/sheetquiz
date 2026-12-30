@@ -114,12 +114,15 @@ type geminiAPIError struct {
 }
 
 func (e *geminiAPIError) Error() string {
+	if e == nil {
+		return ""
+	}
 	return e.msg
 }
 
 func isNonRetryableGeminiError(err error) bool {
 	var apiErr *geminiAPIError
-	return errors.As(err, &apiErr)
+	return err != nil && errors.As(err, &apiErr) && apiErr != nil
 }
 
 func defaultSleep(ctx context.Context, d time.Duration) error {

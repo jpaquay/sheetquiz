@@ -783,3 +783,129 @@ func TestVoiceEpochFencedDialAndSpeakingStartAndMalformedUpstreamEvents(t *testi
 		t.Fatalf("expected sanitized lastError without CR/LF, got %q", lastErr)
 	}
 }
+
+func TestStateMachineExhaustiveMatrixNilErrorsAndConcurrentCloseRace(t *testing.T) {
+	// 1. Exhaustive 7x7 transition matrix check.
+	allStates := []BridgeState{
+		StateIdle,
+		StateSpeaking,
+		StateInterrupted,
+		StateResuming,
+		StateReconnecting,
+		StateError,
+		StateClosed,
+	}
+	for _, from := range allStates {
+		if !isValidState(from) {
+			t.Fatalf("expected %s to be valid", from)
+		}
+		for _, to := range allStates {
+			got := isValidTransition(from, to)
+			want := from != StateClosed && (from == to || validStateTransitions[from][to])
+			if got != want {
+				t.Fatalf("isValidTransition(%s, %s) = %v, want %v", from, to, got, want)
+			}
+		}
+	}
+
+	// 2. geminiAPIError nil receiver and typed-nil isNonRetryableGeminiError safety.
+	var nilAPI *geminiAPIError
+	if nilAPI.Error() != "" {
+		t.Fatalf("expected empty string from nil geminiAPIError.Error(), got %q", nilAPI.Error())
+	}
+	if isNonRetryableGeminiError(nil) {
+		t.Fatal("nil error must not be treated as non-retryable geminiAPIError")
+	}
+	if isNonRetryableGeminiError(nilAPI) {
+		t.Fatal("typed-nil *geminiAPIError must not match isNonRetryableGeminiError")
+	}
+	if isNonRetryableGeminiError(errors.New("transient")) {
+		t.Fatal("generic error must not match isNonRetryableGeminiError")
+	}
+	realAPI := &geminiAPIError{msg: "bad request"}
+	if !isNonRetryableGeminiError(realAPI) {
+		t.Fatal("real *geminiAPIError must match isNonRetryableGeminiError")
+	}
+
+	// 3. Concurrent Close() racing with in-flight Speak() backoff, Stop(), Metrics(), Transitions(), and frame writes under -race.
+	mockDown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer mockDown.Close()
+
+	enteredSleep := make(chan struct{}, 1)
+	ctrlCh := make(chan outFrame, 64)
+	audioCh := make(chan outFrame, 8)
+	writerDone := make(chan struct{})
+	defer close(writerDone)
+
+	b := newUpstreamBridge(Config{
+		APIKey:               "test-key",
+		Endpoint:             "ws" + strings.TrimPrefix(mockDown.URL, "http"),
+		MaxReconnectAttempts: 3,
+		ReconnectBaseBackoff: 5 * time.Second,
+		Sleep: func(ctx context.Context, _ time.Duration) error {
+			select {
+			case enteredSleep <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}, ctrlCh, audioCh, writerDone)
+
+	speakDone := make(chan error, 1)
+	go func() {
+		speakDone <- b.Speak(context.Background(), "en", DefaultVoice, "racing close", 0, 1)
+	}()
+	select {
+	case <-enteredSleep:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Speak to enter reconnect backoff")
+	}
+
+	var wg sync.WaitGroup
+	for g := range 12 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				switch (id + i) % 6 {
+				case 0:
+					b.Close()
+				case 1:
+					b.Stop()
+				case 2:
+					_ = b.State()
+				case 3:
+					_ = b.Metrics()
+				case 4:
+					_ = b.Transitions()
+				case 5:
+					b.sendAudioFrameForEpoch(outFrame{msgType: websocket.MessageBinary, data: []byte{0x01, 0x02}}, 0)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	select {
+	case <-speakDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Speak did not unblock after concurrent Close")
+	}
+
+	if b.State() != StateClosed {
+		t.Fatalf("final state = %s, want %s", b.State(), StateClosed)
+	}
+	m := b.Metrics()
+	if !m.Closed {
+		t.Fatal("expected Metrics().Closed == true")
+	}
+	if m.InvalidTransitions != 0 {
+		t.Fatalf("expected 0 invalid transitions during concurrent close race, got %d", m.InvalidTransitions)
+	}
+	if len(audioCh) != 0 {
+		t.Fatalf("expected drained audioCh after Close, got len=%d", len(audioCh))
+	}
+}
