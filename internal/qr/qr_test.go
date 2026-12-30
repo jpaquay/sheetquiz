@@ -128,6 +128,18 @@ func TestJoinURLForwardedPrefixCases(t *testing.T) {
 		{name: "double slash rejected", prefix: "//evil.com", want: "https://quiz.example.com/?room=R1"},
 		{name: "dotdot rejected", prefix: "/quiz/../admin", want: "https://quiz.example.com/?room=R1"},
 		{name: "query char rejected", prefix: "/quiz?a=b", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded dot lower rejected", prefix: "/quiz/%2e%2e/admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded dot upper rejected", prefix: "/quiz/%2E%2E/admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded slash lower rejected", prefix: "/quiz/%2fadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded slash upper rejected", prefix: "/quiz/%2Fadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded backslash lower rejected", prefix: "/quiz/%5cadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded backslash upper rejected", prefix: "/quiz/%5Cadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded dot lower rejected", prefix: "/quiz/%252e%252e/admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded dot mixed rejected", prefix: "/quiz/%252E/admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded slash lower rejected", prefix: "/quiz/%252fadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded slash upper rejected", prefix: "/quiz/%252Fadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded backslash lower rejected", prefix: "/quiz/%255cadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded backslash upper rejected", prefix: "/quiz/%255Cadmin", want: "https://quiz.example.com/?room=R1"},
 	}
 
 	for _, tc := range cases {
@@ -289,5 +301,56 @@ func BenchmarkHandlerQR(b *testing.B) {
 		if rec.Code != http.StatusOK {
 			b.Fatalf("status = %d", rec.Code)
 		}
+	}
+}
+
+func TestHandlerDirectMethodGuard(t *testing.T) {
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	h := Handler(hub, "https://quiz.example.com")
+
+	cases := []struct {
+		name      string
+		method    string
+		code      string
+		wantCode  int
+		wantAllow string
+	}{
+		{name: "POST existing room rejected before lookup", method: http.MethodPost, code: room.Code, wantCode: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{name: "DELETE existing room rejected before lookup", method: http.MethodDelete, code: room.Code, wantCode: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{name: "POST missing room still returns 405", method: http.MethodPost, code: "NOPE99", wantCode: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{name: "DELETE empty code still returns 405", method: http.MethodDelete, code: "", wantCode: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{name: "GET existing room succeeds", method: http.MethodGet, code: room.Code, wantCode: http.StatusOK},
+		{name: "HEAD existing room succeeds", method: http.MethodHead, code: room.Code, wantCode: http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "https://quiz.example.com/api/rooms/"+tc.code+"/qr", nil)
+			if tc.code != "" {
+				req.SetPathValue("code", tc.code)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s code=%q status = %d, want %d", tc.method, tc.code, rec.Code, tc.wantCode)
+			}
+			if tc.wantAllow != "" {
+				if got := rec.Header().Get("Allow"); got != tc.wantAllow {
+					t.Fatalf("%s Allow header = %q, want %q", tc.method, got, tc.wantAllow)
+				}
+			}
+			if tc.method == http.MethodHead && rec.Body.Len() != 0 {
+				t.Fatalf("HEAD body len = %d, want 0", rec.Body.Len())
+			}
+			if tc.method == http.MethodGet && rec.Header().Get("Content-Type") != "image/png" {
+				t.Fatalf("GET Content-Type = %q, want image/png", rec.Header().Get("Content-Type"))
+			}
+		})
 	}
 }

@@ -345,8 +345,9 @@ func (v *IAPVerifier) getKey(ctx context.Context, kid string) (*ecdsa.PublicKey,
 	return key, nil
 }
 
-// refreshKeys coalesces concurrent JWK fetches via singleflight and enforces a 60s cooldown
-// so repeated unknown-kid requests cannot trigger outbound JWK fetch storms.
+// refreshKeys coalesces concurrent JWK fetches via singleflight and enforces refreshCooldown
+// on both successes and failures so repeated unknown-kid or failing-upstream requests cannot
+// trigger outbound JWK fetch storms.
 func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 	v.refreshMu.Lock()
 	if call := v.inFlight; call != nil {
@@ -362,10 +363,17 @@ func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 	now := v.now().UTC()
 	v.mu.RLock()
 	hasKeys := len(v.keys) > 0
+	lastErr := v.lastRefreshErr
 	v.mu.RUnlock()
-	if hasKeys && !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < v.refreshCooldown {
-		v.refreshMu.Unlock()
-		return nil
+	if !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < v.refreshCooldown {
+		if hasKeys {
+			v.refreshMu.Unlock()
+			return nil
+		}
+		if lastErr != nil {
+			v.refreshMu.Unlock()
+			return lastErr
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		v.refreshMu.Unlock()
@@ -385,9 +393,7 @@ func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 	v.mu.Unlock()
 
 	v.refreshMu.Lock()
-	if err == nil {
-		v.lastRefreshAttempt = v.now().UTC()
-	}
+	v.lastRefreshAttempt = v.now().UTC()
 	call.err = err
 	v.inFlight = nil
 	close(call.done)

@@ -11,6 +11,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -578,5 +580,310 @@ func TestIAPVerifierNbfMissingIatAndEmptyJWKPreservation(t *testing.T) {
 	}
 	if jwkRedirected.Load() {
 		t.Fatal("IAP JWK client must not follow redirects")
+	}
+}
+
+func encodeTestECJWK(kid string, pub *ecdsa.PublicKey) map[string]string {
+	xBytes, yBytes := make([]byte, 32), make([]byte, 32)
+	pub.X.FillBytes(xBytes)
+	pub.Y.FillBytes(yBytes)
+	return map[string]string{
+		"kid": kid,
+		"kty": "EC",
+		"crv": "P-256",
+		"x":   base64.RawURLEncoding.EncodeToString(xBytes),
+		"y":   base64.RawURLEncoding.EncodeToString(yBytes),
+	}
+}
+
+func TestIAPVerifierColdStartFailureCooldown(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	var fetchCount atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	jwkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchCount.Add(1)
+		if shouldFail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{encodeTestECJWK("cold-k1", &priv.PublicKey)},
+		})
+	}))
+	defer jwkSrv.Close()
+
+	var clockMu sync.Mutex
+	cur := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		cur = cur.Add(d)
+		clockMu.Unlock()
+	}
+
+	verifier := NewIAPVerifier(IAPConfig{
+		Required:    true,
+		Audience:    "/projects/1/apps/sq",
+		AdminEmails: ParseAdminEmails("admin@example.com"),
+		JWKURL:      jwkSrv.URL,
+	})
+	verifier.now = getNow
+
+	tok := signTestIAPJWT(t, priv, "cold-k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"iat":   getNow().Unix() - 5,
+		"exp":   getNow().Unix() + 600,
+	})
+
+	// Canceled context before any fetch must not trigger a fetch or start cooldown.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := verifier.VerifyToken(canceledCtx, tok, getNow()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled cold-start err = %v, want context.Canceled", err)
+	}
+	if got := fetchCount.Load(); got != 0 {
+		t.Fatalf("canceled cold-start fetch count = %d, want 0", got)
+	}
+
+	// First live call fails and starts cooldown.
+	if _, err := verifier.VerifyToken(context.Background(), tok, getNow()); err == nil || errors.Is(err, ErrIAPUnknownKey) || !strings.Contains(err.Error(), "status 500") {
+		t.Fatalf("initial cold-start failure err = %v, want HTTP 500 refresh error", err)
+	}
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("initial cold-start fetch count = %d, want 1", got)
+	}
+
+	// Repeated calls during cooldown skip refetch and return the cached refresh error.
+	advance(30 * time.Second)
+	for i := 0; i < 5; i++ {
+		if _, err := verifier.VerifyToken(context.Background(), tok, getNow()); err == nil || errors.Is(err, ErrIAPUnknownKey) || !strings.Contains(err.Error(), "status 500") {
+			t.Fatalf("cooldown call %d err = %v, want cached HTTP 500 refresh error", i, err)
+		}
+	}
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("cold-start fetch count during cooldown = %d, want 1", got)
+	}
+
+	// Even with a canceled context during cooldown, cooldown returns the cached refresh error without fetching.
+	if _, err := verifier.VerifyToken(canceledCtx, tok, getNow()); err == nil || !strings.Contains(err.Error(), "status 500") {
+		t.Fatalf("canceled call during cooldown err = %v, want cached HTTP 500 refresh error", err)
+	}
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("cold-start fetch count with canceled ctx during cooldown = %d, want 1", got)
+	}
+
+	// After cooldown elapses and upstream recovers, retry succeeds.
+	shouldFail.Store(false)
+	advance(31 * time.Second)
+	ident, err := verifier.VerifyToken(context.Background(), tok, getNow())
+	if err != nil {
+		t.Fatalf("expected retry after cooldown to succeed, got %v", err)
+	}
+	if !ident.IsAdmin || ident.Email != "admin@example.com" {
+		t.Fatalf("unexpected identity after recovery: %+v", ident)
+	}
+	if got := fetchCount.Load(); got != 2 {
+		t.Fatalf("cold-start fetch count after recovery = %d, want 2", got)
+	}
+}
+
+func TestIAPVerifierWarmCacheFailureCooldown(t *testing.T) {
+	priv1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey 1: %v", err)
+	}
+	priv2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey 2: %v", err)
+	}
+
+	var fetchCount atomic.Int32
+	var mode atomic.Int32 // 0: kid-1, 1: 500 error, 2: kid-1 + kid-2
+	jwkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchCount.Add(1)
+		switch mode.Load() {
+		case 0:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]string{encodeTestECJWK("kid-1", &priv1.PublicKey)},
+			})
+		case 1:
+			w.WriteHeader(http.StatusInternalServerError)
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]string{
+					encodeTestECJWK("kid-1", &priv1.PublicKey),
+					encodeTestECJWK("kid-2", &priv2.PublicKey),
+				},
+			})
+		}
+	}))
+	defer jwkSrv.Close()
+
+	var clockMu sync.Mutex
+	cur := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		cur = cur.Add(d)
+		clockMu.Unlock()
+	}
+
+	verifier := NewIAPVerifier(IAPConfig{
+		Required:    true,
+		Audience:    "/projects/1/apps/sq",
+		AdminEmails: ParseAdminEmails("admin@example.com"),
+		JWKURL:      jwkSrv.URL,
+	})
+	verifier.now = getNow
+
+	makeJWT := func(priv *ecdsa.PrivateKey, kid string) string {
+		now := getNow()
+		return signTestIAPJWT(t, priv, kid, map[string]any{
+			"iss":   "https://cloud.google.com/iap",
+			"aud":   "/projects/1/apps/sq",
+			"sub":   "accounts.google.com:1",
+			"email": "admin@example.com",
+			"iat":   now.Unix() - 5,
+			"exp":   now.Unix() + 10800,
+		})
+	}
+	tok1 := makeJWT(priv1, "kid-1")
+	tok2 := makeJWT(priv2, "kid-2")
+
+	// Warm the cache with kid-1.
+	if _, err := verifier.VerifyToken(context.Background(), tok1, getNow()); err != nil {
+		t.Fatalf("warm cache VerifyToken(kid-1) failed: %v", err)
+	}
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("initial warm fetch count = %d, want 1", got)
+	}
+
+	// Expire cache TTL and make upstream fail.
+	mode.Store(1)
+	advance(jwkCacheTTL + time.Minute)
+	if _, err := verifier.VerifyToken(context.Background(), tok1, getNow()); err != nil {
+		t.Fatalf("expired warm cache VerifyToken(kid-1) should fall back to cached key, got %v", err)
+	}
+	if got := fetchCount.Load(); got != 2 {
+		t.Fatalf("warm cache failing refresh count = %d, want 2", got)
+	}
+
+	// During cooldown, cached valid key keeps verifying and unknown kid returns ErrIAPUnknownKey without refetching.
+	advance(30 * time.Second)
+	for i := 0; i < 3; i++ {
+		if _, err := verifier.VerifyToken(context.Background(), tok1, getNow()); err != nil {
+			t.Fatalf("cooldown cached key call %d failed: %v", i, err)
+		}
+		if _, err := verifier.VerifyToken(context.Background(), tok2, getNow()); !errors.Is(err, ErrIAPUnknownKey) {
+			t.Fatalf("cooldown unknown kid call %d err = %v, want ErrIAPUnknownKey", i, err)
+		}
+	}
+	if got := fetchCount.Load(); got != 2 {
+		t.Fatalf("warm cache fetch count during failure cooldown = %d, want 2", got)
+	}
+
+	// After cooldown elapses, rotated kid-2 is fetched and accepted.
+	mode.Store(2)
+	advance(31 * time.Second)
+	ident, err := verifier.VerifyToken(context.Background(), tok2, getNow())
+	if err != nil {
+		t.Fatalf("expected rotated kid-2 to succeed after failure cooldown, got %v", err)
+	}
+	if !ident.IsAdmin || ident.Email != "admin@example.com" {
+		t.Fatalf("unexpected identity for rotated kid-2: %+v", ident)
+	}
+	if got := fetchCount.Load(); got != 3 {
+		t.Fatalf("warm cache fetch count after recovery = %d, want 3", got)
+	}
+}
+
+func TestIAPVerifierConcurrentFailingRefreshSingleflight(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	var fetchCount atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	jwkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchCount.Add(1)
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer jwkSrv.Close()
+
+	cur := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	verifier := NewIAPVerifier(IAPConfig{
+		Required:    true,
+		Audience:    "/projects/1/apps/sq",
+		AdminEmails: ParseAdminEmails("admin@example.com"),
+		JWKURL:      jwkSrv.URL,
+	})
+	verifier.now = func() time.Time { return cur }
+
+	tok := signTestIAPJWT(t, priv, "sf-fail-k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   "/projects/1/apps/sq",
+		"sub":   "accounts.google.com:1",
+		"email": "admin@example.com",
+		"iat":   cur.Unix() - 5,
+		"exp":   cur.Unix() + 600,
+	})
+
+	const callers = 20
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+
+	// Start leader and wait until it is inside the upstream fetch handler.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = verifier.VerifyToken(context.Background(), tok, cur)
+	}()
+	<-entered
+
+	// Launch concurrent followers while the failing fetch is in flight.
+	started := make(chan struct{}, callers-1)
+	for i := 1; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			started <- struct{}{}
+			_, errs[idx] = verifier.VerifyToken(context.Background(), tok, cur)
+		}(i)
+	}
+	for i := 1; i < callers; i++ {
+		<-started
+	}
+	runtime.Gosched()
+	close(release)
+	wg.Wait()
+
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("concurrent failing refresh fetch count = %d, want 1", got)
+	}
+	for i, e := range errs {
+		if e == nil || errors.Is(e, ErrIAPUnknownKey) || !strings.Contains(e.Error(), "status 500") {
+			t.Fatalf("caller %d err = %v, want HTTP 500 refresh error", i, e)
+		}
 	}
 }
