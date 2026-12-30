@@ -753,7 +753,7 @@ func (r *Room) removeClient(c *ClientConn) {
 
 func (r *Room) handleRegister(c *ClientConn) {
 	r.touch()
-	if c == nil || c.Conn == nil {
+	if c == nil || c.Conn == nil || c.SendCh == nil {
 		if c != nil {
 			c.closeSend()
 		}
@@ -826,7 +826,9 @@ func (r *Room) handleRegister(c *ClientConn) {
 	} else if lobbyDirty {
 		r.broadcastLobby()
 	}
-	r.sendStateSync(c)
+	if existing, ok := r.Clients[c.Conn]; ok && existing == c {
+		r.sendStateSync(c)
+	}
 }
 
 func (r *Room) sendKickedAndClose(c *ClientConn) {

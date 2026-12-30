@@ -641,3 +641,67 @@ func TestConcurrentJoinLeaveSlowClientEvictionAndReconnectRace(t *testing.T) {
 		}
 	}
 }
+
+// TestHandleRegisterNilSendChRejectedWithoutLobbyFlap verifies that registering
+// a ClientConn with a nil SendCh closes it immediately without adding it to the
+// room, flipping player connectivity, or emitting a spurious LOBBY_UPDATE.
+func TestHandleRegisterNilSendChRejectedWithoutLobbyFlap(t *testing.T) {
+	room := NewRoom("NILSCH", newDeterministicStressQuiz())
+	host := &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 16)}
+	room.handleRegister(host)
+
+	p, err := room.handleJoin("NoChan")
+	if err != nil {
+		t.Fatalf("handleJoin: %v", err)
+	}
+	for len(host.SendCh) > 0 {
+		<-host.SendCh
+	}
+
+	bad := &ClientConn{ID: p.ID, Conn: new(websocket.Conn), SendCh: nil}
+	room.handleRegister(bad)
+
+	if !bad.closed.Load() {
+		t.Fatal("expected nil-SendCh client to be closed")
+	}
+	if room.ConnectedCount() != 1 {
+		t.Fatalf("ConnectedCount = %d, want 1 (host only)", room.ConnectedCount())
+	}
+	if room.Players[p.ID].Connected {
+		t.Fatal("player with nil-SendCh must not be marked Connected")
+	}
+	if len(host.SendCh) != 0 {
+		t.Fatalf("expected zero lobby flap frames, got %d", len(host.SendCh))
+	}
+}
+
+// TestHandleRegisterFullSendChEvictsWithoutWastedStateSync verifies that when a
+// newly registered client's SendCh is already full, broadcastLobby evicts it and
+// handleRegister does not subsequently allocate/enqueue a wasted STATE_SYNC.
+func TestHandleRegisterFullSendChEvictsWithoutWastedStateSync(t *testing.T) {
+	room := NewRoom("FULREG", newDeterministicStressQuiz())
+	host := &ClientConn{IsHost: true, Conn: new(websocket.Conn), SendCh: make(chan []byte, 16)}
+	room.handleRegister(host)
+
+	p, err := room.handleJoin("FullOnJoin")
+	if err != nil {
+		t.Fatalf("handleJoin: %v", err)
+	}
+
+	slow := &ClientConn{ID: p.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 1)}
+	slow.SendCh <- []byte("pre-filled")
+	room.handleRegister(slow)
+
+	if !slow.closed.Load() {
+		t.Fatal("expected full-buffer client to be evicted and closed on register")
+	}
+	if got := slow.DroppedFrames(); got != 1 {
+		t.Fatalf("DroppedFrames = %d, want 1 (no wasted second enqueue)", got)
+	}
+	if room.ConnectedCount() != 1 {
+		t.Fatalf("ConnectedCount = %d, want 1 (host only)", room.ConnectedCount())
+	}
+	if room.Players[p.ID].Connected {
+		t.Fatal("evicted player must remain Connected=false")
+	}
+}

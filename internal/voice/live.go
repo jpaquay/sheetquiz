@@ -165,6 +165,8 @@ func NewService(cfg Config) *Service {
 	}
 	if cfg.MaxReconnectAttempts == 0 {
 		cfg.MaxReconnectAttempts = DefaultMaxReconnectAttempts
+	} else if cfg.MaxReconnectAttempts > MaxAllowedReconnectAttempts {
+		cfg.MaxReconnectAttempts = MaxAllowedReconnectAttempts
 	}
 	if cfg.ReconnectBaseBackoff <= 0 {
 		cfg.ReconnectBaseBackoff = DefaultReconnectBaseBackoff
@@ -650,9 +652,12 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		bridge.sendStatus("ready", "")
 
 		for {
-			_, raw, err := clientConn.Read(wsCtx)
+			msgType, raw, err := clientConn.Read(wsCtx)
 			if err != nil {
 				return
+			}
+			if msgType != websocket.MessageText {
+				continue
 			}
 			var cmd clientCmd
 			if err := json.Unmarshal(raw, &cmd); err != nil {
@@ -767,6 +772,7 @@ type upstreamBridge struct {
 	staleFramesDropped   atomic.Uint64
 	oversizedAudioFrames atomic.Uint64
 	malformedAudioFrames atomic.Uint64
+	malformedJSONFrames  atomic.Uint64
 	interruptCount       atomic.Uint64
 	reconnectAttempts    atomic.Uint64
 	reconnectSuccesses   atomic.Uint64
@@ -781,6 +787,7 @@ type upstreamBridge struct {
 	transitions      []StateTransition
 	conn             *websocket.Conn
 	epoch            uint64
+	epochCh          chan struct{}
 	dialID           uint64
 	activeDialCancel context.CancelFunc
 	activeLang       string
@@ -791,11 +798,16 @@ type upstreamBridge struct {
 	closed           bool
 }
 
-const maxRecordedTransitions = 128
+const (
+	maxRecordedTransitions = 128
+	maxInvalidSetupFrames  = 8
+)
 
 func newUpstreamBridge(cfg Config, ctrlCh, audioCh chan outFrame, writerDone <-chan struct{}) *upstreamBridge {
 	if cfg.MaxReconnectAttempts == 0 {
 		cfg.MaxReconnectAttempts = DefaultMaxReconnectAttempts
+	} else if cfg.MaxReconnectAttempts > MaxAllowedReconnectAttempts {
+		cfg.MaxReconnectAttempts = MaxAllowedReconnectAttempts
 	}
 	if cfg.ReconnectBaseBackoff <= 0 {
 		cfg.ReconnectBaseBackoff = DefaultReconnectBaseBackoff
@@ -820,6 +832,7 @@ func newUpstreamBridge(cfg Config, ctrlCh, audioCh chan outFrame, writerDone <-c
 		audioCh:    audioCh,
 		writerDone: writerDone,
 		doneCh:     make(chan struct{}),
+		epochCh:    make(chan struct{}),
 		clockFn:    clockFn,
 		sleepFn:    sleepFn,
 		state:      StateIdle,
@@ -874,6 +887,7 @@ func (b *upstreamBridge) Metrics() BridgeMetrics {
 		StaleFramesDropped:   b.staleFramesDropped.Load(),
 		OversizedAudioFrames: b.oversizedAudioFrames.Load(),
 		MalformedAudioFrames: b.malformedAudioFrames.Load(),
+		MalformedJSONFrames:  b.malformedJSONFrames.Load(),
 		InterruptCount:       b.interruptCount.Load(),
 		ReconnectAttempts:    b.reconnectAttempts.Load(),
 		ReconnectSuccesses:   b.reconnectSuccesses.Load(),
@@ -991,9 +1005,23 @@ func (b *upstreamBridge) sendControlFrame(frame outFrame) {
 	b.sendControlFrameForEpoch(frame, 0)
 }
 
+// bumpEpochLocked advances the bridge epoch and closes the previous epochCh so
+// any blocked epoch-scoped control senders unblock immediately. Caller must hold b.mu.
+func (b *upstreamBridge) bumpEpochLocked() {
+	b.epoch++
+	if b.epochCh != nil {
+		close(b.epochCh)
+		b.epochCh = nil
+	}
+	if !b.closed {
+		b.epochCh = make(chan struct{})
+	}
+}
+
 // sendControlFrameForEpoch delivers a control frame scoped to frameEpoch (0 means unscoped).
-// The fast path executes the epoch check and non-blocking enqueue atomically under b.mu so a
-// superseded epoch cannot emit stale control frames after Stop()/Speak() returns.
+// The fast path executes the epoch check and non-blocking enqueue atomically under b.mu, and
+// the slow path cancels on epoch advancement via epochCh so superseded epochs cannot emit stale
+// control frames after Stop()/Speak() returns.
 func (b *upstreamBridge) sendControlFrameForEpoch(frame outFrame, frameEpoch uint64) bool {
 	b.mu.Lock()
 	if b.closed {
@@ -1015,8 +1043,23 @@ func (b *upstreamBridge) sendControlFrameForEpoch(frame outFrame, frameEpoch uin
 		return true
 	default:
 	}
+	var epochCh <-chan struct{}
+	if frameEpoch != 0 {
+		epochCh = b.epochCh
+	}
 	b.mu.Unlock()
+	if epochCh != nil {
+		select {
+		case <-epochCh:
+			b.staleFramesDropped.Add(1)
+			return false
+		default:
+		}
+	}
 	select {
+	case <-epochCh:
+		b.staleFramesDropped.Add(1)
+		return false
 	case b.ctrlCh <- frame:
 		return true
 	case <-b.doneCh:
@@ -1119,7 +1162,7 @@ func (b *upstreamBridge) Stop() {
 	b.conn = nil
 	dialCancel := b.activeDialCancel
 	b.activeDialCancel = nil
-	b.epoch++
+	b.bumpEpochLocked()
 	b.turnActive = false
 	b.resumeHandle = ""
 	b.interruptCount.Add(1)
@@ -1147,7 +1190,7 @@ func (b *upstreamBridge) Close() {
 	b.conn = nil
 	dialCancel := b.activeDialCancel
 	b.activeDialCancel = nil
-	b.epoch++
+	b.bumpEpochLocked()
 	b.turnActive = false
 	b.drainAudioQueueLocked()
 	b.transitionLocked(StateClosed)
@@ -1238,7 +1281,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 		if ctx.Err() != nil {
 			if b.conn == conn {
 				b.conn = nil
-				b.epoch++
+				b.bumpEpochLocked()
 				b.turnActive = false
 				b.turnsOnConn = 0
 				b.transitionLocked(StateIdle)
@@ -1249,7 +1292,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 		}
 		if b.conn == conn {
 			b.conn = nil
-			b.epoch++
+			b.bumpEpochLocked()
 			b.turnActive = false
 			b.turnsOnConn = 0
 			b.transitionLocked(StateReconnecting)
@@ -1261,7 +1304,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	b.activeDialCancel = nil
 	wasActive := b.turnActive || b.state == StateSpeaking || oldConn != nil
 	b.conn = nil
-	b.epoch++
+	b.bumpEpochLocked()
 	startEpoch := b.epoch
 	if b.activeLang != lang || b.activeVoice != voice || b.turnActive || b.turnsOnConn >= maxTurnsPerUpstreamConn {
 		b.resumeHandle = ""
@@ -1350,7 +1393,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 		b.mu.Lock()
 		if b.conn == newConn && b.epoch == epoch {
 			b.conn = nil
-			b.epoch++
+			b.bumpEpochLocked()
 			b.turnActive = false
 			b.turnsOnConn = 0
 			b.lastError = err.Error()
@@ -1397,6 +1440,8 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 	maxRetries := b.cfg.MaxReconnectAttempts
 	if maxRetries < 0 {
 		maxRetries = 0
+	} else if maxRetries > MaxAllowedReconnectAttempts {
+		maxRetries = MaxAllowedReconnectAttempts
 	}
 	lastErr := err
 	for retry := range maxRetries {
@@ -1558,15 +1603,31 @@ func (b *upstreamBridge) dialAndSetupForEpoch(ctx context.Context, lang, voice, 
 		return nil, fmt.Errorf("send gemini live setup: %w", err)
 	}
 
-	// Wait for setupComplete before sending any turns; fast-fail on Gemini error JSON.
+	// Wait for setupComplete before sending any turns; fast-fail on Gemini error JSON or excessive malformed frames.
+	invalidSetupFrames := 0
 	for {
-		_, msgRaw, err := conn.Read(dialCtx)
+		msgType, msgRaw, err := conn.Read(dialCtx)
 		if err != nil {
 			_ = conn.Close(websocket.StatusGoingAway, "setup handshake failed")
 			return nil, fmt.Errorf("gemini live setupComplete: %w", err)
 		}
+		if msgType != websocket.MessageText {
+			b.malformedJSONFrames.Add(1)
+			invalidSetupFrames++
+			if invalidSetupFrames >= maxInvalidSetupFrames {
+				_ = conn.Close(websocket.StatusProtocolError, "too many malformed setup frames")
+				return nil, errors.New("gemini live setupComplete: too many non-text or malformed frames")
+			}
+			continue
+		}
 		var resp geminiServerMessage
 		if err := json.Unmarshal(msgRaw, &resp); err != nil {
+			b.malformedJSONFrames.Add(1)
+			invalidSetupFrames++
+			if invalidSetupFrames >= maxInvalidSetupFrames {
+				_ = conn.Close(websocket.StatusProtocolError, "too many malformed setup frames")
+				return nil, errors.New("gemini live setupComplete: too many non-text or malformed frames")
+			}
 			continue
 		}
 		if resp.Error != nil {
@@ -1697,7 +1758,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 	var pcmCarry []byte
 	for {
 		readCtx, cancel := context.WithTimeout(b.ctx, idleTimeout)
-		_, raw, err := conn.Read(readCtx)
+		msgType, raw, err := conn.Read(readCtx)
 		cancel()
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -1728,8 +1789,15 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 			return
 		}
 
+		if msgType != websocket.MessageText {
+			b.malformedJSONFrames.Add(1)
+			pcmCarry = nil
+			continue
+		}
 		var msg geminiServerMessage
 		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.malformedJSONFrames.Add(1)
+			pcmCarry = nil
 			continue
 		}
 
