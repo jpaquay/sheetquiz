@@ -29,9 +29,11 @@ const (
 	MaxPromptRunes      = 500
 	MaxOptionRunes      = 200
 	MaxAnswerRunes      = 200
+	MaxAnswerAliases    = 20
 	MaxExplanationRunes = 1000
 	MaxImageAltRunes    = 300
 	MaxTitleRunes       = 200
+	MaxURLLength        = 2048
 )
 
 var (
@@ -518,6 +520,12 @@ func resolveMCQCorrectIndex(raw string, indexedOpts []indexedOpt) int {
 
 // ParseRows validates parsed Meta and Questions cell matrices into a validated QuizSpec.
 func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
+	if len(metaRows) > maxMetaCSVRows {
+		return nil, fmt.Errorf("parse Meta CSV: %w", ErrTooManyCSVRows)
+	}
+	if len(qRows) > maxQuestionsCSVRows {
+		return nil, fmt.Errorf("parse Questions CSV: %w", ErrTooManyCSVRows)
+	}
 
 	spec := &QuizSpec{
 		SheetID:        sheetID,
@@ -725,6 +733,9 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 				if trimmed != "" {
 					if utf8.RuneCountInString(trimmed) > MaxAnswerRunes {
 						return nil, fmt.Errorf("row %d: correct_answer alias exceeds %d characters", i+2, MaxAnswerRunes)
+					}
+					if len(accepted) >= MaxAnswerAliases {
+						return nil, fmt.Errorf("row %d: correct_answer exceeds maximum of %d aliases", i+2, MaxAnswerAliases)
 					}
 					accepted = append(accepted, trimmed)
 				}
@@ -1426,7 +1437,11 @@ func NormalizeImageURL(raw string) string {
 }
 
 func validateHTTPSURL(raw string, requireHTTPS bool) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) > MaxURLLength {
+		return fmt.Errorf("URL exceeds %d characters", MaxURLLength)
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.User != nil {
 		return errors.New("must be a valid URL without userinfo")
 	}

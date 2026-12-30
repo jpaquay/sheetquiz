@@ -14,6 +14,19 @@
   const nameInput = document.getElementById('join-name-input');
   const joinBtn = document.getElementById('join-btn');
   const playerError = document.getElementById('player-error');
+
+  function setPlayerError(msg, invalidCode = false, invalidName = false) {
+    const text = String(msg || '');
+    if (playerError) playerError.textContent = text;
+    if (codeInput) {
+      if (text && invalidCode) codeInput.setAttribute('aria-invalid', 'true');
+      else codeInput.removeAttribute('aria-invalid');
+    }
+    if (nameInput) {
+      if (text && invalidName) nameInput.setAttribute('aria-invalid', 'true');
+      else nameInput.removeAttribute('aria-invalid');
+    }
+  }
   const roomPreview = document.getElementById('player-room-preview');
   const hostCard = document.getElementById('landing-host-card');
 
@@ -71,11 +84,11 @@
 
   joinForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    playerError.textContent = '';
+    setPlayerError('');
     const code = codeInput.value.trim().toUpperCase();
     const name = nameInput.value.trim();
     if (!code || !name) {
-      playerError.textContent = t('err_need_code_name');
+      setPlayerError(t('err_need_code_name'), !code, !name);
       return;
     }
 
@@ -88,7 +101,7 @@
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        playerError.textContent = data.error || t('err_join_room');
+        setPlayerError(data.error || t('err_join_room'), resp.status === 404, resp.status === 400);
         return;
       }
       audio.playJoin();
@@ -101,7 +114,7 @@
       }
       startPlayerMode(data.room_code, data.player_token, data.name);
     } catch (_) {
-      playerError.textContent = t('err_network_join');
+      setPlayerError(t('err_network_join'));
     } finally {
       setJoinLoading(false);
     }
@@ -350,9 +363,12 @@
 
   function wsBannerHTML() {
     if (wsConnState !== 'reconnecting' && wsConnState !== 'offline') return '';
-    const msgKey = wsConnState === 'offline' ? 'ws_offline' : 'ws_reconnecting';
+    const isOffline = wsConnState === 'offline';
+    const msgKey = isOffline ? 'ws_offline' : 'ws_reconnecting';
+    const roleAttr = isOffline ? 'alert' : 'status';
+    const liveAttr = isOffline ? 'assertive' : 'polite';
     return `
-      <div class="ws-reconnect-banner" role="status" aria-live="polite">
+      <div class="ws-reconnect-banner" role="${roleAttr}" aria-live="${liveAttr}" aria-atomic="true">
         <span>${SQ.esc(t(msgKey))}</span>
         <button type="button" class="btn btn-secondary btn-compact" id="player-ws-retry-btn">${SQ.esc(t('ws_retry_btn'))}</button>
       </div>
@@ -493,7 +509,7 @@
       topbarMeta.innerHTML = '';
       playerView.innerHTML = `
         <div class="player-shell">
-          <div class="status-banner bad">
+          <div class="status-banner bad" role="alert" aria-live="assertive" aria-atomic="true">
             <h1 class="view-title">${SQ.esc(t('kicked_title'))}</h1>
             <p class="muted">${SQ.esc(t('kicked_desc'))}</p>
             <div class="player-leave-wrap">
@@ -538,7 +554,7 @@
       const safeImg = SQ.safeImageUrl(q.image_url);
       const imgAlt = q.image_alt || '';
       const imgHTML = safeImg
-        ? `<div class="question-media"><button type="button" class="question-img-btn" id="player-question-img-btn" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="player-question-img" id="player-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" referrerpolicy="no-referrer" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="player-img-fallback">${SQ.esc(t('image_load_error'))}</p></div>`
+        ? `<div class="question-media"><button type="button" class="question-img-btn" id="player-question-img-btn" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="player-question-img" id="player-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" referrerpolicy="no-referrer" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="player-img-fallback" role="status" aria-live="polite" aria-atomic="true">${SQ.esc(t('image_load_error'))}</p></div>`
         : '';
       const practicePill = q.practice
         ? `<span class="pill practice-pill">🎯 ${SQ.esc(t('practice_badge'))}</span>`

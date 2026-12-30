@@ -508,3 +508,102 @@ func TestPauseResumeShiftsStartAndExpiredPauseReveals(t *testing.T) {
 		t.Errorf("releaseIdleActiveQuestion status = %s, want unplayed", r.QuestionStatuses[1])
 	}
 }
+
+func TestDeterministicTieBreakingPublicIDAndRaceStandings(t *testing.T) {
+	quiz := &sheets.QuizSpec{
+		Title:          "PublicID Tie Break",
+		DefaultTimeSec: 15,
+		ScoringMode:    "standard",
+		Questions: []sheets.QuestionSpec{
+			{Index: 0, Type: sheets.QuestionTypeMCQ, Prompt: "Q0", Options: []string{"A", "B"}, CorrectIndex: 0},
+			{Index: 1, Type: sheets.QuestionTypeMCQ, Prompt: "Q1", Options: []string{"A", "B"}, CorrectIndex: 0},
+		},
+	}
+
+	// Verify PublicID breaks exact Score + Name ties identically across repeated runs.
+	r := NewRoom("DET1", quiz)
+	p1, err := r.handleJoin("SameName")
+	if err != nil {
+		t.Fatalf("handleJoin p1: %v", err)
+	}
+	p2, err := r.handleJoin("OtherA")
+	if err != nil {
+		t.Fatalf("handleJoin p2: %v", err)
+	}
+	p3, err := r.handleJoin("OtherB")
+	if err != nil {
+		t.Fatalf("handleJoin p3: %v", err)
+	}
+
+	// Force identical Score and identical Name across all three players with explicit PublicIDs.
+	r.Players[p1.ID].PublicID = "p30"
+	r.Players[p2.ID].PublicID = "p10"
+	r.Players[p3.ID].PublicID = "p20"
+	for _, id := range []string{p1.ID, p2.ID, p3.ID} {
+		ps := r.Players[id]
+		ps.Name = "Same"
+		ps.Score = 1500
+		ps.HasEverConnected = true
+		ps.Connected = false
+		ps.Answers = map[int]RoundAnswer{
+			0: {Correct: true, ResponseMs: 400},
+			1: {Correct: true, ResponseMs: 400},
+		}
+	}
+	r.QuestionStatuses[0] = QuestionRevealed
+	r.QuestionStatuses[1] = QuestionRevealed
+	r.CompletedOrder = []int{0, 1}
+
+	for iter := 0; iter < 50; iter++ {
+		r.Phase = PhaseLeaderboard
+		reclaimed, ok, err := r.handleJoinWithCookie("Same", "")
+		if err != nil || !ok || reclaimed.PublicID != "p10" {
+			t.Fatalf("iter %d: non-deterministic offline reclaim: reclaimed=%+v ok=%v err=%v", iter, reclaimed.PublicID, ok, err)
+		}
+		r.Phase = PhasePodium
+		lb := r.publicLeaderboard(r.sortedLeaderboardRaw())
+		if len(lb) != 3 || lb[0].ID != "p10" || lb[1].ID != "p20" || lb[2].ID != "p30" {
+			t.Fatalf("iter %d: non-deterministic leaderboard order: %+v", iter, []string{lb[0].ID, lb[1].ID, lb[2].ID})
+		}
+		qs := r.computeQuestionStats(0)
+		if qs == nil || qs.FastestCorrect == nil || qs.FastestCorrect.ID != "p10" {
+			t.Fatalf("iter %d: non-deterministic FastestCorrect: %+v", iter, qs)
+		}
+		ps := r.computePodiumStats()
+		if ps == nil || ps.FastestPlayer == nil || ps.FastestPlayer.ID != "p10" {
+			t.Fatalf("iter %d: non-deterministic FastestPlayer: %+v", iter, ps)
+		}
+		if ps.LongestStreakPlayer == nil || ps.LongestStreakPlayer.ID != "p10" {
+			t.Fatalf("iter %d: non-deterministic LongestStreakPlayer: %+v", iter, ps)
+		}
+	}
+
+	// Concurrent -race check on Standings() snapshot determinism.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.Start(ctx)
+	defer r.Stop()
+
+	done := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		go func() {
+			for i := 0; i < 20; i++ {
+				lb, err := r.Standings(ctx)
+				if err != nil {
+					done <- err
+					return
+				}
+				if len(lb) != 3 || lb[0].ID != "p10" || lb[1].ID != "p20" || lb[2].ID != "p30" {
+					done <- context.DeadlineExceeded
+					return
+				}
+			}
+			done <- nil
+		}()
+	}
+	for g := 0; g < 8; g++ {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent Standings determinism check failed: %v", err)
+		}
+	}
+}

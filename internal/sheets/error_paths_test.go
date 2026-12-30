@@ -554,3 +554,104 @@ func TestHelpersURLValidationFlexibleFloatAndPractice(t *testing.T) {
 		t.Fatalf("expected indexHeaders cap at 256, got %d", len(idx))
 	}
 }
+
+func TestParseRowsHardenedBoundsAndOAuthRowLimit(t *testing.T) {
+	baseQ := [][]string{
+		{"question", "option_a", "option_b", "correct_option"},
+		{"Q?", "A", "B", "A"},
+	}
+
+	t.Run("ParseRows enforces maxMetaCSVRows and maxQuestionsCSVRows", func(t *testing.T) {
+		metaTooMany := make([][]string, maxMetaCSVRows+1)
+		for i := range metaTooMany {
+			metaTooMany[i] = []string{"title", "x"}
+		}
+		if _, err := ParseRows("s1", metaTooMany, baseQ); !errors.Is(err, ErrTooManyCSVRows) {
+			t.Fatalf("expected ErrTooManyCSVRows for metaRows, got %v", err)
+		}
+
+		qTooMany := make([][]string, maxQuestionsCSVRows+1)
+		qTooMany[0] = []string{"question", "option_a", "option_b", "correct_option"}
+		for i := 1; i < len(qTooMany); i++ {
+			qTooMany[i] = []string{"", "A", "B", "A"}
+		}
+		if _, err := ParseRows("s1", nil, qTooMany); !errors.Is(err, ErrTooManyCSVRows) {
+			t.Fatalf("expected ErrTooManyCSVRows for qRows, got %v", err)
+		}
+	})
+
+	t.Run("MaxAnswerAliases boundary ignores empty segments", func(t *testing.T) {
+		exact := make([]string, MaxAnswerAliases)
+		for i := range exact {
+			exact[i] = fmt.Sprintf("ans%d", i)
+		}
+		withEmpties := "||" + strings.Join(exact, "|") + "||"
+		spec, err := ParseRows("s1", nil, [][]string{
+			{"type", "question", "correct_answer"},
+			{"text", "Many aliases?", withEmpties},
+		})
+		if err != nil {
+			t.Fatalf("expected exactly %d non-empty aliases to pass, got %v", MaxAnswerAliases, err)
+		}
+		if len(spec.Questions[0].AcceptedAnswers) != MaxAnswerAliases {
+			t.Fatalf("accepted aliases = %d, want %d", len(spec.Questions[0].AcceptedAnswers), MaxAnswerAliases)
+		}
+
+		tooMany := strings.Join(append(exact, "extra"), "|")
+		if _, err := ParseRows("s1", nil, [][]string{
+			{"type", "question", "correct_answer"},
+			{"text", "Too many aliases?", tooMany},
+		}); err == nil || !strings.Contains(err.Error(), "aliases") {
+			t.Fatalf("expected alias cap error, got %v", err)
+		}
+	})
+
+	t.Run("MaxURLLength boundary on webhook_url and image_url", func(t *testing.T) {
+		prefix := "https://example.com/"
+		exactURL := prefix + strings.Repeat("a", MaxURLLength-len(prefix))
+		overURL := exactURL + "b"
+
+		metaExact := [][]string{{"title", "webhook_url"}, {"T", exactURL}}
+		qExact := [][]string{
+			{"question", "option_a", "option_b", "correct_option", "image_url"},
+			{"Q?", "A", "B", "A", exactURL},
+		}
+		if _, err := ParseRows("s1", metaExact, qExact); err != nil {
+			t.Fatalf("expected URL of exact length %d to pass, got %v", MaxURLLength, err)
+		}
+
+		metaOver := [][]string{{"title", "webhook_url"}, {"T", overURL}}
+		if _, err := ParseRows("s1", metaOver, baseQ); err == nil || !strings.Contains(err.Error(), "webhook_url") {
+			t.Fatalf("expected oversized webhook_url error, got %v", err)
+		}
+
+		qOver := [][]string{
+			{"question", "option_a", "option_b", "correct_option", "image_url"},
+			{"Q?", "A", "B", "A", overURL},
+		}
+		if _, err := ParseRows("s1", nil, qOver); err == nil || !strings.Contains(err.Error(), "image_url") {
+			t.Fatalf("expected oversized image_url error, got %v", err)
+		}
+	})
+
+	t.Run("OAuth batchGet enforces maxQuestionsCSVRows", func(t *testing.T) {
+		sheetID := "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+		var b strings.Builder
+		b.WriteString(`{"valueRanges":[{"range":"Meta","values":[["title"],["T"]]},{"range":"Questions","values":[["question","option_a","option_b","correct_option"]`)
+		for i := 0; i < maxQuestionsCSVRows; i++ {
+			b.WriteString(`,["","A","B","A"]`)
+		}
+		b.WriteString(`]}]}`)
+		payload := b.String()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer srv.Close()
+
+		_, err := LoadFromURLWithOAuthAndBase(context.Background(), sheetID, "tok-valid", srv.URL)
+		if !errors.Is(err, ErrTooManyCSVRows) {
+			t.Fatalf("expected ErrTooManyCSVRows from OAuth batchGet, got %v", err)
+		}
+	})
+}

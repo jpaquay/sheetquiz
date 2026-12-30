@@ -849,6 +849,19 @@ func (r *Room) handleJoin(rawName string) (PlayerState, error) {
 	return p, err
 }
 
+func isBetterOfflineReclaim(candidate, current *PlayerState) bool {
+	if current == nil {
+		return true
+	}
+	if candidate.Score != current.Score {
+		return candidate.Score > current.Score
+	}
+	if candidate.Name != current.Name {
+		return candidate.Name < current.Name
+	}
+	return candidate.PublicID < current.PublicID
+}
+
 func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState, bool, error) {
 	if r.Phase == PhasePodium {
 		return PlayerState{}, false, ErrRoomEnded
@@ -891,11 +904,11 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 				continue
 			}
 			if strings.EqualFold(p.Name, name) {
-				if exactOffline == nil || p.Score > exactOffline.Score {
+				if isBetterOfflineReclaim(p, exactOffline) {
 					exactOffline = p
 				}
 			} else if normalizeNicknameKey(p.Name) == normKey {
-				if foldedOffline == nil || p.Score > foldedOffline.Score {
+				if isBetterOfflineReclaim(p, foldedOffline) {
 					foldedOffline = p
 				}
 			}
@@ -1795,7 +1808,7 @@ func (r *Room) computeQuestionStats(qIdx int) *QuestionStats {
 		if ans.Correct {
 			stats.CorrectCount++
 			if fastest == nil || respMs < fastest.ResponseMs ||
-				(respMs == fastest.ResponseMs && (p.Score > fastestScore || (p.Score == fastestScore && p.Name < fastest.Name))) {
+				(respMs == fastest.ResponseMs && (p.Score > fastestScore || (p.Score == fastestScore && (p.Name < fastest.Name || (p.Name == fastest.Name && p.PublicID < fastest.ID))))) {
 				fastest = &FastestResponder{
 					ID:         p.PublicID,
 					Name:       p.Name,
@@ -1869,7 +1882,7 @@ func (r *Room) computePodiumStats() *PodiumStats {
 		if pCorrect > 0 {
 			avgMs := pCorrectRespMs / int64(pCorrect)
 			if fastest == nil || avgMs < fastest.AvgResponseMs ||
-				(avgMs == fastest.AvgResponseMs && (pCorrect > fastestCorrectCnt || (pCorrect == fastestCorrectCnt && (p.Score > fastestScore || (p.Score == fastestScore && p.Name < fastest.Name))))) {
+				(avgMs == fastest.AvgResponseMs && (pCorrect > fastestCorrectCnt || (pCorrect == fastestCorrectCnt && (p.Score > fastestScore || (p.Score == fastestScore && (p.Name < fastest.Name || (p.Name == fastest.Name && p.PublicID < fastest.ID))))))) {
 				fastest = &FastestPlayerStat{
 					ID:            p.PublicID,
 					Name:          p.Name,
@@ -1882,7 +1895,7 @@ func (r *Room) computePodiumStats() *PodiumStats {
 
 		if maxStreak > 0 {
 			if longest == nil || maxStreak > longest.Streak ||
-				(maxStreak == longest.Streak && (p.Score > longestScore || (p.Score == longestScore && p.Name < longest.Name))) {
+				(maxStreak == longest.Streak && (p.Score > longestScore || (p.Score == longestScore && (p.Name < longest.Name || (p.Name == longest.Name && p.PublicID < longest.ID))))) {
 				longest = &StreakPlayerStat{
 					ID:     p.PublicID,
 					Name:   p.Name,
@@ -1943,7 +1956,10 @@ func (r *Room) sortedLeaderboardRaw() []PlayerState {
 		if a.Score != b.Score {
 			return cmp.Compare(b.Score, a.Score)
 		}
-		return cmp.Compare(a.Name, b.Name)
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.PublicID, b.PublicID)
 	})
 	if r.Phase != PhaseQuestionActive && len(r.prevRanks) > 0 {
 		for i := range list {
