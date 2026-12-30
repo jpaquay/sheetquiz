@@ -46,6 +46,7 @@ type Hub struct {
 	ctx      context.Context
 	stop     context.CancelFunc
 	gcDone   chan struct{}
+	stopWG   sync.WaitGroup
 }
 
 // NewHub initializes a Hub with DefaultMaxRooms and starts its background TTL garbage collector.
@@ -85,11 +86,12 @@ func NewHubWithMaxRooms(ttl, gcInterval time.Duration, maxRooms int) *Hub {
 
 // CreateRoom allocates a unique 6-character room code, starts its actor loop, and registers it.
 func (h *Hub) CreateRoom(quiz *sheets.QuizSpec) (*Room, error) {
+	if quiz == nil {
+		return nil, errors.New("quiz spec is required")
+	}
 	var expired []*Room
 	defer func() {
-		for _, r := range expired {
-			r.Stop()
-		}
+		h.stopExpired(expired)
 	}()
 
 	h.mu.Lock()
@@ -188,6 +190,7 @@ func (h *Hub) Close() {
 		r.Stop()
 	}
 	<-h.gcDone
+	h.stopWG.Wait()
 }
 
 func (h *Hub) gcLoop(interval time.Duration) {
@@ -213,7 +216,19 @@ func (h *Hub) collectExpiredLocked(now time.Time) []*Room {
 			expired = append(expired, r)
 		}
 	}
+	if len(expired) > 0 {
+		h.stopWG.Add(len(expired))
+	}
 	return expired
+}
+
+func (h *Hub) stopExpired(expired []*Room) {
+	for _, r := range expired {
+		func() {
+			defer h.stopWG.Done()
+			r.Stop()
+		}()
+	}
 }
 
 // SweepExpired stops and deletes rooms that have been idle longer than ttl.
@@ -222,9 +237,7 @@ func (h *Hub) SweepExpired() int {
 	expired := h.collectExpiredLocked(time.Now().UTC())
 	h.mu.Unlock()
 
-	for _, r := range expired {
-		r.Stop()
-	}
+	h.stopExpired(expired)
 	return len(expired)
 }
 

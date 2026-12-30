@@ -38,15 +38,17 @@ const (
 	maxNicknameRunes     = 24
 	maxAnswerTextRunes   = 120
 	maxQuestionRemaining = 15 * time.Minute
+	MaxPlayerIDRetries   = 16
 )
 
 var (
-	ErrRoomEnded       = errors.New("quiz has already finished")
-	ErrRoomFull        = errors.New("room is full")
-	ErrRoomLocked      = errors.New("room is locked")
-	ErrEmptyNickname   = errors.New("nickname is required")
-	ErrRoomClosed      = errors.New("room is closed")
-	ErrInvalidQuestion = errors.New("invalid question index")
+	ErrRoomEnded         = errors.New("quiz has already finished")
+	ErrRoomFull          = errors.New("room is full")
+	ErrRoomLocked        = errors.New("room is locked")
+	ErrEmptyNickname     = errors.New("nickname is required")
+	ErrRoomClosed        = errors.New("room is closed")
+	ErrInvalidQuestion   = errors.New("invalid question index")
+	ErrPlayerIDExhausted = errors.New("failed to allocate unique player id")
 )
 
 // ClientConn represents a connected WebSocket client (host or player).
@@ -218,6 +220,7 @@ type Room struct {
 	cancel               context.CancelFunc
 	activeTimer          *time.Timer
 	doneCh               chan struct{}
+	playerIDGen          func() (string, error)
 }
 
 // NewRoom constructs a Room actor ready to run.
@@ -252,6 +255,7 @@ func NewRoom(code string, quiz *sheets.QuizSpec) *Room {
 		standingsCh:      make(chan standingsReq, 16),
 		qSnapCh:          make(chan qSnapReq, 16),
 		doneCh:           make(chan struct{}),
+		playerIDGen:      randomPlayerID,
 	}
 	r.maxPlayers.Store(DefaultMaxPlayers)
 	r.touch()
@@ -666,6 +670,7 @@ func (r *Room) handleLifecycleEvent(ev roomEvent, timer *time.Timer) {
 }
 
 func (r *Room) shutdown() {
+	stopTimer(r.activeTimer)
 	for _, c := range r.Clients {
 		c.closeSend()
 	}
@@ -764,6 +769,25 @@ func (r *Room) handleRegister(c *ClientConn) {
 			return
 		}
 	}
+	oldPlayerDisconnected := false
+	oldWasPlayer := false
+	oldPlayerID := ""
+	if old, exists := r.Clients[c.Conn]; exists {
+		if old == c {
+			r.sendStateSync(c)
+			return
+		}
+		oldWasPlayer = !old.IsHost
+		oldPlayerID = old.ID
+		r.removeClient(old)
+		old.closeSend()
+		if oldWasPlayer && !r.hasOtherConn(oldPlayerID) {
+			if p, ok := r.Players[oldPlayerID]; ok && p.Connected {
+				p.Connected = false
+				oldPlayerDisconnected = true
+			}
+		}
+	}
 	if c.IsHost {
 		for len(r.hostClients) >= MaxConnsPerHost {
 			evictOldestClient(r.hostClients, r)
@@ -777,18 +801,30 @@ func (r *Room) handleRegister(c *ClientConn) {
 		maxClients := r.maxPlayersLimit()*MaxConnsPerPlayer + MaxConnsPerHost
 		if len(r.Clients) >= maxClients {
 			c.closeSend()
+			if oldPlayerDisconnected {
+				r.syncAfterPlayerDisconnect(r.activeTimer)
+			}
 			return
 		}
 	}
 	r.addClient(c)
+	if !c.IsHost && oldWasPlayer && c.ID == oldPlayerID {
+		oldPlayerDisconnected = false
+	}
+	lobbyDirty := false
 	if !c.IsHost {
 		if p, ok := r.Players[c.ID]; ok {
 			p.HasEverConnected = true
 			if !p.Connected {
 				p.Connected = true
-				r.broadcastLobby()
+				lobbyDirty = true
 			}
 		}
+	}
+	if oldPlayerDisconnected {
+		r.syncAfterPlayerDisconnect(r.activeTimer)
+	} else if lobbyDirty {
+		r.broadcastLobby()
 	}
 	r.sendStateSync(c)
 }
@@ -935,7 +971,7 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 	}
 
 	uniqueName := r.deduplicateName(name)
-	id, err := randomPlayerID()
+	id, err := r.allocatePlayerID()
 	if err != nil {
 		return PlayerState{}, false, err
 	}
@@ -1003,6 +1039,31 @@ func (r *Room) deduplicateName(base string) string {
 			return candidate
 		}
 	}
+}
+
+func (r *Room) allocatePlayerID() (string, error) {
+	gen := r.playerIDGen
+	if gen == nil {
+		gen = randomPlayerID
+	}
+	for range MaxPlayerIDRetries {
+		id, err := gen()
+		if err != nil {
+			return "", err
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, exists := r.Players[id]; exists {
+			continue
+		}
+		if _, kicked := r.kickedIDs[id]; kicked {
+			continue
+		}
+		return id, nil
+	}
+	return "", ErrPlayerIDExhausted
 }
 
 func randomPlayerID() (string, error) {
@@ -1496,6 +1557,9 @@ func applyPointsMultiplier(pts int, mult float64) int {
 }
 
 func stopTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
 	if !t.Stop() {
 		select {
 		case <-t.C:
