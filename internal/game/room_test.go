@@ -619,8 +619,31 @@ func TestAntiSpoilerAndPeerIDRedaction(t *testing.T) {
 			}
 		}
 	}
+	drainAck := func(ch chan []byte) AnswerAckMsg {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case raw := <-ch:
+				var probe struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(raw, &probe) == nil && probe.Type == "ANSWER_ACK" {
+					var ack AnswerAckMsg
+					if err := json.Unmarshal(raw, &ack); err != nil {
+						t.Fatalf("unmarshal answer ack: %v", err)
+					}
+					return ack
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for ANSWER_ACK")
+			}
+		}
+	}
 
 	lobbySync := drainSync(p1Conn.SendCh, PhaseLobby)
+	// Ensure P2 is registered before starting the round so P1 answering cannot auto-reveal early.
+	drainSync(p2Conn.SendCh, PhaseLobby)
 	// Self ID is private to owner; peer IDs in Players must be redacted to PublicID.
 	if lobbySync.Self == nil || lobbySync.Self.ID != p1.ID {
 		t.Fatalf("expected Self.ID == %q, got %+v", p1.ID, lobbySync.Self)
@@ -642,7 +665,13 @@ func TestAntiSpoilerAndPeerIDRedaction(t *testing.T) {
 	}
 
 	// P1 answers correctly while P2 has not answered yet.
+	// Wait for ANSWER_ACK so the answer is processed on playerInboundCh before
+	// reconnect registers on the higher-priority lifecycleCh.
 	room.SendInbound(InboundMsg{PlayerID: p1.ID, Type: "PLAYER_ANSWER", QuestionIndex: 0, Choice: 1})
+	p1Ack := drainAck(p1Conn.SendCh)
+	if !p1Ack.Accepted || p1Ack.QuestionIndex != 0 {
+		t.Fatalf("expected P1 answer accepted for Q0, got %+v", p1Ack)
+	}
 
 	// P1 reconnects mid-round: STATE_SYNC must NOT leak P1's pending 2000 points or streak!
 	p1Reconn := &ClientConn{ID: p1.ID, Conn: new(websocket.Conn), SendCh: make(chan []byte, 64)}
