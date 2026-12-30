@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -819,6 +820,15 @@ func (r *Room) hasOtherConn(playerID string) bool {
 	return len(r.clientsByPlayer[playerID]) > 0
 }
 
+func clonePlayerState(p *PlayerState) PlayerState {
+	if p == nil {
+		return PlayerState{}
+	}
+	cp := *p
+	cp.Answers = maps.Clone(p.Answers)
+	return cp
+}
+
 func (r *Room) handlePlayerSession(playerID string) (PlayerState, bool) {
 	playerID = strings.TrimSpace(playerID)
 	if playerID == "" || r.Phase == PhasePodium {
@@ -831,7 +841,7 @@ func (r *Room) handlePlayerSession(playerID string) (PlayerState, bool) {
 	if !ok {
 		return PlayerState{}, false
 	}
-	return *p, true
+	return clonePlayerState(p), true
 }
 
 func normalizeNicknameKey(raw string) string {
@@ -856,7 +866,7 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 		if _, kicked := r.kickedIDs[cookiePlayerID]; !kicked {
 			if existing, ok := r.Players[cookiePlayerID]; ok {
 				if name == "" || normalizeNicknameKey(existing.Name) == normKey {
-					return *existing, true, nil
+					return clonePlayerState(existing), true, nil
 				}
 			}
 		}
@@ -895,10 +905,10 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 			}
 		}
 		if exactOffline != nil {
-			return *exactOffline, true, nil
+			return clonePlayerState(exactOffline), true, nil
 		}
 		if foldedOffline != nil {
-			return *foldedOffline, true, nil
+			return clonePlayerState(foldedOffline), true, nil
 		}
 	}
 
@@ -924,7 +934,7 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 	}
 	r.Players[id] = p
 	r.broadcastLobby()
-	return *p, false, nil
+	return clonePlayerState(p), false, nil
 }
 
 func sanitizeNickname(raw string) string {
@@ -1915,7 +1925,11 @@ func (r *Room) allConnectedAnswered() bool {
 }
 
 func (r *Room) sortedLeaderboard() []PlayerState {
-	return r.sortedLeaderboardRaw()
+	list := r.sortedLeaderboardRaw()
+	for i := range list {
+		list[i].Answers = maps.Clone(list[i].Answers)
+	}
+	return list
 }
 
 func (r *Room) sortedLeaderboardRaw() []PlayerState {
@@ -1945,6 +1959,7 @@ func (r *Room) publicLeaderboard(raw []PlayerState) []PlayerState {
 	out := make([]PlayerState, len(raw))
 	for i, p := range raw {
 		p.ID = p.PublicID
+		p.Answers = nil
 		if r.Phase == PhaseQuestionActive {
 			p.LastDelta = 0
 			p.RankDelta = 0

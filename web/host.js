@@ -1992,7 +1992,8 @@
         return;
       }
     }
-    if (e.key === 'Escape' && navOpen) {
+    const openDialog = document.querySelector('dialog[open]');
+    if (e.key === 'Escape' && navOpen && !openDialog) {
       e.preventDefault();
       setNavOpen(false);
       return;
@@ -2004,7 +2005,6 @@
       return;
     }
 
-    const openDialog = document.querySelector('dialog[open]');
     if (openDialog && e.key !== '?') {
       return;
     }
