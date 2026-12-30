@@ -35,14 +35,24 @@
     getConsent: () => 'denied',
   };
 
+  function safeString(val) {
+    if (val === undefined || val === null || typeof val === 'symbol') return '';
+    try {
+      return String(val);
+    } catch (_) {
+      return '';
+    }
+  }
+
   function readMeta(name) {
+    if (typeof document.querySelector !== 'function') return '';
     const el = document.querySelector(`meta[name="${name}"]`);
-    return el ? (el.getAttribute('content') || '').trim() : '';
+    return el && typeof el.getAttribute === 'function' ? safeString(el.getAttribute('content')).trim() : '';
   }
 
   function cleanVal(val) {
     if (val === undefined || val === null) return '';
-    return String(val)
+    return safeString(val)
       .toLowerCase()
       .replace(/[^a-z0-9_./:-]/g, '-')
       .replace(/-+/g, '-')
@@ -55,10 +65,11 @@
     return;
   }
 
-  const host = String(window.location.hostname || '').toLowerCase().replace(/\.$/, '');
+  const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
+  const host = safeString(window.location.hostname).toLowerCase().replace(/\.$/, '');
   const rawDomain = readMeta('sq-ga-domain').toLowerCase().replace(/^\./, '');
   const cookieDomain =
-    rawDomain && /^[a-z0-9.-]+$/.test(rawDomain) && (host === rawDomain || host.endsWith('.' + rawDomain))
+    rawDomain && DOMAIN_RE.test(rawDomain) && (host === rawDomain || host.endsWith('.' + rawDomain))
       ? rawDomain
       : '';
 
@@ -73,9 +84,26 @@
 
   const isHttps = window.location.protocol === 'https:';
 
+  function readCookieHeader() {
+    try {
+      const raw = document.cookie;
+      return typeof raw === 'string' ? raw : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function writeCookieHeader(str) {
+    try {
+      document.cookie = str;
+    } catch (_) {}
+  }
+
   function getCookie(name) {
+    const rawCookie = readCookieHeader();
+    if (!rawCookie) return null;
     const escaped = name.replace(/[.$?*|{}()[\]\\/+^]/g, '\\$&');
-    const match = document.cookie.match(new RegExp(`(?:^|; )${escaped}=([^;]*)`));
+    const match = rawCookie.match(new RegExp(`(?:^|; )${escaped}=([^;]*)`));
     if (!match) return null;
     try {
       return decodeURIComponent(match[1]);
@@ -87,32 +115,33 @@
   function clearHostCookie(name) {
     let str = `${name}=; Path=/; Max-Age=0; SameSite=Lax`;
     if (isHttps) str += '; Secure';
-    document.cookie = str;
+    writeCookieHeader(str);
   }
 
   function setCookie(name, value, days) {
     if (cookieDomain) {
       clearHostCookie(name);
     }
-    const maxAge = days <= 0 ? 0 : Math.round(days * 86400);
-    let str = `${name}=${encodeURIComponent(value)}`;
+    const maxAge = !Number.isFinite(days) || days <= 0 ? 0 : Math.round(days * 86400);
+    let str = `${name}=${encodeURIComponent(safeString(value))}`;
     if (cookieDomain) str += `; Domain=${cookieDomain}`;
     str += `; Path=/; Max-Age=${maxAge}; SameSite=Lax`;
     if (isHttps) str += '; Secure';
-    document.cookie = str;
+    writeCookieHeader(str);
   }
 
   function purgeGaCookies() {
-    const parts = document.cookie ? document.cookie.split(';') : [];
+    const rawCookie = readCookieHeader();
+    const parts = rawCookie ? rawCookie.split(';') : [];
     const sec = isHttps ? '; Secure' : '';
     for (let i = 0; i < parts.length; i++) {
       const eq = parts[i].indexOf('=');
       const cname = (eq > -1 ? parts[i].slice(0, eq) : parts[i]).trim();
       if (cname === '_ga' || cname.indexOf('_ga_') === 0 || cname === '_gid' || cname === '_gat' || cname.indexOf('_gat_') === 0) {
-        document.cookie = `${cname}=; Path=/; Max-Age=0; SameSite=Lax${sec}`;
+        writeCookieHeader(`${cname}=; Path=/; Max-Age=0; SameSite=Lax${sec}`);
         if (cookieDomain) {
-          document.cookie = `${cname}=; Domain=${cookieDomain}; Path=/; Max-Age=0; SameSite=Lax${sec}`;
-          document.cookie = `${cname}=; Domain=.${cookieDomain}; Path=/; Max-Age=0; SameSite=Lax${sec}`;
+          writeCookieHeader(`${cname}=; Domain=${cookieDomain}; Path=/; Max-Age=0; SameSite=Lax${sec}`);
+          writeCookieHeader(`${cname}=; Domain=.${cookieDomain}; Path=/; Max-Age=0; SameSite=Lax${sec}`);
         }
       }
     }
@@ -167,7 +196,9 @@
   let gtagLoaded = false;
 
   function ensureGtag() {
-    window.dataLayer = window.dataLayer || [];
+    if (!Array.isArray(window.dataLayer)) {
+      window.dataLayer = [];
+    }
     if (typeof window.gtag !== 'function') {
       window.gtag = function () {
         window.dataLayer.push(arguments);
@@ -214,21 +245,27 @@
     cfg.allow_ad_personalization_signals = false;
     cfg.cookie_domain = cookieDomain || 'auto';
     cfg.cookie_flags = isHttps ? 'SameSite=Lax;Secure' : 'SameSite=Lax';
-    cfg.page_location = window.location.origin + window.location.pathname;
+    cfg.page_location = safeString(window.location.origin) + safeString(window.location.pathname);
     if (isInternal) cfg.traffic_type = 'internal';
     if (debugMode) cfg.debug_mode = true;
 
     gtag('config', gaId, cfg);
     gtag('event', 'page_view', Object.assign(buildBaseParams(), {
-      page_title: document.title || '',
+      page_title: safeString(document.title),
       page_location: cfg.page_location,
-      page_path: window.location.pathname,
+      page_path: safeString(window.location.pathname),
     }));
 
-    const s = document.createElement('script');
-    s.async = true;
-    s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
-    (document.head || document.documentElement).appendChild(s);
+    try {
+      const s = document.createElement('script');
+      s.async = true;
+      s.referrerPolicy = 'strict-origin-when-cross-origin';
+      s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
+      const parent = document.head || document.documentElement;
+      if (parent && typeof parent.appendChild === 'function') {
+        parent.appendChild(s);
+      }
+    } catch (_) {}
   }
 
   function getConsentState() {
@@ -241,7 +278,7 @@
     if (!Object.prototype.hasOwnProperty.call(ALLOWED_EVENTS, ename)) return;
 
     const clean = buildBaseParams();
-    if (rawParams && typeof rawParams === 'object') {
+    if (rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)) {
       const keys = Object.keys(rawParams);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
@@ -265,12 +302,12 @@
     const i18n = window.SheetQuizI18n;
     if (i18n && typeof i18n.t === 'function') {
       const translated = i18n.t(key, vars);
-      if (translated && translated !== key) return translated;
+      if (typeof translated === 'string' && translated && translated !== key) return translated;
     }
     let out = fallback || key;
     if (vars && typeof vars === 'object') {
       out = out.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) =>
-        Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k] ?? '') : match
+        Object.prototype.hasOwnProperty.call(vars, k) ? safeString(vars[k]) : match
       );
     }
     return out;
@@ -279,8 +316,9 @@
   let bannerEl = null;
 
   function syncTriggerAria(expanded) {
+    if (typeof document.querySelector !== 'function') return;
     const btn = document.querySelector('[data-nd-consent]');
-    if (!btn) return;
+    if (!btn || typeof btn.setAttribute !== 'function') return;
     btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
     const label = t('cookie_settings_label', 'Cookie & analytics settings');
     btn.setAttribute('title', label);
@@ -293,9 +331,10 @@
     }
     bannerEl = null;
     syncTriggerAria(false);
-    if (restoreFocus && lastTriggerEl && typeof lastTriggerEl.focus === 'function') {
-      lastTriggerEl.focus();
-      lastTriggerEl = null;
+    const trigger = lastTriggerEl;
+    lastTriggerEl = null;
+    if (restoreFocus && trigger && trigger.isConnected !== false && typeof trigger.focus === 'function') {
+      trigger.focus();
     }
   }
 
@@ -370,8 +409,16 @@
     bar.appendChild(actions);
   }
 
+  function isBannerMounted() {
+    if (bannerEl && bannerEl.isConnected === false) {
+      bannerEl = null;
+      lastTriggerEl = null;
+    }
+    return Boolean(bannerEl);
+  }
+
   function showBanner() {
-    if (bannerEl || !document.body) return;
+    if (isBannerMounted() || !document.body) return;
     const bar = document.createElement('div');
     bar.className = 'cookie-banner';
     bar.setAttribute('role', 'region');
@@ -384,12 +431,14 @@
     try {
       bar.focus({ preventScroll: true });
     } catch (_) {
-      bar.focus();
+      try {
+        if (typeof bar.focus === 'function') bar.focus();
+      } catch (__) {}
     }
   }
 
   function toggleBanner(triggerEl) {
-    if (bannerEl) {
+    if (isBannerMounted()) {
       hideBanner(false);
     } else {
       lastTriggerEl = triggerEl || document.querySelector('[data-nd-consent]');
@@ -430,8 +479,9 @@
   });
 
   window.addEventListener('sq:langchange', () => {
-    syncTriggerAria(Boolean(bannerEl));
-    if (bannerEl) {
+    const open = isBannerMounted();
+    syncTriggerAria(open);
+    if (open) {
       renderBannerContent(bannerEl);
     }
   });
@@ -439,7 +489,7 @@
   window.SheetQuizAnalytics = {
     track: safeTrack,
     openConsent: () => {
-      if (!bannerEl) {
+      if (!isBannerMounted()) {
         lastTriggerEl = document.activeElement;
         showBanner();
       }

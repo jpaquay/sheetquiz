@@ -568,12 +568,23 @@
     },
   };
 
+  function safeString(val) {
+    if (val === null || val === undefined || typeof val === 'symbol') return '';
+    try {
+      return String(val);
+    } catch (_) {
+      return '';
+    }
+  }
+
   function detectLang() {
     try {
       const saved = localStorage.getItem('sheetquiz_lang');
       if (saved === 'fr' || saved === 'en') return saved;
     } catch (_) {}
-    const nav = (navigator.language || 'en').toLowerCase();
+    const nav = (typeof navigator !== 'undefined' && typeof navigator.language === 'string')
+      ? navigator.language.toLowerCase()
+      : 'en';
     return nav.startsWith('fr') ? 'fr' : 'en';
   }
 
@@ -586,44 +597,64 @@
   function setLang(lang) {
     if (lang !== 'fr' && lang !== 'en') return;
     currentLang = lang;
-    document.documentElement.lang = lang;
+    if (document.documentElement) {
+      document.documentElement.lang = lang;
+    }
     try {
       localStorage.setItem('sheetquiz_lang', lang);
     } catch (_) {}
     applyStaticTranslations();
-    window.dispatchEvent(new CustomEvent('sq:langchange', { detail: { lang } }));
+    if (typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('sq:langchange', { detail: { lang } }));
+    }
   }
 
   function hasOwn(obj, key) {
     return Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
   }
 
-  function decodeEntities(text) {
-    return text
-      .replaceAll('&lt;', '<')
-      .replaceAll('&gt;', '>')
-      .replaceAll('&quot;', '"')
-      .replaceAll('&#39;', "'")
-      .replaceAll('&amp;', '&');
+  function lookupDict(table, key) {
+    return hasOwn(table, key) && typeof table[key] === 'string' ? table[key] : null;
   }
 
+  const ENTITY_MAP = {
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&#39;': "'",
+    '&amp;': '&',
+  };
+
+  function decodeEntities(text) {
+    return safeString(text).replace(/&(?:lt|gt|quot|#39|amp);/g, (m) => ENTITY_MAP[m]);
+  }
+
+  const MAX_INLINE_DEPTH = 4;
+
   function renderSafeInlineHTML(el, raw) {
-    if (typeof el.replaceChildren !== 'function' || typeof document.createTextNode !== 'function' || typeof el.appendChild !== 'function') {
-      el.textContent = decodeEntities(String(raw).replace(/<\/?(?:strong|code)>/gi, ''));
+    if (
+      typeof el.replaceChildren !== 'function' ||
+      typeof document.createTextNode !== 'function' ||
+      typeof document.createElement !== 'function' ||
+      typeof el.appendChild !== 'function'
+    ) {
+      el.textContent = decodeEntities(safeString(raw).replace(/<\/?(?:strong|code)>/gi, ''));
       return;
     }
     el.replaceChildren();
-    const parts = String(raw).split(/(<\/?(?:strong|code)>)/gi);
+    const parts = safeString(raw).split(/(<\/?(?:strong|code)>)/gi);
     const stack = [el];
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
       if (!part) continue;
       const lower = part.toLowerCase();
       if (lower === '<strong>' || lower === '<code>') {
-        const tag = lower === '<strong>' ? 'strong' : 'code';
-        const node = document.createElement(tag);
-        stack[stack.length - 1].appendChild(node);
-        stack.push(node);
+        if (stack.length - 1 < MAX_INLINE_DEPTH) {
+          const tag = lower === '<strong>' ? 'strong' : 'code';
+          const node = document.createElement(tag);
+          stack[stack.length - 1].appendChild(node);
+          stack.push(node);
+        }
       } else if (lower === '</strong>' || lower === '</code>') {
         const expected = lower === '</strong>' ? 'strong' : 'code';
         if (stack.length > 1 && String(stack[stack.length - 1].tagName || '').toLowerCase() === expected) {
@@ -636,33 +667,40 @@
   }
 
   function t(key, vars) {
-    const safeKey = String(key ?? '');
+    const safeKey = safeString(key);
+    if (!safeKey) return '';
     const table = DICT[currentLang] || DICT.en;
-    let str = hasOwn(table, safeKey)
-      ? table[safeKey]
-      : (hasOwn(DICT.en, safeKey) ? DICT.en[safeKey] : safeKey);
+    let str = lookupDict(table, safeKey);
+    if (str === null) str = lookupDict(DICT.en, safeKey);
+    if (str === null) str = safeKey;
     if (vars && typeof vars === 'object') {
       str = str.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) =>
-        hasOwn(vars, k) ? String(vars[k] ?? '') : match
+        hasOwn(vars, k) ? safeString(vars[k]) : match
       );
     }
     return str;
   }
 
   function applyStaticTranslations() {
-    document.documentElement.lang = currentLang;
+    if (document.documentElement) {
+      document.documentElement.lang = currentLang;
+    }
+    if (typeof document.querySelectorAll !== 'function') return;
     document.querySelectorAll('[data-i18n]').forEach((el) => {
-      const key = el.getAttribute('data-i18n');
+      const rawKey = el.getAttribute('data-i18n');
+      const key = typeof rawKey === 'string' ? rawKey.trim() : '';
       if (!key) return;
       const table = DICT[currentLang] || DICT.en;
-      if (el.hasAttribute('data-i18n-html') && (hasOwn(table, key) || hasOwn(DICT.en, key))) {
+      const hasTemplate = lookupDict(table, key) !== null || lookupDict(DICT.en, key) !== null;
+      if (el.hasAttribute('data-i18n-html') && hasTemplate) {
         renderSafeInlineHTML(el, t(key));
       } else {
         el.textContent = t(key);
       }
     });
     document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
-      const key = el.getAttribute('data-i18n-placeholder');
+      const rawKey = el.getAttribute('data-i18n-placeholder');
+      const key = typeof rawKey === 'string' ? rawKey.trim() : '';
       if (key) {
         el.setAttribute('placeholder', t(key));
       }
