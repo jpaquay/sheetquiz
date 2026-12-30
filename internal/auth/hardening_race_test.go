@@ -53,6 +53,50 @@ func TestSignerBoundsAndConcurrentRace(t *testing.T) {
 		t.Fatal("expected whitespace-only playerID token to be rejected")
 	}
 
+	// Nil and zero-value signers must fail closed without panicking.
+	var nilSigner *Signer
+	if nilSigner.SignHost("ROOM1") != "" || nilSigner.SignPlayer("ROOM1", "p1") != "" || nilSigner.KeyMaterial() != nil {
+		t.Fatal("expected nil signer to return empty tokens and nil key material")
+	}
+	if _, _, ok := nilSigner.Verify("h|ROOM1|9999999999|aa", "ROOM1"); ok {
+		t.Fatal("expected nil signer Verify to return false")
+	}
+	zeroSigner := &Signer{}
+	if zeroSigner.SignHost("ROOM1") != "" || zeroSigner.SignPlayer("ROOM1", "p1") != "" || zeroSigner.KeyMaterial() != nil {
+		t.Fatal("expected zero-value signer to fail closed")
+	}
+	if _, _, ok := zeroSigner.VerifyAt("h|ROOM1|9999999999|aa", "ROOM1", base); ok {
+		t.Fatal("expected zero-value signer VerifyAt to return false")
+	}
+
+	// Sign* rejects control/whitespace chars, non-positive exp, and tokens exceeding maxSessionTokenLen.
+	if got := s.SignHostWithTTL("ROOM\r\n1", time.Minute); got != "" {
+		t.Fatalf("expected CRLF roomCode to be rejected, got %q", got)
+	}
+	if got := s.SignPlayerWithTTL("ROOM1", "p1\x00", time.Minute); got != "" {
+		t.Fatalf("expected NUL playerID to be rejected, got %q", got)
+	}
+	if got := s.SignPlayerWithTTL("ROOM1", " p1 ", time.Minute); got != "" {
+		t.Fatalf("expected whitespace-padded playerID to be rejected, got %q", got)
+	}
+	if got := s.SignPlayerWithTTL("ROOM1", strings.Repeat("a", maxSessionTokenLen), time.Minute); got != "" {
+		t.Fatalf("expected oversized playerID to be rejected, got token len %d", len(got))
+	}
+
+	// Non-canonical expiration (leading '+') and oversized padded token/room fail closed.
+	plusExpPayload := "h|ROOM1|+" + strconv.FormatInt(base.Add(time.Hour).Unix(), 10)
+	plusExpTok := plusExpPayload + "|" + s.macHex(plusExpPayload)
+	if _, _, ok := s.VerifyAt(plusExpTok, "ROOM1", base); ok {
+		t.Fatal("expected non-canonical '+' exp token to be rejected")
+	}
+	validHost := s.SignHostWithTTL("ROOM1", time.Hour)
+	if _, _, ok := s.VerifyAt(strings.Repeat(" ", maxSessionTokenLen)+validHost, "ROOM1", base); ok {
+		t.Fatal("expected oversized whitespace-padded token to be rejected")
+	}
+	if _, _, ok := s.VerifyAt(validHost, strings.Repeat(" ", maxSessionTokenLen)+"ROOM1", base); ok {
+		t.Fatal("expected oversized expectedRoom to be rejected")
+	}
+
 	// Concurrent sign/verify stress under -race.
 	var wg sync.WaitGroup
 	errCh := make(chan error, 16)

@@ -27,6 +27,21 @@ func waitAnswerCountEvent(t *testing.T, ctx context.Context, ch <-chan AnswerCou
 	}
 }
 
+func fillSlowClient(c *ClientConn) {
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	if c.closed.Load() || c.SendCh == nil {
+		return
+	}
+	for {
+		select {
+		case c.SendCh <- []byte("fill"):
+		default:
+			return
+		}
+	}
+}
+
 // TestSlowPlayerEvictionDuringActiveBroadcastUpdatesCountAndReveals verifies that
 // evicting a slow unanswered player's last connection during an active-round broadcast
 // marks the player offline, refreshes ANSWER_COUNT, and auto-reveals immediately
@@ -295,7 +310,7 @@ func TestSlowPlayerEvictionMultiTabPreservesConnectivity(t *testing.T) {
 	healthyTab.waitSync(t, ctx, func(m StateSyncMsg) bool { return m.Phase == PhaseLobby }, "healthyTab lobby")
 
 	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_NEXT"})
-	healthyTab.waitSync(t, ctx, func(m StateSyncMsg) bool { return m.Phase == PhaseQuestionActive && m.QuestionIndex == 0 }, "healthyTab q0")
+	q0Sync := healthyTab.waitSync(t, ctx, func(m StateSyncMsg) bool { return m.Phase == PhaseQuestionActive && m.QuestionIndex == 0 }, "healthyTab q0")
 	cAns.waitSync(t, ctx, func(m StateSyncMsg) bool { return m.Phase == PhaseQuestionActive && m.QuestionIndex == 0 }, "cAns q0")
 
 	// Only pAnswered submits; pMulti has not answered.
@@ -303,28 +318,35 @@ func TestSlowPlayerEvictionMultiTabPreservesConnectivity(t *testing.T) {
 	if ack := cAns.waitAck(t, ctx); !ack.Accepted {
 		t.Fatalf("expected cAns ack accepted, got %+v", ack)
 	}
+	waitAnswerCountEvent(t, ctx, host.countCh, 1, 2)
 
-	// Fill slowTab and trigger broadcast -> slowTab evicted, healthyTab stays connected, round stays active.
-	for len(slowTab.SendCh) < cap(slowTab.SendCh) {
-		slowTab.SendCh <- []byte("fill")
-	}
+	// Fill slowTab safely and trigger broadcast -> slowTab evicted, healthyTab stays connected, round stays active.
+	fillSlowClient(slowTab)
 	room.SendInbound(InboundMsg{IsHost: true, Type: "HOST_EXTEND_TIMER", Seconds: 5})
-	healthyTab.waitSync(t, ctx, func(m StateSyncMsg) bool { return m.Phase == PhaseQuestionActive && m.QuestionIndex == 0 }, "healthyTab post-extend")
+	healthyTab.waitSync(t, ctx, func(m StateSyncMsg) bool {
+		return m.Phase == PhaseQuestionActive && m.QuestionIndex == 0 && m.EndsAtUnixMs > q0Sync.EndsAtUnixMs
+	}, "healthyTab post-extend")
 
-	if !slowTab.closed.Load() {
-		t.Fatal("expected slowTab evicted and closed")
-	}
-	if healthyTab.conn.closed.Load() {
-		t.Fatal("expected healthyTab to remain open")
-	}
+	// Serialize with the room actor loop so broadcastStateSync finishes iterating
+	// all clients (including slowTab, regardless of map iteration order).
 	qSnap, err := room.QuestionSnapshot(ctx, 0)
 	if err != nil || qSnap.Revealed {
 		t.Fatalf("round must remain active while healthyTab is still connected: snap=%+v err=%v", qSnap, err)
+	}
+	if !slowTab.closed.Load() {
+		t.Fatal("expected slowTab evicted and closed")
+	}
+	if got := slowTab.DroppedFrames(); got != 1 {
+		t.Fatalf("expected slowTab DroppedFrames=1, got %d", got)
+	}
+	if healthyTab.conn.closed.Load() {
+		t.Fatal("expected healthyTab to remain open")
 	}
 
 	// Now disconnect healthyTab (final tab for pMulti) -> round must auto-reveal.
 	room.Unregister(healthyTab.conn)
 	host.waitReveal(t, ctx)
+	<-healthyTab.doneCh
 }
 
 // TestReconnectStateReplayAcrossAllPhases deterministically asserts STATE_SYNC
