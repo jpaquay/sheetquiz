@@ -1487,9 +1487,9 @@ func indexHeaders(row []string) map[string]int {
 func isUnsafeFormatRune(r rune) bool {
 	switch r {
 	case '\u00ad', // soft hyphen
-		'\u061c',                               // Arabic letter mark
-		'\u200b',                               // zero-width space
-		'\u200e', '\u200f',                     // LRM / RLM
+		'\u061c',           // Arabic letter mark
+		'\u200b',           // zero-width space
+		'\u200e', '\u200f', // LRM / RLM
 		'\u202a', '\u202b', '\u202c', '\u202d', // bidi embeddings/overrides
 		'\u202e',
 		'\u2066', '\u2067', '\u2068', '\u2069', // bidi isolates
