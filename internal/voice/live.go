@@ -35,6 +35,12 @@ const (
 	DefaultClientPingInterval  = 30 * time.Second
 	DefaultClientPingTimeout   = 10 * time.Second
 	DefaultIdleUpstreamTimeout = 2 * time.Minute
+	DefaultClientWSReadLimit   = 1 << 20  // 1 MiB max inbound client WS message
+	DefaultUpstreamWSReadLimit = 4 << 20  // 4 MiB max inbound upstream WS message
+	DefaultMaxPCMFrameBytes    = 64 << 10 // 64 KiB even-aligned max outbound PCM16 frame
+	DefaultMaxAudioBase64Len   = 2 << 20  // 2 MiB max base64 inline audio payload
+	DefaultCtrlQueueCapacity   = 64
+	DefaultAudioQueueCapacity  = 256
 	maxTurnsPerUpstreamConn    = 6
 )
 
@@ -548,7 +554,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		if err != nil {
 			return
 		}
-		clientConn.SetReadLimit(1 << 20)
+		clientConn.SetReadLimit(DefaultClientWSReadLimit)
 		defer clientConn.Close(websocket.StatusNormalClosure, "")
 
 		s.wg.Add(1)
@@ -559,8 +565,8 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		stopAfter := context.AfterFunc(r.Context(), wsCancel)
 		defer stopAfter()
 
-		ctrlCh := make(chan outFrame, 64)
-		audioCh := make(chan outFrame, 256)
+		ctrlCh := make(chan outFrame, DefaultCtrlQueueCapacity)
+		audioCh := make(chan outFrame, DefaultAudioQueueCapacity)
 		writerDone := make(chan struct{})
 		writeFrame := func(f outFrame) bool {
 			wCtx, cancel := context.WithTimeout(wsCtx, 10*time.Second)
@@ -759,6 +765,8 @@ type upstreamBridge struct {
 	evictedAudioFrames   atomic.Uint64
 	drainedAudioFrames   atomic.Uint64
 	staleFramesDropped   atomic.Uint64
+	oversizedAudioFrames atomic.Uint64
+	malformedAudioFrames atomic.Uint64
 	interruptCount       atomic.Uint64
 	reconnectAttempts    atomic.Uint64
 	reconnectSuccesses   atomic.Uint64
@@ -857,21 +865,23 @@ func (b *upstreamBridge) Metrics() BridgeMetrics {
 	closed := b.closed
 	b.mu.Unlock()
 	return BridgeMetrics{
-		State:              state,
-		Epoch:              epoch,
-		DroppedAudioFrames: b.droppedAudioFrames.Load(),
-		EvictedAudioFrames: b.evictedAudioFrames.Load(),
-		DrainedAudioFrames: b.drainedAudioFrames.Load(),
-		StaleFramesDropped: b.staleFramesDropped.Load(),
-		InterruptCount:     b.interruptCount.Load(),
-		ReconnectAttempts:  b.reconnectAttempts.Load(),
-		ReconnectSuccesses: b.reconnectSuccesses.Load(),
-		ReconnectFailures:  b.reconnectFailures.Load(),
-		TransitionCount:    b.transitionCount.Load(),
-		InvalidTransitions: b.invalidTransitions.Load(),
-		LastInterruptFlush: time.Duration(b.lastInterruptFlushNs.Load()),
-		LastError:          lastErr,
-		Closed:             closed,
+		State:                state,
+		Epoch:                epoch,
+		DroppedAudioFrames:   b.droppedAudioFrames.Load(),
+		EvictedAudioFrames:   b.evictedAudioFrames.Load(),
+		DrainedAudioFrames:   b.drainedAudioFrames.Load(),
+		StaleFramesDropped:   b.staleFramesDropped.Load(),
+		OversizedAudioFrames: b.oversizedAudioFrames.Load(),
+		MalformedAudioFrames: b.malformedAudioFrames.Load(),
+		InterruptCount:       b.interruptCount.Load(),
+		ReconnectAttempts:    b.reconnectAttempts.Load(),
+		ReconnectSuccesses:   b.reconnectSuccesses.Load(),
+		ReconnectFailures:    b.reconnectFailures.Load(),
+		TransitionCount:      b.transitionCount.Load(),
+		InvalidTransitions:   b.invalidTransitions.Load(),
+		LastInterruptFlush:   time.Duration(b.lastInterruptFlushNs.Load()),
+		LastError:            lastErr,
+		Closed:               closed,
 	}
 }
 
@@ -919,9 +929,12 @@ func (b *upstreamBridge) reconnectBackoff(attempt int) time.Duration {
 	if attempt < 0 {
 		attempt = 0
 	}
+	if base >= maxDelay {
+		return maxDelay
+	}
 	delay := base
 	for range attempt {
-		if delay >= maxDelay/2 {
+		if delay > maxDelay/2 {
 			return maxDelay
 		}
 		delay *= 2
@@ -944,6 +957,10 @@ func (b *upstreamBridge) sendAudioFrameForEpoch(frame outFrame, frameEpoch uint6
 	}
 	if frameEpoch != 0 && frameEpoch != b.epoch {
 		b.staleFramesDropped.Add(1)
+		return false
+	}
+	if b.audioCh == nil {
+		b.droppedAudioFrames.Add(1)
 		return false
 	}
 	select {
@@ -1007,8 +1024,36 @@ func (b *upstreamBridge) sendBinary(pcm []byte) {
 	b.sendBinaryForEpoch(pcm, 0)
 }
 
+func maxPCMChunkSize(maxBytes int) int {
+	if maxBytes <= 0 {
+		return DefaultMaxPCMFrameBytes
+	}
+	if maxBytes < 2 {
+		return 2
+	}
+	return maxBytes &^ 1
+}
+
 func (b *upstreamBridge) sendBinaryForEpoch(pcm []byte, frameEpoch uint64) {
-	b.sendAudioFrameForEpoch(outFrame{msgType: websocket.MessageBinary, data: pcm}, frameEpoch)
+	if len(pcm) == 0 {
+		return
+	}
+	if len(pcm)%2 != 0 {
+		b.malformedAudioFrames.Add(1)
+		b.droppedAudioFrames.Add(1)
+		return
+	}
+	maxChunk := maxPCMChunkSize(DefaultMaxPCMFrameBytes)
+	for len(pcm) > 0 {
+		chunk := pcm
+		if len(chunk) > maxChunk {
+			chunk = pcm[:maxChunk]
+		}
+		if !b.sendAudioFrameForEpoch(outFrame{msgType: websocket.MessageBinary, data: chunk}, frameEpoch) {
+			return
+		}
+		pcm = pcm[len(chunk):]
+	}
 }
 
 func (b *upstreamBridge) sendStatus(state, detail string) {
@@ -1414,7 +1459,7 @@ func (b *upstreamBridge) dialAndSetup(ctx context.Context, lang, voice, resumeHa
 	if err != nil {
 		return nil, fmt.Errorf("connect gemini live: %w", err)
 	}
-	conn.SetReadLimit(4 << 20)
+	conn.SetReadLimit(DefaultUpstreamWSReadLimit)
 
 	model := b.cfg.Model
 	if !strings.HasPrefix(model, "models/") {
@@ -1514,9 +1559,33 @@ func formatGeminiError(e *geminiErrorPayload) error {
 	return &geminiAPIError{msg: fmt.Sprintf("gemini live error: %s", msg)}
 }
 
+var (
+	errOversizedAudioFrame = errors.New("audio frame exceeds maximum base64 payload size")
+	errMalformedAudioFrame = errors.New("malformed base64 audio frame")
+)
+
+// decodeBoundedPCM16 enforces a hard upper bound on base64 audio payloads before
+// allocating the decoded PCM buffer.
+func decodeBoundedPCM16(encoded string, maxBase64Len int) ([]byte, error) {
+	if maxBase64Len <= 0 {
+		maxBase64Len = DefaultMaxAudioBase64Len
+	}
+	if len(encoded) > maxBase64Len {
+		return nil, errOversizedAudioFrame
+	}
+	pcm, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errMalformedAudioFrame, err)
+	}
+	return pcm, nil
+}
+
 // alignPCM16 ensures every emitted PCM16 frame has an even byte length (2 bytes per sample),
 // carrying a single trailing odd byte across consecutive chunks within the same turn.
 func alignPCM16(carry, chunk []byte) (aligned []byte, nextCarry []byte) {
+	if len(carry) == 0 && len(chunk) == 0 {
+		return nil, nil
+	}
 	if len(carry) == 0 && len(chunk)%2 == 0 {
 		return chunk, nil
 	}
@@ -1637,12 +1706,26 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 					return
 				}
 				b.sendControlJSON(map[string]string{"type": "INTERRUPTED"})
+				if sc.TurnComplete {
+					b.sendControlJSON(map[string]string{"type": "TURN_COMPLETE"})
+				}
+				continue
 			}
 			if sc.ModelTurn != nil {
 				for _, part := range sc.ModelTurn.Parts {
 					if part.InlineData != nil && part.InlineData.Data != "" {
-						pcm, err := base64.StdEncoding.DecodeString(part.InlineData.Data)
-						if err == nil && len(pcm) > 0 {
+						pcm, err := decodeBoundedPCM16(part.InlineData.Data, DefaultMaxAudioBase64Len)
+						if err != nil {
+							pcmCarry = nil
+							b.droppedAudioFrames.Add(1)
+							if errors.Is(err, errOversizedAudioFrame) {
+								b.oversizedAudioFrames.Add(1)
+							} else {
+								b.malformedAudioFrames.Add(1)
+							}
+							continue
+						}
+						if len(pcm) > 0 {
 							var aligned []byte
 							aligned, pcmCarry = alignPCM16(pcmCarry, pcm)
 							if len(aligned) > 0 {
