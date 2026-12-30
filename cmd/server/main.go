@@ -1407,6 +1407,40 @@ func (l *wsMsgRateLimiter) allow() bool {
 	return true
 }
 
+type inboundWSWire struct {
+	game.InboundMsg
+	QuestionIndex *int `json:"question_index"`
+	Choice        *int `json:"choice"`
+}
+
+func decodeWSInbound(data []byte) (game.InboundMsg, bool) {
+	var wire inboundWSWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return game.InboundMsg{}, false
+	}
+	msg := wire.InboundMsg
+	if msg.Type == "PLAYER_ANSWER" {
+		if wire.QuestionIndex == nil {
+			return game.InboundMsg{}, false
+		}
+		msg.QuestionIndex = *wire.QuestionIndex
+		if wire.Choice != nil {
+			msg.Choice = *wire.Choice
+		} else {
+			// Distinguish omitted/null choice from option index 0 so MCQ rejects it.
+			msg.Choice = -1
+		}
+	} else {
+		if wire.QuestionIndex != nil {
+			msg.QuestionIndex = *wire.QuestionIndex
+		}
+		if wire.Choice != nil {
+			msg.Choice = *wire.Choice
+		}
+	}
+	return msg, true
+}
+
 func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string, tracker *wsConnTracker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedWSOrigin(r, originPatterns) {
@@ -1520,15 +1554,18 @@ func handleWS(hub *game.Hub, signer *auth.Signer, originPatterns []string, track
 		inLimiter := newWSMsgRateLimiter(client.IsHost)
 	readLoop:
 		for {
-			_, data, err := conn.Read(wsCtx)
+			msgType, data, err := conn.Read(wsCtx)
 			if err != nil {
 				break
 			}
 			if !inLimiter.allow() {
 				continue
 			}
-			var msg game.InboundMsg
-			if err := json.Unmarshal(data, &msg); err != nil {
+			if msgType != websocket.MessageText {
+				continue
+			}
+			msg, ok := decodeWSInbound(data)
+			if !ok {
 				continue
 			}
 			msg.IsHost = client.IsHost

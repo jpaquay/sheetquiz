@@ -34,7 +34,11 @@ const (
 	MaxConnsPerHost   = 6
 )
 
-const maxNicknameRunes = 24
+const (
+	maxNicknameRunes     = 24
+	maxAnswerTextRunes   = 120
+	maxQuestionRemaining = 15 * time.Minute
+)
 
 var (
 	ErrRoomEnded       = errors.New("quiz has already finished")
@@ -639,7 +643,7 @@ func (r *Room) Run(ctx context.Context) {
 			r.handleInbound(msg, timer)
 
 		case <-timer.C:
-			if r.Phase == PhaseQuestionActive && !r.Reading {
+			if r.Phase == PhaseQuestionActive && !r.Reading && !r.Paused && !r.QDeadline.IsZero() {
 				r.touch()
 				r.transitionToReveal()
 			}
@@ -1235,7 +1239,9 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		} else {
 			rem := r.pausedRemaining
 			if !r.pausedAt.IsZero() {
-				r.QStart = r.QStart.Add(now.Sub(r.pausedAt))
+				if pauseDelta := now.Sub(r.pausedAt); pauseDelta > 0 {
+					r.QStart = r.QStart.Add(pauseDelta)
+				}
 			}
 			r.clearPause()
 			r.QDeadline = now.Add(rem)
@@ -1257,12 +1263,27 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		delta := time.Duration(msg.Seconds) * time.Second
 		if r.Reading {
 			r.readingDuration += delta
+			if r.readingDuration > maxQuestionRemaining {
+				r.readingDuration = maxQuestionRemaining
+			}
 		} else if r.Paused {
 			r.pausedRemaining += delta
+			if r.pausedRemaining > maxQuestionRemaining {
+				r.pausedRemaining = maxQuestionRemaining
+			}
 		} else {
-			r.QDeadline = r.QDeadline.Add(delta)
+			now := time.Now().UTC()
+			base := r.QDeadline
+			if base.Before(now) {
+				base = now
+			}
+			newDeadline := base.Add(delta)
+			if maxDeadline := now.Add(maxQuestionRemaining); newDeadline.After(maxDeadline) {
+				newDeadline = maxDeadline
+			}
+			r.QDeadline = newDeadline
 			stopTimer(timer)
-			rem := time.Until(r.QDeadline)
+			rem := r.QDeadline.Sub(now)
 			if rem < 0 {
 				rem = 0
 			}
@@ -2079,12 +2100,30 @@ func (r *Room) broadcastAnswerCount() {
 }
 
 func clampAnswerText(raw string) string {
-	text := strings.TrimSpace(raw)
-	if utf8.RuneCountInString(text) > 120 {
-		runes := []rune(text)
-		text = strings.TrimSpace(string(runes[:120]))
+	var b strings.Builder
+	b.Grow(min(len(raw), maxAnswerTextRunes*4))
+	count := 0
+	for len(raw) > 0 && count < maxAnswerTextRunes {
+		r, size := utf8.DecodeRuneInString(raw)
+		raw = raw[size:]
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		if r == '\t' || r == '\n' || r == '\r' {
+			if count == 0 {
+				continue
+			}
+			r = ' '
+		} else if unicode.IsControl(r) {
+			continue
+		}
+		if count == 0 && unicode.IsSpace(r) {
+			continue
+		}
+		b.WriteRune(r)
+		count++
 	}
-	return text
+	return strings.TrimSpace(b.String())
 }
 
 func (r *Room) sendPlayerAck(playerID string, accepted bool, qIndex, choice int, text, reason string) {

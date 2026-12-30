@@ -45,6 +45,7 @@
   let reconnectTimer = 0;
   let reconnectDelay = 500;
   let timerRaf = 0;
+  let openFocusTimer = 0;
   let clockOffsetMs = 0;
   let localLockedRound = -1;
   let localLockedChoice = -1;
@@ -89,6 +90,8 @@
     const name = nameInput.value.trim();
     if (!code || !name) {
       setPlayerError(t('err_need_code_name'), !code, !name);
+      const firstInvalid = !code ? codeInput : nameInput;
+      if (firstInvalid) firstInvalid.focus();
       return;
     }
 
@@ -159,13 +162,14 @@
       if (msg.type === 'KICKED') {
         isKicked = true;
         cancelAnimationFrame(timerRaf);
+        clearTimeout(openFocusTimer);
         clearTimeout(reconnectTimer);
         SQ.clearSession(roomCode);
         roomCode = '';
         wsConnState = 'offline';
         try { socket.close(); } catch (_) {}
         SQ.announce(t('kicked_title'));
-        renderPlayer();
+        renderPlayer({ focusHeading: true });
         return;
       }
       if (msg.type === 'STATE_SYNC') {
@@ -209,7 +213,7 @@
         if (!phaseChanged && msg.phase === 'QUESTION_ACTIVE' && prevLocked === nextLocked && patchActivePlayerDOM(msg)) {
           return;
         }
-        renderPlayer();
+        renderPlayer({ focusHeading: phaseChanged });
       } else if (msg.type === 'ANSWER_ACK') {
         if (msg.accepted === false) {
           localLockedRound = -1;
@@ -233,7 +237,7 @@
         localLockedText = msg.text || '';
         SQ.announce(t('announce_answered'));
         try { if (navigator.vibrate) navigator.vibrate(20); } catch (_) {}
-        renderPlayer();
+        renderPlayer({ focusHeading: true });
       }
     });
 
@@ -290,16 +294,25 @@
       question_index: qIdx,
       choice: choiceIdx,
     }));
-    renderPlayer();
+    renderPlayer({ focusHeading: true });
   }
 
-  function submitText(qIdx, textVal) {
+  function submitText(qIdx, textVal, inputEl = null) {
     const clean = textVal.trim();
-    if (!clean) return;
+    if (!clean) {
+      if (inputEl) {
+        inputEl.setAttribute('aria-invalid', 'true');
+        inputEl.focus();
+      }
+      SQ.announce(t('answer_rejected_empty'));
+      SQ.toast(t('answer_rejected_empty'), true);
+      return;
+    }
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       SQ.toast(t('ws_send_wait'), true);
       return;
     }
+    if (inputEl) inputEl.removeAttribute('aria-invalid');
     audio.playTap();
     localLockedRound = qIdx;
     localLockedChoice = -1;
@@ -309,7 +322,7 @@
       question_index: qIdx,
       text: clean,
     }));
-    renderPlayer();
+    renderPlayer({ focusHeading: true });
   }
 
   function formatChoiceLabel(q, choiceIdx) {
@@ -502,15 +515,17 @@
     return true;
   }
 
-  function renderPlayer() {
+  function renderPlayer(opts = {}) {
     cancelAnimationFrame(timerRaf);
+    clearTimeout(openFocusTimer);
+    const shouldFocusHeading = Boolean(opts && opts.focusHeading);
     const banner = wsBannerHTML();
     if (isKicked) {
       topbarMeta.innerHTML = '';
       playerView.innerHTML = `
         <div class="player-shell">
           <div class="status-banner bad" role="alert" aria-live="assertive" aria-atomic="true">
-            <h1 class="view-title">${SQ.esc(t('kicked_title'))}</h1>
+            <h1 class="view-title" tabindex="-1">${SQ.esc(t('kicked_title'))}</h1>
             <p class="muted">${SQ.esc(t('kicked_desc'))}</p>
             <div class="player-leave-wrap">
               <button type="button" class="btn btn-secondary" id="player-kicked-home-btn">${SQ.esc(t('kicked_home_btn'))}</button>
@@ -523,6 +538,12 @@
         homeBtn.addEventListener('click', () => {
           window.location.href = './';
         });
+      }
+      if (!document.querySelector('dialog[open]')) {
+        const kickedHeading = playerView.querySelector('h1.view-title');
+        if (kickedHeading) {
+          try { kickedHeading.focus({ preventScroll: true }); } catch (_) { kickedHeading.focus(); }
+        }
       }
       return;
     }
@@ -542,7 +563,7 @@
       body = `
         <div class="status-banner">
           <div class="card-badge accent">${SQ.esc(t('youre_in'))}</div>
-          <h1 class="view-title">🎯 ${SQ.esc(self.name)}</h1>
+          <h1 class="view-title" tabindex="-1">🎯 ${SQ.esc(self.name)}</h1>
           <p class="muted">${t('room_line', { code: SQ.esc(s.room_code), title: SQ.esc(s.quiz_title) })}</p>
           <p class="muted">${SQ.esc(t('wait_host_start'))}</p>
         </div>
@@ -596,7 +617,7 @@
             ${timerHeader}
             <div class="status-banner player-locked-banner">
               <div class="card-badge accent">✓ ${SQ.esc(t('answer_locked'))}</div>
-              <h1 class="view-title">${SQ.esc(t('waiting_others'))}</h1>
+              <h1 class="view-title" tabindex="-1">${SQ.esc(t('waiting_others'))}</h1>
               ${choiceBadge}
               <div class="player-context-box">
                 <p class="player-context-prompt">${SQ.esc(q.prompt)}</p>
@@ -605,22 +626,26 @@
           </div>
         `;
       } else if (isOpen) {
-        const hintKey = q.type === 'number' ? 'open_hint_number' : 'open_hint_text';
-        const inputMode = q.type === 'number' ? 'decimal' : 'text';
-        const tol = q.type === 'number' && q.tolerance > 0
-          ? `<p class="muted small">${SQ.esc(t('open_tolerance', { tol: q.tolerance }))}</p>`
+        const isNum = q.type === 'number';
+        const hintKey = isNum ? 'open_hint_number' : 'open_hint_text';
+        const inputMode = isNum ? 'decimal' : 'text';
+        const hasTol = isNum && q.tolerance > 0;
+        const tol = hasTol
+          ? `<p id="player-open-tol" class="muted small">${SQ.esc(t('open_tolerance', { tol: q.tolerance }))}</p>`
           : '';
+        const describedBy = hasTol ? 'player-open-hint player-open-tol' : 'player-open-hint';
+        const numAttrs = isNum ? 'autocapitalize="none" autocorrect="off" spellcheck="false"' : '';
         body = `
           <div class="card">
             ${timerHeader}
-            <h1 class="player-question-prompt">${SQ.esc(q.prompt)}</h1>
+            <h1 class="player-question-prompt" tabindex="-1">${SQ.esc(q.prompt)}</h1>
             ${imgHTML}
-            <p class="muted player-open-hint">${SQ.esc(t(hintKey))}</p>
+            <p id="player-open-hint" class="muted player-open-hint">${SQ.esc(t(hintKey))}</p>
             ${tol}
             <form id="player-open-form" class="stack player-open-form">
               <label class="field">
                 <span class="sr-only">${SQ.esc(t('open_placeholder'))}</span>
-                <input id="player-open-input" type="text" inputmode="${inputMode}" enterkeyhint="send" maxlength="120" placeholder="${SQ.esc(t('open_placeholder'))}" autocomplete="off" ${inputDisabled ? 'disabled' : ''} required>
+                <input id="player-open-input" type="text" inputmode="${inputMode}" enterkeyhint="send" maxlength="120" placeholder="${SQ.esc(t('open_placeholder'))}" autocomplete="off" ${numAttrs} aria-describedby="${describedBy}" ${inputDisabled ? 'disabled' : ''} required>
               </label>
               <button type="submit" class="btn btn-accent" ${inputDisabled ? 'disabled' : ''}>${SQ.esc(t('send_answer_btn'))}</button>
             </form>
@@ -636,7 +661,7 @@
         body = `
           <div class="card">
             ${timerHeader}
-            <h1 class="player-question-prompt">${SQ.esc(q.prompt)}</h1>
+            <h1 class="player-question-prompt" tabindex="-1">${SQ.esc(q.prompt)}</h1>
             ${imgHTML}
             <p class="muted small player-open-hint">${SQ.esc(t('player_pick_answer'))}</p>
             <div class="player-pad" role="group" aria-label="${SQ.esc(t('player_pick_answer'))}">${buttons}</div>
@@ -679,7 +704,7 @@
       body = `
         <div class="status-banner ${cls}">
           ${practicePill}
-          <h1 class="view-title">${SQ.esc(title)}</h1>
+          <h1 class="view-title" tabindex="-1">${SQ.esc(title)}</h1>
           ${promptRecap}
           ${streakText}
           ${scoreFooter}
@@ -689,7 +714,7 @@
       body = `
         <div class="status-banner">
           <div class="card-badge">${SQ.esc(t('standings'))}</div>
-          <h1 class="view-title">${SQ.esc(t('rank_hash', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
+          <h1 class="view-title" tabindex="-1">${SQ.esc(t('rank_hash', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
           <p class="player-standing-pts" aria-live="polite" aria-atomic="true"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
           <p class="muted">${SQ.esc(t('next_q_soon'))}</p>
           ${miniLeaderboardHTML(s.leaderboard)}
@@ -699,7 +724,7 @@
       body = `
         <div class="status-banner good">
           <div class="card-badge accent">🏆 ${SQ.esc(t('game_complete'))}</div>
-          <h1 class="view-title">${SQ.esc(t('final_rank', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
+          <h1 class="view-title" tabindex="-1">${SQ.esc(t('final_rank', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
           <p class="player-standing-pts" aria-live="polite" aria-atomic="true"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
           ${miniLeaderboardHTML(s.leaderboard)}
           <div class="player-leave-wrap">
@@ -729,18 +754,36 @@
     const openForm = document.getElementById('player-open-form');
     const openInput = document.getElementById('player-open-input');
     if (openForm && openInput) {
+      openInput.addEventListener('input', () => {
+        if (openInput.getAttribute('aria-invalid') === 'true' && openInput.value.trim()) {
+          openInput.removeAttribute('aria-invalid');
+        }
+      });
       openInput.addEventListener('focus', () => {
         setTimeout(() => {
           try { openInput.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) {}
         }, 180);
       });
-      setTimeout(() => {
-        try { openInput.focus({ preventScroll: true }); } catch (_) { openInput.focus(); }
-      }, 50);
+      if (!openInput.disabled && !document.querySelector('dialog[open]')) {
+        openFocusTimer = setTimeout(() => {
+          if (!openInput.isConnected || openInput.disabled || document.querySelector('dialog[open]')) return;
+          try { openInput.focus({ preventScroll: true }); } catch (_) { openInput.focus(); }
+        }, 50);
+      } else if (shouldFocusHeading && !document.querySelector('dialog[open]')) {
+        const heading = playerView.querySelector('h1.player-question-prompt');
+        if (heading) {
+          try { heading.focus({ preventScroll: true }); } catch (_) { heading.focus(); }
+        }
+      }
       openForm.addEventListener('submit', (e) => {
         e.preventDefault();
-        submitText(s.question_index, openInput.value);
+        submitText(s.question_index, openInput.value, openInput);
       });
+    } else if (shouldFocusHeading && !document.querySelector('dialog[open]')) {
+      const heading = playerView.querySelector('h1.view-title, h1.player-question-prompt');
+      if (heading) {
+        try { heading.focus({ preventScroll: true }); } catch (_) { heading.focus(); }
+      }
     }
 
     const leaveBtn = document.getElementById('player-leave-btn');

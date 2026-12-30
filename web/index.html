@@ -111,11 +111,11 @@
           <form id="player-join-form" class="stack">
             <label class="field">
               <span data-i18n="room_code_label">Room Code</span>
-              <input id="join-code-input" type="text" maxlength="6" placeholder="K7P9M2" autocomplete="off" autocapitalize="characters" aria-describedby="player-error" required>
+              <input id="join-code-input" type="text" maxlength="6" placeholder="K7P9M2" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="next" aria-describedby="player-error" required>
             </label>
             <label class="field">
               <span data-i18n="nickname_label">Nickname</span>
-              <input id="join-name-input" type="text" maxlength="24" data-i18n-placeholder="nickname_placeholder" placeholder="Your name" autocomplete="off" aria-describedby="player-error" required>
+              <input id="join-name-input" type="text" maxlength="24" data-i18n-placeholder="nickname_placeholder" placeholder="Your name" autocomplete="off" enterkeyhint="go" aria-describedby="player-error" required>
             </label>
             <button type="submit" class="btn btn-accent" id="join-btn" data-i18n="join_btn">Join Game</button>
           </form>
