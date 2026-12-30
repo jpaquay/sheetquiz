@@ -16,10 +16,21 @@ import (
 // Excludes visually ambiguous 0/O and 1/I/L characters.
 const roomCodeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 
+// RoomCodeLength is the fixed length of generated room codes.
+const RoomCodeLength = 6
+
+// MaxRoomCodeRetries bounds collision retries when allocating a unique room code.
+const MaxRoomCodeRetries = 16
+
 // DefaultMaxRooms caps concurrent rooms to bound memory on 512Mi instances.
 const DefaultMaxRooms = 200
 
-var ErrTooManyRooms = errors.New("too many active rooms")
+const maxLookupRoomCodeLen = 32
+
+var (
+	ErrTooManyRooms      = errors.New("too many active rooms")
+	ErrRoomCodeExhausted = errors.New("failed to allocate unique room code")
+)
 
 // DefaultEmptyRoomTTL bounds how long an abandoned room with zero connected clients is retained.
 const DefaultEmptyRoomTTL = 5 * time.Minute
@@ -31,6 +42,7 @@ type Hub struct {
 	ttl      time.Duration
 	emptyTTL time.Duration
 	maxRooms int
+	codeGen  func(int) (string, error)
 	ctx      context.Context
 	stop     context.CancelFunc
 	gcDone   chan struct{}
@@ -62,6 +74,7 @@ func NewHubWithMaxRooms(ttl, gcInterval time.Duration, maxRooms int) *Hub {
 		ttl:      ttl,
 		emptyTTL: emptyTTL,
 		maxRooms: maxRooms,
+		codeGen:  generateRoomCode,
 		ctx:      ctx,
 		stop:     cancel,
 		gcDone:   make(chan struct{}),
@@ -93,10 +106,18 @@ func (h *Hub) CreateRoom(quiz *sheets.QuizSpec) (*Room, error) {
 		return nil, ErrTooManyRooms
 	}
 
-	for range 16 {
-		code, err := generateRoomCode(6)
+	codeGen := h.codeGen
+	if codeGen == nil {
+		codeGen = generateRoomCode
+	}
+	for range MaxRoomCodeRetries {
+		rawCode, err := codeGen(RoomCodeLength)
 		if err != nil {
 			return nil, err
+		}
+		code := NormalizeRoomCode(rawCode)
+		if !IsValidRoomCode(code) {
+			return nil, fmt.Errorf("invalid generated room code")
 		}
 		if _, exists := h.rooms[code]; exists {
 			continue
@@ -106,12 +127,46 @@ func (h *Hub) CreateRoom(quiz *sheets.QuizSpec) (*Room, error) {
 		h.rooms[code] = r
 		return r, nil
 	}
-	return nil, fmt.Errorf("failed to allocate unique room code")
+	return nil, ErrRoomCodeExhausted
+}
+
+// NormalizeRoomCode trims surrounding whitespace and uppercases a room code.
+func NormalizeRoomCode(code string) string {
+	return strings.ToUpper(strings.TrimSpace(code))
+}
+
+// IsValidRoomCode reports whether code has exact length RoomCodeLength and uses only roomCodeAlphabet characters.
+func IsValidRoomCode(code string) bool {
+	if len(code) != RoomCodeLength {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		if strings.IndexByte(roomCodeAlphabet, code[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeLookupCode(code string) bool {
+	if len(code) == 0 || len(code) > maxLookupRoomCodeLen {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+			return false
+		}
+	}
+	return true
 }
 
 // GetRoom fetches an active room by code (case-insensitive).
 func (h *Hub) GetRoom(code string) (*Room, bool) {
-	code = strings.ToUpper(strings.TrimSpace(code))
+	code = NormalizeRoomCode(code)
+	if !isSafeLookupCode(code) {
+		return nil, false
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	r, ok := h.rooms[code]
@@ -174,6 +229,9 @@ func (h *Hub) SweepExpired() int {
 }
 
 func generateRoomCode(length int) (string, error) {
+	if length < 0 {
+		return "", fmt.Errorf("generate room code: negative length %d", length)
+	}
 	max := big.NewInt(int64(len(roomCodeAlphabet)))
 	out := make([]byte, length)
 	for i := range out {
