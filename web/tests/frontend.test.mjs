@@ -1323,4 +1323,34 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(player.includes('id="player-img-fallback" role="status" aria-live="polite" aria-atomic="true"'), 'player image fallback must expose polite live region');
     assert.ok(player.includes('class="status-banner bad" role="alert" aria-live="assertive" aria-atomic="true"'), 'player kicked banner must expose assertive atomic alert region');
   });
+
+  it('mobile & keyboard focus a11y: join hints, open-input aria-describedby, focus guards, and phase focus management', () => {
+    const html = readWeb('index.html');
+    const player = readWeb('player.js');
+
+    // Mobile room-code and nickname inputs prevent autocorrect corruption and declare enterkeyhint.
+    assert.match(html, /id="join-code-input"[^>]*autocorrect="off"[^>]*spellcheck="false"[^>]*enterkeyhint="next"/, '#join-code-input must disable autocorrect/spellcheck and set enterkeyhint="next"');
+    assert.match(html, /id="join-name-input"[^>]*enterkeyhint="go"/, '#join-name-input must set enterkeyhint="go"');
+
+    // Join validation moves keyboard focus to the first invalid input.
+    assert.ok(player.includes('const firstInvalid = !code ? codeInput : nameInput;'), 'joinForm validation must focus the first invalid field');
+
+    // Open-ended input links hint/tolerance via aria-describedby and guards numeric keyboard flags.
+    assert.ok(player.includes('const describedBy = hasTol ? \'player-open-hint player-open-tol\' : \'player-open-hint\';'), 'open input must link hint and optional tolerance via aria-describedby');
+    assert.ok(player.includes('aria-describedby="${describedBy}"'), 'open input must render aria-describedby');
+    assert.ok(player.includes("const numAttrs = isNum ? 'autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\"' : '';"), 'numeric inputs must disable autocapitalize/autocorrect/spellcheck');
+
+    // Whitespace-only submit announces error, sets aria-invalid, and restores focus.
+    assert.ok(player.includes("inputEl.setAttribute('aria-invalid', 'true');"), 'empty open answer submit must set aria-invalid');
+    assert.ok(player.includes("SQ.announce(t('answer_rejected_empty'));"), 'empty open answer submit must announce error');
+
+    // Open input autofocus cancels on re-render/kick and never steals focus from disabled inputs or open dialogs.
+    assert.ok(player.includes('clearTimeout(openFocusTimer);'), 'renderPlayer/KICKED must cancel pending openFocusTimer');
+    assert.ok(player.includes("!openInput.disabled && !document.querySelector('dialog[open]')"), 'open input autofocus must guard disabled state and open dialogs');
+    assert.ok(player.includes('if (!openInput.isConnected || openInput.disabled || document.querySelector(\'dialog[open]\')) return;'), 'openFocusTimer callback must re-check connectivity, disabled state, and open dialogs');
+
+    // Phase changes, answer lock, and kicked screen keep keyboard focus on a tabindex="-1" heading.
+    assert.ok(player.includes('<h1 class="view-title" tabindex="-1">'), 'player phase headings must allow programmatic focus');
+    assert.ok(player.includes('<h1 class="player-question-prompt" tabindex="-1">'), 'player question heading must allow programmatic focus');
+  });
 });
