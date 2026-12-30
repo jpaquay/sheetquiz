@@ -7,6 +7,9 @@
   const STORAGE_VOICE = 'sheetquiz_voice_name';
   const WS_CONNECT_TIMEOUT_MS = 6000;
   const WS_PING_INTERVAL_MS = 25000;
+  const WS_RECONNECT_BASE_MS = 500;
+  const WS_RECONNECT_MAX_MS = 4000;
+  const WS_RECONNECT_MAX_ATTEMPTS = 3;
 
   let status = {
     gemini_live_enabled: false,
@@ -37,18 +40,25 @@
   let wsUseTokenFallback = false;
   let connectPromise = null;
   let pingTimer = 0;
+  let reconnectTimer = 0;
+  let reconnectAttempts = 0;
+  let manualDisconnect = false;
 
   let audioCtx = null;
   let masterGain = null;
   let nextPlayTime = 0;
   let pcmCarryByte = null;
+  let flushTimer = 0;
+  let pendingFlushSources = [];
+  let pendingFlushGain = null;
   const activeSources = new Set();
 
-  let liveState = 'idle'; // 'idle' | 'connecting' | 'speaking' | 'error'
+  let liveState = 'idle'; // 'idle' | 'connecting' | 'reconnecting' | 'resuming' | 'speaking' | 'error'
   let transcript = '';
   let lastError = '';
   let turnDone = true;
   let acceptingAudio = false;
+  let activeAudioEpoch = 0;
   let receivedAudioForTurn = false;
   let activeTurnFallback = null;
   let activeTurnMeta = null;
@@ -82,12 +92,60 @@
     }
   }
 
+  function isWsOpen(socket) {
+    return Boolean(socket && typeof WebSocket !== 'undefined' && socket.readyState === WebSocket.OPEN);
+  }
+
+  function clearReconnectTimer() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = 0;
+    }
+  }
+
+  function nextReconnectDelayMs(attempt) {
+    const base = Math.min(WS_RECONNECT_MAX_MS, WS_RECONNECT_BASE_MS * Math.pow(2, attempt));
+    if (SQ && typeof SQ.reconnectDelayWithJitter === 'function') {
+      return SQ.reconnectDelayWithJitter(base, WS_RECONNECT_MAX_MS).waitMs;
+    }
+    return base;
+  }
+
+  function scheduleReconnect() {
+    if (manualDisconnect || !enabled || !status.gemini_live_enabled || !roomCode || !hostToken) {
+      return;
+    }
+    if (typeof WebSocket !== 'function' || reconnectTimer) {
+      return;
+    }
+    if (reconnectAttempts >= WS_RECONNECT_MAX_ATTEMPTS) {
+      liveState = 'error';
+      lastError = 'Voice connection lost';
+      emitState();
+      return;
+    }
+    const waitMs = nextReconnectDelayMs(reconnectAttempts);
+    reconnectAttempts++;
+    liveState = 'reconnecting';
+    lastError = 'Voice reconnecting';
+    emitState();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = 0;
+      if (manualDisconnect || !enabled || !roomCode || !hostToken) return;
+      ensureWS().catch(() => {
+        if (!manualDisconnect && enabled && status.gemini_live_enabled && roomCode && hostToken) {
+          scheduleReconnect();
+        }
+      });
+    }, waitMs);
+  }
+
   function armTurnStartTimer() {
     clearTurnStartTimer();
     const armedEpoch = utteranceEpoch;
     turnStartTimer = setTimeout(() => {
       turnStartTimer = 0;
-      if (liveState === 'connecting' && activeSources.size === 0) {
+      if ((liveState === 'connecting' || liveState === 'reconnecting' || liveState === 'resuming') && activeSources.size === 0) {
         liveState = 'idle';
         emitState();
         emitVoiceFinished('error', armedEpoch);
@@ -189,12 +247,44 @@
     }
   }
 
-  function flushAudioQueue() {
+  function clearPendingFlush() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = 0;
+    }
+    const oldSources = pendingFlushSources;
+    pendingFlushSources = [];
+    const oldGain = pendingFlushGain;
+    pendingFlushGain = null;
+    for (const src of oldSources) {
+      try { src.onended = null; } catch (_) {}
+      try { src.stop(); } catch (_) {}
+      try { src.disconnect(); } catch (_) {}
+    }
+    if (oldGain) {
+      try { oldGain.disconnect(); } catch (_) {}
+    }
+  }
+
+  function flushAudioQueue(immediate = false) {
+    clearPendingFlush();
     pcmCarryByte = null;
     const oldSources = Array.from(activeSources);
     activeSources.clear();
 
-    if (audioCtx && masterGain && oldSources.length > 0) {
+    if (audioCtx && audioCtx.state === 'closed') {
+      audioCtx = null;
+      masterGain = null;
+      nextPlayTime = 0;
+      for (const src of oldSources) {
+        try { src.onended = null; } catch (_) {}
+        try { src.stop(); } catch (_) {}
+        try { src.disconnect(); } catch (_) {}
+      }
+      return;
+    }
+
+    if (!immediate && audioCtx && masterGain && oldSources.length > 0) {
       const oldGain = masterGain;
       const now = audioCtx.currentTime;
       try {
@@ -202,16 +292,15 @@
         oldGain.gain.setValueAtTime(Math.max(0.0001, oldGain.gain.value), now);
         oldGain.gain.linearRampToValueAtTime(0.0001, now + 0.015);
       } catch (_) {}
-      masterGain = createMasterGain(audioCtx);
+      try {
+        masterGain = createMasterGain(audioCtx);
+      } catch (_) {
+        masterGain = null;
+      }
       nextPlayTime = now + 0.02;
-      setTimeout(() => {
-        for (const src of oldSources) {
-          try { src.onended = null; } catch (_) {}
-          try { src.stop(); } catch (_) {}
-          try { src.disconnect(); } catch (_) {}
-        }
-        try { oldGain.disconnect(); } catch (_) {}
-      }, 25);
+      pendingFlushSources = oldSources;
+      pendingFlushGain = oldGain;
+      flushTimer = setTimeout(clearPendingFlush, 25);
       return;
     }
 
@@ -220,8 +309,10 @@
       try { src.stop(); } catch (_) {}
       try { src.disconnect(); } catch (_) {}
     }
-    if (audioCtx) {
-      if (!masterGain) masterGain = createMasterGain(audioCtx);
+    if (audioCtx && audioCtx.state !== 'closed') {
+      if (!masterGain) {
+        try { masterGain = createMasterGain(audioCtx); } catch (_) { masterGain = null; }
+      }
       nextPlayTime = audioCtx.currentTime;
     } else {
       nextPlayTime = 0;
@@ -270,12 +361,14 @@
       const prevNextPlayTime = nextPlayTime;
       nextPlayTime = startAt + audioBuf.duration;
       activeSources.add(src);
+      const srcEpoch = utteranceEpoch;
       src.onended = () => {
         activeSources.delete(src);
+        if (srcEpoch !== utteranceEpoch) return;
         if (activeSources.size === 0 && turnDone && liveState === 'speaking') {
           liveState = 'idle';
           emitState();
-          emitVoiceFinished('completed', utteranceEpoch);
+          emitVoiceFinished('completed', srcEpoch);
         }
       };
       try {
@@ -300,7 +393,7 @@
   function startPingTimer(socket) {
     clearPingTimer();
     pingTimer = setInterval(() => {
-      if (ws === socket && socket.readyState === WebSocket.OPEN) {
+      if (ws === socket && isWsOpen(socket)) {
         try {
           socket.send(JSON.stringify({ type: 'PING' }));
         } catch (_) {}
@@ -323,6 +416,7 @@
     }
     activeTurnFallback = null;
     acceptingAudio = false;
+    activeAudioEpoch = 0;
     turnDone = true;
     flushAudioQueue();
     lastError = reason || 'Gemini Live fallback';
@@ -335,19 +429,31 @@
     if (!status.gemini_live_enabled || !roomCode || !hostToken || typeof WebSocket !== 'function') {
       return Promise.reject(new Error('Gemini Live unavailable'));
     }
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (ws && isWsOpen(ws)) {
       return Promise.resolve(ws);
     }
     if (connectPromise) return connectPromise;
 
-    liveState = 'connecting';
+    manualDisconnect = false;
+    clearReconnectTimer();
+    liveState = reconnectAttempts > 0 ? 'reconnecting' : 'connecting';
     lastError = '';
     emitState();
 
     connectPromise = new Promise((resolve, reject) => {
       let settled = false;
       let didOpen = false;
-      const socket = new WebSocket(voiceWsUrl());
+      let socket;
+      try {
+        socket = new WebSocket(voiceWsUrl());
+      } catch (err) {
+        connectPromise = null;
+        liveState = 'error';
+        lastError = (err && err.message) || 'Voice connection failed';
+        emitState();
+        reject(err);
+        return;
+      }
       socket.binaryType = 'arraybuffer';
       ws = socket;
 
@@ -364,10 +470,12 @@
         if (settled) return;
         settled = true;
         didOpen = true;
+        reconnectAttempts = 0;
         clearTimeout(timeoutId);
+        clearReconnectTimer();
         connectPromise = null;
         startPingTimer(socket);
-        if (liveState === 'connecting') {
+        if (liveState === 'connecting' || liveState === 'reconnecting' || liveState === 'resuming') {
           liveState = 'idle';
           emitState();
         }
@@ -393,7 +501,7 @@
       socket.addEventListener('message', (ev) => {
         if (ws !== socket) return;
         if (ev.data instanceof ArrayBuffer) {
-          if (!enabled || !acceptingAudio) return;
+          if (!enabled || !acceptingAudio || !activeAudioEpoch || activeAudioEpoch !== utteranceEpoch) return;
           receivedAudioForTurn = true;
           clearTurnStartTimer();
           liveState = 'speaking';
@@ -411,9 +519,9 @@
           case 'PONG':
             break;
           case 'STATUS':
-            if (msg.state === 'connecting') {
+            if (msg.state === 'connecting' || msg.state === 'reconnecting' || msg.state === 'resuming') {
               if (acceptingAudio || activeTurnFallback) {
-                liveState = 'connecting';
+                liveState = msg.state;
                 armTurnStartTimer();
                 emitState();
               }
@@ -430,6 +538,7 @@
             clearTurnStartTimer();
             flushAudioQueue();
             acceptingAudio = true;
+            activeAudioEpoch = utteranceEpoch;
             receivedAudioForTurn = false;
             turnDone = false;
             liveState = 'speaking';
@@ -438,16 +547,19 @@
             emitState();
             break;
           case 'TRANSCRIPT':
-            if (!acceptingAudio) return;
+            if (!acceptingAudio || !activeAudioEpoch || activeAudioEpoch !== utteranceEpoch) return;
+            if (msg.request_id != null && msg.request_id !== utteranceEpoch) return;
             if (msg.text) {
               transcript = transcript ? `${transcript} ${msg.text}`.replace(/\s+/g, ' ').trim() : msg.text.trim();
               emitState();
             }
             break;
           case 'INTERRUPTED':
-            if (!acceptingAudio) return;
+            if (!acceptingAudio || !activeAudioEpoch || activeAudioEpoch !== utteranceEpoch) return;
+            if (msg.request_id != null && msg.request_id !== utteranceEpoch) return;
             clearTurnStartTimer();
             acceptingAudio = false;
+            activeAudioEpoch = 0;
             activeTurnFallback = null;
             turnDone = true;
             flushAudioQueue();
@@ -455,9 +567,11 @@
             emitState();
             break;
           case 'TURN_COMPLETE':
-            if (!acceptingAudio) return;
+            if (!acceptingAudio || !activeAudioEpoch || activeAudioEpoch !== utteranceEpoch) return;
+            if (msg.request_id != null && msg.request_id !== utteranceEpoch) return;
             clearTurnStartTimer();
             acceptingAudio = false;
+            activeAudioEpoch = 0;
             activeTurnFallback = null;
             turnDone = true;
             if (activeSources.size === 0) {
@@ -472,6 +586,7 @@
               return;
             }
             acceptingAudio = false;
+            activeAudioEpoch = 0;
             activeTurnFallback = null;
             turnDone = true;
             flushAudioQueue();
@@ -501,8 +616,19 @@
           if (triggerFallbackIfEligible('Voice connection closed')) {
             return;
           }
+          const wasActive = acceptingAudio || liveState === 'speaking';
+          const closingEpoch = utteranceEpoch;
           acceptingAudio = false;
-          if (liveState === 'connecting') {
+          activeAudioEpoch = 0;
+          activeTurnFallback = null;
+          turnDone = true;
+          if (wasActive) {
+            flushAudioQueue(true);
+            emitVoiceFinished('error', closingEpoch);
+          }
+          if (!manualDisconnect && enabled && status.gemini_live_enabled && roomCode && hostToken) {
+            scheduleReconnect();
+          } else if (liveState === 'connecting' || liveState === 'reconnecting' || liveState === 'resuming' || wasActive) {
             liveState = 'idle';
             emitState();
           }
@@ -623,6 +749,8 @@
   function setRoom(code, token) {
     if (roomCode !== code || hostToken !== token) {
       disconnect();
+      manualDisconnect = false;
+      reconnectAttempts = 0;
       wsUseTokenFallback = false;
       roomCode = code || '';
       hostToken = token || '';
@@ -697,6 +825,7 @@
 
     const epoch = ++utteranceEpoch;
     acceptingAudio = false;
+    activeAudioEpoch = 0;
     receivedAudioForTurn = false;
     turnDone = false;
     activeTurnMeta = { epoch, qIndex, isReveal: Boolean(isReveal) };
@@ -748,6 +877,7 @@
     utteranceEpoch++;
     clearTurnStartTimer();
     acceptingAudio = false;
+    activeAudioEpoch = 0;
     receivedAudioForTurn = false;
     activeTurnFallback = null;
     activeTurnMeta = null;
@@ -756,7 +886,7 @@
     if (window.speechSynthesis && typeof window.speechSynthesis.cancel === 'function') {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (isWsOpen(ws)) {
       try { ws.send(JSON.stringify({ type: 'STOP' })); } catch (_) {}
     }
     liveState = 'idle';
@@ -764,6 +894,13 @@
   }
 
   function disconnect() {
+    manualDisconnect = true;
+    clearReconnectTimer();
+    reconnectAttempts = 0;
+    if (emitThrottleTimer) {
+      clearTimeout(emitThrottleTimer);
+      emitThrottleTimer = 0;
+    }
     stop();
     clearPingTimer();
     if (ws) {
@@ -772,6 +909,7 @@
       connectPromise = null;
       try { old.close(); } catch (_) {}
     }
+    clearPendingFlush();
   }
 
   window.addEventListener('pointerdown', handleUserGestureUnlock, { passive: true });
