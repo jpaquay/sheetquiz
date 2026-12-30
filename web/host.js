@@ -586,6 +586,7 @@
 
   function connectWS() {
     clearTimeout(reconnectTimer);
+    if (!roomCode) return;
     if (ws) {
       try { ws.close(); } catch (_) {}
     }
@@ -614,6 +615,10 @@
     socket.addEventListener('close', (ev) => {
       if (ws !== socket || !roomCode) return;
       if (ev && (ev.code === 4001 || ev.code === 4004 || ev.code === 1008)) {
+        clearTimeout(reconnectTimer);
+        clearReadingTimers();
+        cancelAnimationFrame(timerRaf);
+        SQ.clearSession();
         wsConnState = 'offline';
         roomCode = '';
         if (hostState) syncHostConnUI();
@@ -902,6 +907,8 @@
       } else if (tab) {
         tab.focus();
       }
+    } else if (!navOpen && drawer && drawer.contains(document.activeElement) && tab) {
+      tab.focus();
     }
   }
 
@@ -981,6 +988,13 @@
     if (closeBtn) closeBtn.setAttribute('aria-label', t('nav_close'));
 
     const quickEl = document.getElementById('host-nav-quick');
+    const savedQuickFocus = (() => {
+      if (!quickEl || !quickEl.contains(document.activeElement)) return null;
+      const el = document.activeElement;
+      if (el.hasAttribute('data-nav-action')) return `[data-nav-action="${el.getAttribute('data-nav-action')}"]`;
+      if (el.hasAttribute('data-phase')) return `[data-phase="${el.getAttribute('data-phase')}"]`;
+      return null;
+    })();
     if (quickEl) {
       const canPrev = total > 0 && (s.phase !== 'LOBBY' ? s.question_index > 0 : false);
       const canNext = total > 0 && (s.phase === 'LOBBY' || s.question_index + 1 < total);
@@ -1006,6 +1020,12 @@
           gotoPhase(btn.getAttribute('data-phase'));
         });
       });
+      if (savedQuickFocus) {
+        const restoreEl = quickEl.querySelector(savedQuickFocus);
+        if (restoreEl && !restoreEl.disabled && typeof restoreEl.focus === 'function') {
+          restoreEl.focus();
+        }
+      }
     }
 
     const scoresEl = document.getElementById('host-nav-scores');
@@ -1023,6 +1043,13 @@
     const listEl = document.getElementById('host-nav-list');
     if (listEl) {
       const prevScroll = listEl.scrollTop;
+      const savedListFocus = (() => {
+        if (!listEl.contains(document.activeElement)) return null;
+        const el = document.activeElement;
+        if (el.hasAttribute('data-goto-idx')) return `[data-goto-idx="${el.getAttribute('data-goto-idx')}"]`;
+        if (el.hasAttribute('data-reopen-idx')) return `[data-reopen-idx="${el.getAttribute('data-reopen-idx')}"]`;
+        return null;
+      })();
       const items = s.questions || [];
       listEl.innerHTML = items.map((q) => {
         const isCurrent = s.phase !== 'LOBBY' && s.phase !== 'PODIUM' && q.index === s.question_index;
@@ -1063,6 +1090,12 @@
           reopenQuestion(Number(btn.getAttribute('data-reopen-idx')));
         });
       });
+      if (savedListFocus) {
+        const restoreEl = listEl.querySelector(savedListFocus);
+        if (restoreEl && !restoreEl.disabled && typeof restoreEl.focus === 'function') {
+          restoreEl.focus();
+        }
+      }
     }
   }
 
@@ -1247,15 +1280,19 @@
   }
 
   function wsBannerHTML() {
-    if (wsConnState === 'connected' || !roomCode) return '';
+    if (wsConnState === 'connected') return '';
+    if (!roomCode && wsConnState !== 'offline') return '';
     const isOffline = wsConnState === 'offline';
     const msgKey = isOffline ? 'ws_offline' : 'ws_reconnecting';
     const roleAttr = isOffline ? 'alert' : 'status';
     const liveAttr = isOffline ? 'assertive' : 'polite';
+    const retryBtn = roomCode
+      ? `<button type="button" class="btn btn-secondary btn-compact" id="host-ws-retry-btn">${SQ.esc(t('ws_retry_btn'))}</button>`
+      : '';
     return `
       <div class="ws-reconnect-banner" role="${roleAttr}" aria-live="${liveAttr}" aria-atomic="true">
         <span>${SQ.esc(t(msgKey))}</span>
-        <button type="button" class="btn btn-secondary btn-compact" id="host-ws-retry-btn">${SQ.esc(t('ws_retry_btn'))}</button>
+        ${retryBtn}
       </div>
     `;
   }
@@ -1401,7 +1438,12 @@
     const opener = document.activeElement;
     SQ.wireDialogBackdrop(dlg);
     dlg.addEventListener('close', () => {
-      if (opener && typeof opener.focus === 'function') opener.focus();
+      if (opener && opener.isConnected !== false && typeof opener.focus === 'function') {
+        opener.focus();
+      } else {
+        const fallback = document.getElementById('host-next-btn');
+        if (fallback && typeof fallback.focus === 'function') fallback.focus();
+      }
     }, { once: true });
     dlg.showModal();
   }
@@ -1425,9 +1467,23 @@
     const countEl = document.getElementById('host-players-count');
     const gridEl = document.getElementById('host-roster-grid');
     if (!countEl || !gridEl) return false;
+    const savedRosterFocus = (() => {
+      if (!gridEl.contains(document.activeElement)) return null;
+      const el = document.activeElement;
+      if (el.hasAttribute('data-kick-id')) return { attr: 'data-kick-id', val: el.getAttribute('data-kick-id') };
+      if (el.hasAttribute('data-merge-id')) return { attr: 'data-merge-id', val: el.getAttribute('data-merge-id') };
+      return null;
+    })();
     countEl.textContent = t('players_count', { count: players.length });
     gridEl.innerHTML = lobbyBadgesHTML(players);
     wireLobbyRosterEvents();
+    if (savedRosterFocus) {
+      const target = Array.from(gridEl.querySelectorAll(`[${savedRosterFocus.attr}]`))
+        .find((el) => el.getAttribute(savedRosterFocus.attr) === savedRosterFocus.val);
+      if (target && !target.disabled && typeof target.focus === 'function') {
+        target.focus();
+      }
+    }
     return true;
   }
 
@@ -1989,6 +2045,9 @@
     const resetBtn = document.getElementById('host-reset-btn');
     if (resetBtn) {
       resetBtn.addEventListener('click', () => {
+        clearTimeout(reconnectTimer);
+        clearReadingTimers();
+        cancelAnimationFrame(timerRaf);
         if (voice) voice.disconnect();
         document.body.classList.remove('host-nav-docked');
         SQ.clearSession();
@@ -2005,7 +2064,7 @@
     if (hostView.classList.contains('hidden')) return;
     if (e.key === 'Tab' && navOpen && !isDesktopLayout()) {
       const drawer = document.getElementById('host-nav-drawer');
-      if (drawer && drawer.contains(document.activeElement)) {
+      if (drawer && (drawer.contains(document.activeElement) || !document.querySelector('dialog[open]'))) {
         SQ.trapFocusInContainer(e, drawer);
         return;
       }

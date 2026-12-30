@@ -1383,4 +1383,93 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
       'host.js open-override-btn chips must expose aria-pressed'
     );
   });
+
+  it('focus recovery and fatal WS close session cleanup across core.js, host.js, and player.js', () => {
+    const core = readWeb('core.js');
+    const host = readWeb('host.js');
+    const player = readWeb('player.js');
+
+    // Runtime test: trapFocusInContainer redirects focus back inside when activeElement is outside container.
+    const noop = () => {};
+    const makeEl = () => ({
+      classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+      setAttribute: noop,
+      getAttribute: () => '',
+      addEventListener: noop,
+      removeAttribute: noop,
+      querySelectorAll: () => [],
+      textContent: '',
+      innerHTML: '',
+    });
+    let activeEl = null;
+    const sandbox = {
+      window: {
+        location: { href: 'http://localhost:8080/host', origin: 'http://localhost:8080', search: '' },
+        addEventListener: noop,
+        dispatchEvent: noop,
+        matchMedia: () => ({ matches: false, addEventListener: noop }),
+      },
+      document: {
+        documentElement: { lang: 'en', setAttribute: noop, getAttribute: () => 'dark', removeAttribute: noop },
+        get activeElement() { return activeEl; },
+        getElementById: () => makeEl(),
+        querySelector: () => makeEl(),
+        querySelectorAll: () => [],
+        createElement: () => makeEl(),
+      },
+      navigator: { language: 'en-US' },
+      localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      HTMLDialogElement: { prototype: { closedBy: '' } },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      URL,
+      Image: class {},
+      setTimeout,
+      clearTimeout,
+    };
+    sandbox.window.window = sandbox.window;
+    vm.createContext(sandbox);
+    vm.runInContext(readWeb('i18n.js'), sandbox);
+    vm.runInContext(readWeb('sound.js'), sandbox);
+    vm.runInContext(readWeb('core.js'), sandbox);
+
+    const SQ = sandbox.window.SheetQuiz;
+    const focusLog = [];
+    const mkBtn = (id) => ({ id, offsetParent: {}, classList: { contains: () => false }, focus: () => focusLog.push(id) });
+    const first = mkBtn('first');
+    const last = mkBtn('last');
+    const outside = mkBtn('outside');
+    const container = { querySelectorAll: () => [first, last] };
+    let prevented = 0;
+
+    // Focus escaped outside container -> Tab moves to first, Shift+Tab moves to last.
+    activeEl = outside;
+    SQ.trapFocusInContainer({ key: 'Tab', shiftKey: false, preventDefault: () => prevented++ }, container);
+    assert.equal(prevented, 1);
+    assert.deepEqual(focusLog, ['first']);
+    SQ.trapFocusInContainer({ key: 'Tab', shiftKey: true, preventDefault: () => prevented++ }, container);
+    assert.equal(prevented, 2);
+    assert.deepEqual(focusLog, ['first', 'last']);
+
+    // Dialog close handlers guard detached trigger elements before restoring focus.
+    assert.ok(core.includes('lastLightboxTrigger.isConnected !== false'), 'imageLightbox must guard detached trigger on close');
+    assert.ok(core.includes('lastShortcutsTrigger.isConnected !== false'), 'shortcutsDialog must guard detached trigger on close');
+    assert.ok(host.includes('opener.isConnected !== false'), 'openMergePlayerDialog must guard detached opener on close');
+    assert.ok(host.includes("const fallback = document.getElementById('host-next-btn');"), 'openMergePlayerDialog must fall back to host-next-btn if opener detached');
+
+    // Host drawer and roster re-renders preserve keyboard focus.
+    assert.ok(host.includes('savedQuickFocus') && host.includes('savedListFocus'), 'host.js renderNavDrawer must preserve focus across re-renders');
+    assert.ok(host.includes('savedRosterFocus'), 'host.js renderLobbyRoster must preserve focus across re-renders');
+    assert.ok(host.includes("else if (!navOpen && drawer && drawer.contains(document.activeElement) && tab)"), 'host.js setNavOpen must move focus off inert drawer');
+    assert.ok(host.includes("drawer.contains(document.activeElement) || !document.querySelector('dialog[open]')"), 'host.js Tab trap must recover focus when mobile drawer is open');
+
+    // Fatal WS close guards empty roomCode, cleans timers/session, and avoids dead retry buttons.
+    assert.ok(host.includes('if (!roomCode) return;'), 'host.js connectWS must guard empty roomCode');
+    assert.ok(player.includes('if (!roomCode) return;'), 'player.js connectWS must guard empty roomCode');
+    assert.ok(host.includes('clearReadingTimers();\n        cancelAnimationFrame(timerRaf);\n        SQ.clearSession();'), 'host.js fatal close must clear timers and session');
+    assert.ok(player.includes('cancelAnimationFrame(timerRaf);\n        clearTimeout(openFocusTimer);\n        clearTimeout(reconnectTimer);\n        SQ.clearSession(roomCode);'), 'player.js fatal close must clear timers and session');
+    assert.ok(host.includes("const retryBtn = roomCode\n      ? `<button type=\"button\" class=\"btn btn-secondary btn-compact\" id=\"host-ws-retry-btn\">"), 'host.js must omit retry button when roomCode is cleared');
+    assert.ok(player.includes("const retryBtn = roomCode\n      ? `<button type=\"button\" class=\"btn btn-secondary btn-compact\" id=\"player-ws-retry-btn\">"), 'player.js must omit retry button when roomCode is cleared');
+    assert.ok(host.includes("clearTimeout(reconnectTimer);\n        clearReadingTimers();\n        cancelAnimationFrame(timerRaf);"), 'host.js reset button must clear pending timers before leaving');
+  });
 });
