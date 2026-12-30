@@ -67,7 +67,7 @@
                   <a class="btn btn-secondary starter-btn" id="starter-sheet-en-btn" href="https://docs.google.com/spreadsheets/d/1AXxYWGHUJilOYuYwrY0fQiL3w2qCTSR2AfHJGr7Eo9Y/copy" target="_blank" rel="noopener noreferrer" data-i18n="starter_sheet_en_btn">Copy EN template ↗</a>
                 </div>
               </div>
-              <input id="sheet-url-input" type="text" data-i18n-placeholder="sheet_url_placeholder" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off">
+              <input id="sheet-url-input" type="text" data-i18n-placeholder="sheet_url_placeholder" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off" aria-describedby="host-error">
             </div>
             <div id="drive-picker-row" class="drive-picker-row hidden" hidden inert>
               <button type="button" class="btn btn-secondary btn-compact" id="drive-picker-btn" data-i18n="drive_picker_btn" disabled>📂 Browse Google Drive</button>
@@ -78,7 +78,7 @@
               <button type="button" class="btn btn-gold" id="demo-btn" data-i18n="demo_btn">Try Demo Quiz</button>
             </div>
           </form>
-          <p class="form-error" id="host-error" role="alert"></p>
+          <p class="form-error" id="host-error" role="alert" aria-live="assertive" aria-atomic="true"></p>
 
           <details class="guide" id="host-guide">
             <summary data-i18n="guide_summary">Google Sheet Format Guide (Meta &amp; Questions tabs)</summary>
@@ -111,15 +111,15 @@
           <form id="player-join-form" class="stack">
             <label class="field">
               <span data-i18n="room_code_label">Room Code</span>
-              <input id="join-code-input" type="text" maxlength="6" placeholder="K7P9M2" autocomplete="off" autocapitalize="characters" required>
+              <input id="join-code-input" type="text" maxlength="6" placeholder="K7P9M2" autocomplete="off" autocapitalize="characters" aria-describedby="player-error" required>
             </label>
             <label class="field">
               <span data-i18n="nickname_label">Nickname</span>
-              <input id="join-name-input" type="text" maxlength="24" data-i18n-placeholder="nickname_placeholder" placeholder="Your name" autocomplete="off" required>
+              <input id="join-name-input" type="text" maxlength="24" data-i18n-placeholder="nickname_placeholder" placeholder="Your name" autocomplete="off" aria-describedby="player-error" required>
             </label>
             <button type="submit" class="btn btn-accent" id="join-btn" data-i18n="join_btn">Join Game</button>
           </form>
-          <p class="form-error" id="player-error" role="alert"></p>
+          <p class="form-error" id="player-error" role="alert" aria-live="assertive" aria-atomic="true"></p>
         </article>
       </div>
 

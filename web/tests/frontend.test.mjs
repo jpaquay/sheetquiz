@@ -1281,4 +1281,46 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     // analytics.js consent banner supports Escape dismissal.
     assert.ok(analytics.includes("if (e.key === 'Escape' && bannerEl)"), 'analytics.js must dismiss consent banner on Escape');
   });
+
+  it('host/player live-region error states expose assertive alerts, aria-describedby, and aria-invalid', () => {
+    const html = readWeb('index.html');
+    const host = readWeb('host.js');
+    const player = readWeb('player.js');
+
+    // Form errors must expose assertive atomic alert regions linked from inputs via aria-describedby.
+    assert.ok(
+      html.includes('id="host-error" role="alert" aria-live="assertive" aria-atomic="true"'),
+      'index.html #host-error must expose assertive atomic alert region'
+    );
+    assert.ok(
+      html.includes('id="player-error" role="alert" aria-live="assertive" aria-atomic="true"'),
+      'index.html #player-error must expose assertive atomic alert region'
+    );
+    assert.match(html, /id="sheet-url-input"[^>]*aria-describedby="host-error"/, '#sheet-url-input must reference #host-error');
+    assert.match(html, /id="join-code-input"[^>]*aria-describedby="player-error"/, '#join-code-input must reference #player-error');
+    assert.match(html, /id="join-name-input"[^>]*aria-describedby="player-error"/, '#join-name-input must reference #player-error');
+
+    // host.js and player.js must sync aria-invalid when setting/clearing validation errors.
+    assert.ok(host.includes('function setHostError(') && host.includes("setAttribute('aria-invalid', 'true')"), 'host.js must toggle aria-invalid via setHostError');
+    assert.ok(player.includes('function setPlayerError(') && player.includes("setAttribute('aria-invalid', 'true')"), 'player.js must toggle aria-invalid via setPlayerError');
+
+    // WS offline banner must escalate to role="alert" aria-live="assertive", while reconnecting stays polite status.
+    for (const [name, src] of [['host.js', host], ['player.js', player]]) {
+      assert.ok(src.includes("const roleAttr = isOffline ? 'alert' : 'status';"), `${name} must escalate offline WS banner role to alert`);
+      assert.ok(src.includes("const liveAttr = isOffline ? 'assertive' : 'polite';"), `${name} must escalate offline WS banner aria-live to assertive`);
+      assert.ok(src.includes('class="ws-reconnect-banner" role="${roleAttr}" aria-live="${liveAttr}" aria-atomic="true"'), `${name} WS banner must bind role, aria-live, and aria-atomic`);
+    }
+
+    // Host voice error state must escalate #host-voice-status to assertive alert.
+    assert.ok(host.includes("statusEl.setAttribute('role', isVoiceErr ? 'alert' : 'status');"), 'host.js must escalate voice error status role to alert');
+    assert.ok(host.includes("statusEl.setAttribute('aria-live', isVoiceErr ? 'assertive' : 'polite');"), 'host.js must escalate voice error status aria-live to assertive');
+
+    // Host/player media fallback & pause/reading banners must expose polite live regions.
+    assert.ok(host.includes('id="host-qr-fallback" role="status" aria-live="polite" aria-atomic="true"'), 'host QR fallback must expose polite live region');
+    assert.ok(host.includes('id="host-img-fallback" role="status" aria-live="polite" aria-atomic="true"'), 'host image fallback must expose polite live region');
+    assert.ok(host.includes('id="host-reading-pill" role="status" aria-live="polite"'), 'host reading pill must expose polite live region');
+    assert.ok(host.includes('id="host-paused-pill" role="status" aria-live="polite"'), 'host paused pill must expose polite live region');
+    assert.ok(player.includes('id="player-img-fallback" role="status" aria-live="polite" aria-atomic="true"'), 'player image fallback must expose polite live region');
+    assert.ok(player.includes('class="status-banner bad" role="alert" aria-live="assertive" aria-atomic="true"'), 'player kicked banner must expose assertive atomic alert region');
+  });
 });

@@ -38,6 +38,18 @@
   const demoBtn = document.getElementById('demo-btn');
   const launchBtn = document.getElementById('launch-btn');
   const hostError = document.getElementById('host-error');
+
+  function setHostError(msg, invalidInput = false) {
+    const text = String(msg || '');
+    if (hostError) hostError.textContent = text;
+    if (sheetInput) {
+      if (text && invalidInput) {
+        sheetInput.setAttribute('aria-invalid', 'true');
+      } else {
+        sheetInput.removeAttribute('aria-invalid');
+      }
+    }
+  }
   const hostAuthBox = document.getElementById('host-auth-box');
   const hostSigninCompact = document.getElementById('host-signin-compact');
   const hostDesc = document.getElementById('host-desc');
@@ -184,7 +196,7 @@
           pickerBusy = false;
           syncDrivePickerUI();
           if (resp && resp.error && resp.error !== 'access_denied') {
-            hostError.textContent = t('drive_picker_load_err');
+            setHostError(t('drive_picker_load_err'));
           }
           return;
         }
@@ -224,9 +236,9 @@
         pickerBusy = false;
         syncDrivePickerUI();
         if (err && err.type === 'popup_failed_to_open') {
-          hostError.textContent = t('drive_picker_popup_err');
+          setHostError(t('drive_picker_popup_err'));
         } else {
-          hostError.textContent = t('drive_picker_load_err');
+          setHostError(t('drive_picker_load_err'));
         }
       },
     });
@@ -235,7 +247,7 @@
 
   function openGoogleDrivePicker() {
     if (!authInfo || !authInfo.picker_configured || pickerBusy) return;
-    hostError.textContent = '';
+    setHostError('');
     pickerBusy = true;
     syncDrivePickerUI();
 
@@ -245,7 +257,7 @@
       } catch (_) {
         pickerBusy = false;
         syncDrivePickerUI();
-        hostError.textContent = t('drive_picker_load_err');
+        setHostError(t('drive_picker_load_err'));
       }
       return;
     }
@@ -257,7 +269,7 @@
       .catch(() => {
         pickerBusy = false;
         syncDrivePickerUI();
-        hostError.textContent = t('drive_picker_load_err');
+        setHostError(t('drive_picker_load_err'));
       });
   }
 
@@ -377,7 +389,7 @@
       SQ.setVisible(createForm, false);
       SQ.setVisible(hostDesc, false);
       SQ.setVisible(hostGuide, false);
-      if (hostError) hostError.textContent = '';
+      setHostError('');
       hostAuthBox.className = 'host-auth-box hidden';
       hostAuthBox.innerHTML = '';
       SQ.setVisible(hostAuthBox, false);
@@ -489,7 +501,7 @@
   }
 
   async function createRoom(payload, action) {
-    hostError.textContent = '';
+    setHostError('');
     setCreateLoading(true, action);
     try {
       const requestPayload = { ...payload, lang: i18n.getLang(), wait_for_read: waitForRead };
@@ -508,14 +520,14 @@
           pickerSheetID = '';
           pickerSheetName = '';
           syncDrivePickerUI();
-          hostError.textContent = t('drive_picker_expired');
+          setHostError(t('drive_picker_expired'));
         } else if (resp.status === 401 && data.error === 'google_oauth_expired') {
-          hostError.textContent = t('oauth_expired_err');
+          setHostError(t('oauth_expired_err'));
           await checkAuthStatus();
         } else if (resp.status === 401 || resp.status === 403) {
-          hostError.textContent = t('err_iap_denied');
+          setHostError(t('err_iap_denied'));
         } else {
-          hostError.textContent = data.error || t('err_create_room');
+          setHostError(data.error || t('err_create_room'), !payload.demo);
         }
         return;
       }
@@ -531,7 +543,7 @@
       });
       startHostMode(data.room_code, data.host_token);
     } catch (_) {
-      hostError.textContent = t('err_network_create');
+      setHostError(t('err_network_create'));
     } finally {
       setCreateLoading(false, '');
     }
@@ -541,7 +553,7 @@
     e.preventDefault();
     const raw = sheetInput.value.trim();
     if (!raw) {
-      hostError.textContent = t('err_need_sheet');
+      setHostError(t('err_need_sheet'), true);
       sheetInput.focus();
       return;
     }
@@ -1185,6 +1197,9 @@
       const key = vs.state === 'connecting'
         ? 'voice_state_connecting'
         : (vs.state === 'speaking' ? 'voice_state_speaking' : (vs.state === 'error' ? 'voice_state_error' : 'voice_state_idle'));
+      const isVoiceErr = vs.enabled && vs.state === 'error';
+      statusEl.setAttribute('role', isVoiceErr ? 'alert' : 'status');
+      statusEl.setAttribute('aria-live', isVoiceErr ? 'assertive' : 'polite');
       statusEl.textContent = vs.enabled ? t(key) : t('voice_off');
     }
 
@@ -1233,9 +1248,12 @@
 
   function wsBannerHTML() {
     if (wsConnState === 'connected' || !roomCode) return '';
-    const msgKey = wsConnState === 'offline' ? 'ws_offline' : 'ws_reconnecting';
+    const isOffline = wsConnState === 'offline';
+    const msgKey = isOffline ? 'ws_offline' : 'ws_reconnecting';
+    const roleAttr = isOffline ? 'alert' : 'status';
+    const liveAttr = isOffline ? 'assertive' : 'polite';
     return `
-      <div class="ws-reconnect-banner" role="status" aria-live="polite">
+      <div class="ws-reconnect-banner" role="${roleAttr}" aria-live="${liveAttr}" aria-atomic="true">
         <span>${SQ.esc(t(msgKey))}</span>
         <button type="button" class="btn btn-secondary btn-compact" id="host-ws-retry-btn">${SQ.esc(t('ws_retry_btn'))}</button>
       </div>
@@ -1627,7 +1645,7 @@
             <div class="qr-frame" id="host-qr-frame">
               <img id="host-qr-img" src="${SQ.esc(qrSrc)}" alt="${SQ.esc(t('qr_alt', { code: s.room_code }))}" decoding="async">
             </div>
-            <p class="muted small hidden" id="host-qr-fallback">${SQ.esc(t('qr_load_error'))}</p>
+            <p class="muted small hidden" id="host-qr-fallback" role="status" aria-live="polite" aria-atomic="true">${SQ.esc(t('qr_load_error'))}</p>
             <a class="join-url-pill" href="${SQ.esc(joinUrl)}" target="_blank" rel="noopener noreferrer">${SQ.esc(joinUrl)}</a>
             <div class="copy-actions-row">
               <button type="button" class="btn btn-secondary btn-compact copy-link-btn" id="copy-room-code-btn" data-copy-code="${SQ.esc(s.room_code)}">${SQ.esc(t('copy_code_btn'))}</button>
@@ -1662,7 +1680,7 @@
       const safeImg = SQ.safeImageUrl(q.image_url);
       const imgAlt = q.image_alt || '';
       const imgHTML = safeImg
-        ? `<div class="question-media"><button type="button" class="question-img-btn" id="host-question-img-btn" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="question-img" id="host-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" referrerpolicy="no-referrer" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="host-img-fallback">${SQ.esc(t('image_load_error'))}</p></div>`
+        ? `<div class="question-media"><button type="button" class="question-img-btn" id="host-question-img-btn" data-zoom-alt="${SQ.esc(imgAlt || q.prompt)}" aria-label="${SQ.esc(t('img_zoom_aria'))}"><img class="question-img" id="host-question-img" src="${SQ.esc(safeImg)}" alt="${SQ.esc(imgAlt)}" referrerpolicy="no-referrer" loading="eager" fetchpriority="high" decoding="async"><span class="img-zoom-chip" aria-hidden="true">🔍 ${SQ.esc(t('img_zoom_hint'))}</span></button><p class="muted small img-fallback hidden" id="host-img-fallback" role="status" aria-live="polite" aria-atomic="true">${SQ.esc(t('image_load_error'))}</p></div>`
         : '';
       const nextLabel = isReveal
         ? (q.practice ? t('practice_next_btn') : t('show_leaderboard_btn'))
@@ -1671,14 +1689,14 @@
         ? `<span class="pill practice-pill">🎯 ${SQ.esc(t('practice_badge'))}</span>`
         : '';
       const readingBadge = !isReveal
-        ? `<span class="pill reading-pill ${s.reading ? '' : 'hidden'}" id="host-reading-pill">🔊 ${SQ.esc(t('reading_badge'))}</span>`
+        ? `<span class="pill reading-pill ${s.reading ? '' : 'hidden'}" id="host-reading-pill" role="status" aria-live="polite">🔊 ${SQ.esc(t('reading_badge'))}</span>`
         : '';
       const multBadge = q.points_multiplier && q.points_multiplier !== 1
         ? `<span class="pill multiplier-pill">${SQ.esc(t('points_multiplier_badge', { mult: q.points_multiplier }))}</span>`
         : '';
       const pausedPill = isReveal
         ? ''
-        : `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="host-paused-pill">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
+        : `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="host-paused-pill" role="status" aria-live="polite">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
 
       let bodyHTML = '';
       if (isOpen) {
@@ -2153,7 +2171,7 @@
   const urlParams = new URLSearchParams(window.location.search);
   const oauthErr = urlParams.get('oauth_error');
   if (oauthErr) {
-    hostError.textContent = t('oauth_callback_err', { err: oauthErr });
+    setHostError(t('oauth_callback_err', { err: oauthErr }));
     urlParams.delete('oauth_error');
     const cleanQ = urlParams.toString();
     window.history.replaceState({}, '', window.location.pathname + (cleanQ ? '?' + cleanQ : '') + window.location.hash);
