@@ -127,6 +127,18 @@ func TestJoinURLForwardedPrefixCases(t *testing.T) {
 		{name: "no leading slash rejected", prefix: "quiz", want: "https://quiz.example.com/?room=R1"},
 		{name: "double slash rejected", prefix: "//evil.com", want: "https://quiz.example.com/?room=R1"},
 		{name: "dotdot rejected", prefix: "/quiz/../admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded dot lowercase rejected", prefix: "/quiz/%2e%2e/admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded dot uppercase rejected", prefix: "/quiz/%2E%2E/admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded slash lowercase rejected", prefix: "/quiz%2fadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded slash uppercase rejected", prefix: "/quiz%2Fadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded backslash lowercase rejected", prefix: "/quiz%5cadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "encoded backslash uppercase rejected", prefix: "/quiz%5Cadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded dot lowercase rejected", prefix: "/quiz/%252e%252e/admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded dot mixed case rejected", prefix: "/quiz/%252E%252e/admin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded slash lowercase rejected", prefix: "/quiz%252fadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded slash uppercase rejected", prefix: "/quiz%252Fadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded backslash lowercase rejected", prefix: "/quiz%255cadmin", want: "https://quiz.example.com/?room=R1"},
+		{name: "double-encoded backslash uppercase rejected", prefix: "/quiz%255Cadmin", want: "https://quiz.example.com/?room=R1"},
 		{name: "query char rejected", prefix: "/quiz?a=b", want: "https://quiz.example.com/?room=R1"},
 	}
 
@@ -268,6 +280,51 @@ func TestHandlerQRCacheHitAndLRUEviction(t *testing.T) {
 	}
 	if _, ok := c.get("k1"); !ok {
 		t.Fatal("expected k1 to stay warm after get()")
+	}
+}
+
+func TestHandlerMethodGuardDirect(t *testing.T) {
+	hub := game.NewHub(10*time.Minute, time.Minute)
+	defer hub.Close()
+	room, err := hub.CreateRoom(sheets.DemoQuiz())
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	h := Handler(hub, "https://quiz.example.com")
+
+	cases := []struct {
+		name       string
+		method     string
+		code       string
+		wantStatus int
+		wantAllow  string
+	}{
+		{name: "POST rejected before room lookup", method: http.MethodPost, code: "NOPE99", wantStatus: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{name: "DELETE rejected before room lookup", method: http.MethodDelete, code: "", wantStatus: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{name: "POST on valid room rejected", method: http.MethodPost, code: room.Code, wantStatus: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{name: "DELETE on valid room rejected", method: http.MethodDelete, code: room.Code, wantStatus: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{name: "GET allowed", method: http.MethodGet, code: room.Code, wantStatus: http.StatusOK},
+		{name: "HEAD allowed", method: http.MethodHead, code: room.Code, wantStatus: http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "https://quiz.example.com/api/rooms/"+tc.code+"/qr", nil)
+			if tc.code != "" {
+				req.SetPathValue("code", tc.code)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s code=%q status = %d, want %d", tc.method, tc.code, rec.Code, tc.wantStatus)
+			}
+			if tc.wantAllow != "" {
+				if got := rec.Header().Get("Allow"); got != tc.wantAllow {
+					t.Fatalf("%s code=%q Allow = %q, want %q", tc.method, tc.code, got, tc.wantAllow)
+				}
+			}
+		})
 	}
 }
 

@@ -51,6 +51,9 @@ func sanitizePrefix(raw string) string {
 	lower := strings.ToLower(clean)
 	if !strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "//") ||
 		strings.Contains(clean, "..") || strings.Contains(lower, "%2e") ||
+		strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%252e") || strings.Contains(lower, "%252f") ||
+		strings.Contains(lower, "%255c") ||
 		strings.ContainsAny(clean, " \t\r\n\\?#@;") {
 		return ""
 	}
@@ -205,6 +208,11 @@ func (c *pngLRUCache) put(key string, png []byte) {
 func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 	cache := newPNGLRUCache(maxQRCacheEntries)
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
 		if len(code) == 0 || len(code) > maxQRRoomCodeLen {
 			http.Error(w, "room not found", http.StatusNotFound)
