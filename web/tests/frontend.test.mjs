@@ -1002,4 +1002,240 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     });
     assert.equal(voice.getState().state, 'idle');
   });
+
+  it('core.js helper sanitization, URL normalization, session TTL, preload LRU, copyText, and focus trap edge cases', async () => {
+    const noop = () => {};
+    const makeStorage = () => {
+      const map = new Map();
+      return {
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => map.set(k, String(v)),
+        removeItem: (k) => map.delete(k),
+        _map: map,
+      };
+    };
+    const makeEl = () => ({
+      classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+      setAttribute: noop,
+      getAttribute: () => '',
+      addEventListener: noop,
+      removeAttribute: noop,
+      querySelectorAll: () => [],
+      textContent: '',
+      innerHTML: '',
+    });
+
+    const localStore = makeStorage();
+    const sessionStore = makeStorage();
+    const createdImages = [];
+    const appendedNodes = [];
+    let execCopyResult = true;
+    let clipboardImpl = null;
+    let activeEl = null;
+
+    const sandbox = {
+      window: {
+        location: { href: 'http://localhost:8080/app/host', origin: 'http://localhost:8080', search: '' },
+        addEventListener: noop,
+        dispatchEvent: noop,
+        matchMedia: () => ({ matches: false, addEventListener: noop }),
+      },
+      document: {
+        documentElement: { lang: 'en', setAttribute: noop, getAttribute: () => 'dark', removeAttribute: noop },
+        body: {
+          appendChild: (el) => appendedNodes.push(el),
+          removeChild: noop,
+        },
+        get activeElement() { return activeEl; },
+        getElementById: () => makeEl(),
+        querySelector: () => makeEl(),
+        querySelectorAll: () => [],
+        createElement: (tag) => {
+          const el = makeEl();
+          el.tagName = tag;
+          el.select = noop;
+          return el;
+        },
+        execCommand: () => execCopyResult,
+      },
+      navigator: {
+        language: 'en-US',
+        get clipboard() { return clipboardImpl; },
+      },
+      localStorage: localStore,
+      sessionStorage: sessionStore,
+      HTMLDialogElement: { prototype: { closedBy: '' } },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      URL,
+      URLSearchParams,
+      Image: class {
+        constructor() { createdImages.push(this); }
+      },
+      Date,
+      setTimeout,
+      clearTimeout,
+    };
+    sandbox.window.window = sandbox.window;
+    vm.createContext(sandbox);
+    vm.runInContext(readWeb('i18n.js'), sandbox);
+    vm.runInContext(readWeb('sound.js'), sandbox);
+    vm.runInContext(readWeb('core.js'), sandbox);
+
+    const SQ = sandbox.window.SheetQuiz;
+
+    // apiUrl / wsUrl subpath & protocol handling
+    assert.equal(SQ.apiUrl('///api/rooms'), 'http://localhost:8080/app/api/rooms');
+    assert.equal(SQ.apiUrl('api/healthz?v=1'), 'http://localhost:8080/app/api/healthz?v=1');
+    assert.equal(SQ.wsUrl('AB12', '', ''), 'ws://localhost:8080/app/ws?room=AB12');
+    assert.equal(SQ.wsUrl('AB12', 'tok', 'player'), 'ws://localhost:8080/app/ws?room=AB12&role=player&token=tok');
+
+    // esc handles nullish, primitives, and full XSS payloads
+    assert.equal(SQ.esc(null), '');
+    assert.equal(SQ.esc(undefined), '');
+    assert.equal(SQ.esc(42), '42');
+    assert.equal(SQ.esc('<img src="x" onerror=\'alert(1)&x\'>'), '&lt;img src=&quot;x&quot; onerror=&#39;alert(1)&amp;x&#39;&gt;');
+
+    // unwrapImageInput wrappers & malformed gs:// URIs
+    assert.equal(SQ.unwrapImageInput('   '), '');
+    assert.equal(SQ.unwrapImageInput('<https://example.com/a.png>'), 'https://example.com/a.png');
+    assert.equal(SQ.unwrapImageInput('"https://example.com/b.png"'), 'https://example.com/b.png');
+    assert.equal(SQ.unwrapImageInput("'https://example.com/c.png'"), 'https://example.com/c.png');
+    assert.equal(SQ.unwrapImageInput("=IMAGE('https://example.com/d.png', 2)"), 'https://example.com/d.png');
+    assert.equal(SQ.unwrapImageInput('gs://bucket/path/to/img.png'), 'https://storage.googleapis.com/bucket/path/to/img.png');
+    assert.equal(SQ.unwrapImageInput('gs://bucket'), 'gs://bucket');
+    assert.equal(SQ.unwrapImageInput('gs://bucket/'), 'gs://bucket/');
+
+    // safeImageUrl same-origin HTTP allowed, cross-origin HTTP & dangerous schemes blocked
+    assert.equal(SQ.safeImageUrl('http://localhost:8080/assets/q.png'), 'http://localhost:8080/assets/q.png');
+    assert.equal(SQ.safeImageUrl('/assets/q.png'), 'http://localhost:8080/assets/q.png');
+    assert.equal(SQ.safeImageUrl('http://evil.example/q.png'), '');
+    for (const bad of [
+      '',
+      '   ',
+      'javascript:alert(1)',
+      'vbscript:msgbox(1)',
+      'data:image/svg+xml,<svg/>',
+      'ftp://example.com/a.png',
+      'file:///etc/passwd',
+      'blob:https://example.com/1234',
+      'https://user:secret@example.com/a.png',
+      'gs://bucket-only',
+      'gs://bucket-only/',
+      'http://[::1',
+    ]) {
+      assert.equal(SQ.safeImageUrl(bad), '', `expected safeImageUrl(${JSON.stringify(bad)}) to be rejected`);
+    }
+
+    // Drive, Dropbox, and GCS edge cases
+    assert.equal(
+      SQ.safeImageUrl('https://www.drive.google.com/uc?id=1AbCdEfGhIjKlMnOpQrStUvWxYz'),
+      'https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&sz=w1600'
+    );
+    assert.equal(
+      SQ.safeImageUrl('https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&sz=w800'),
+      'https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&sz=w800'
+    );
+    // Short Drive ID (<10 chars) is not rewritten to thumbnail URL
+    assert.equal(
+      SQ.safeImageUrl('https://drive.google.com/open?id=short'),
+      'https://drive.google.com/open?id=short'
+    );
+    assert.equal(
+      SQ.safeImageUrl('https://dropbox.com/scl/fi/xyz123/img.png?dl=1'),
+      'https://dropbox.com/scl/fi/xyz123/img.png?raw=1'
+    );
+    const signedCloudGcs = 'https://storage.cloud.google.com/bkt/a.png?Signature=abc';
+    assert.equal(SQ.safeImageUrl(signedCloudGcs), signedCloudGcs);
+    assert.equal(
+      SQ.safeImageUrl('https://storage.cloud.google.com/bkt/a.png?authuser=2'),
+      'https://storage.googleapis.com/bkt/a.png'
+    );
+
+    // imageFallbackUrl edge cases
+    assert.equal(SQ.imageFallbackUrl(''), '');
+    assert.equal(SQ.imageFallbackUrl('https://example.com/a.png'), '');
+    assert.equal(SQ.imageFallbackUrl('https://drive.google.com/thumbnail?id=short'), '');
+    assert.equal(SQ.imageFallbackUrl('http://[::1'), '');
+    assert.equal(
+      SQ.imageFallbackUrl('https://lh3.googleusercontent.com/d/1AbCdEfGhIjKlMnOpQrStUvWxYz=w1600?resourcekey=0-rk'),
+      'https://drive.google.com/thumbnail?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&sz=w1600&resourcekey=0-rk'
+    );
+
+    // optionLetter and shapeSVG fallbacks
+    assert.deepEqual([0, 1, 2, 3, -1, 4, null].map((i) => SQ.optionLetter(i)), ['A', 'B', 'C', 'D', '?', '?', '?']);
+    assert.ok(SQ.shapeSVG(0).includes('<polygon'));
+    assert.ok(SQ.shapeSVG(1).includes('<polygon'));
+    assert.ok(SQ.shapeSVG(2).includes('<circle'));
+    assert.ok(SQ.shapeSVG(99).includes('<rect'));
+
+    // reconnectDelayWithJitter bounds
+    const low = SQ.reconnectDelayWithJitter(50, 1000);
+    assert.ok(low.waitMs >= 188 && low.waitMs <= 313, `low waitMs out of range: ${low.waitMs}`);
+    assert.equal(low.nextDelay, 500);
+    const capped = SQ.reconnectDelayWithJitter(8000, 10000);
+    assert.equal(capped.nextDelay, 10000);
+
+    // Session persistence, case-insensitivity, TTL eviction, and corrupt JSON resilience
+    const staleEntry = { room: 'OLD1', role: 'player', token: 'old-tok', savedAt: Date.now() - (25 * 60 * 60 * 1000) };
+    localStore.setItem('sheetquiz_player_sessions', JSON.stringify({ OLD1: staleEntry }));
+    SQ.saveSession({ room: 'ab12', role: 'player', token: 'p-tok' });
+    SQ.saveSession({ room: 'zz99', role: 'host', token: 'h-tok' });
+    assert.equal(SQ.loadSession('OLD1').room, 'zz99', 'expired localStorage session must be evicted');
+    assert.equal(SQ.loadSession('AB12').token, 'p-tok', 'player session lookup must be case-insensitive');
+    assert.equal(SQ.loadSession('ZZ99').role, 'host');
+    const persistedAll = JSON.parse(localStore.getItem('sheetquiz_player_sessions'));
+    assert.equal(Object.hasOwn(persistedAll, 'ZZ99'), false, 'host session must not be persisted to localStorage');
+    assert.equal(Object.hasOwn(persistedAll, 'OLD1'), false, 'stale entry must be pruned on save');
+    SQ.clearSession('ab12');
+    assert.equal(JSON.parse(localStore.getItem('sheetquiz_player_sessions')).AB12, undefined);
+    sessionStore.setItem('sheetquiz_session', '{corrupt-json');
+    localStore.setItem('sheetquiz_player_sessions', '{corrupt-json');
+    assert.equal(SQ.loadSession('AB12'), null, 'corrupt storage JSON must return null cleanly');
+
+    // preloadImage deduplicates, ignores unsafe URLs, and bounds cache size
+    SQ.preloadImage('javascript:alert(1)');
+    assert.equal(createdImages.length, 0);
+    for (let i = 0; i < 40; i++) {
+      SQ.preloadImage(`https://example.com/img-${i}.png`);
+    }
+    SQ.preloadImage('https://example.com/img-39.png'); // duplicate -> ignored
+    assert.equal(createdImages.length, 40);
+    SQ.preloadImage('https://example.com/img-0.png'); // evicted from LRU cap (>32) -> re-preloaded
+    assert.equal(createdImages.length, 41);
+
+    // copyText: empty, clipboard API success, clipboard rejection fallback to execCommand
+    assert.equal(await SQ.copyText(''), false);
+    clipboardImpl = { writeText: async () => {} };
+    assert.equal(await SQ.copyText('hello'), true);
+    clipboardImpl = { writeText: async () => { throw new Error('denied'); } };
+    execCopyResult = true;
+    assert.equal(await SQ.copyText('fallback'), true);
+    assert.equal(appendedNodes.length, 1);
+    execCopyResult = false;
+    assert.equal(await SQ.copyText('fallback-fail'), false);
+
+    // trapFocusInContainer wraps Tab and Shift+Tab across visible focusables only
+    const focusCalls = [];
+    const mkFocusable = (id, hidden = false) => ({
+      id,
+      offsetParent: hidden ? null : {},
+      classList: { contains: (cls) => hidden && cls === 'hidden' },
+      focus: () => focusCalls.push(id),
+    });
+    const first = mkFocusable('first');
+    const last = mkFocusable('last');
+    const hidden = mkFocusable('hidden', true);
+    const container = { querySelectorAll: () => [first, hidden, last] };
+    let prevented = 0;
+    activeEl = first;
+    SQ.trapFocusInContainer({ key: 'Enter', preventDefault: () => prevented++ }, container);
+    assert.equal(prevented, 0);
+    SQ.trapFocusInContainer({ key: 'Tab', shiftKey: true, preventDefault: () => prevented++ }, container);
+    assert.equal(prevented, 1);
+    assert.deepEqual(focusCalls, ['last']);
+    activeEl = last;
+    SQ.trapFocusInContainer({ key: 'Tab', shiftKey: false, preventDefault: () => prevented++ }, container);
+    assert.equal(prevented, 2);
+    assert.deepEqual(focusCalls, ['last', 'first']);
+  });
 });
