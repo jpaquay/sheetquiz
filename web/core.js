@@ -465,6 +465,7 @@ window.SheetQuiz = (() => {
     const sOn = Boolean(audio && typeof audio.isEnabled === 'function' && audio.isEnabled());
     soundBtn.innerHTML = sOn ? ICON_SOUND_ON : ICON_SOUND_OFF;
     soundBtn.classList.toggle('muted-state', !sOn);
+    soundBtn.setAttribute('aria-pressed', sOn ? 'true' : 'false');
     soundBtn.setAttribute('aria-label', i18n.t(sOn ? 'sound_on' : 'sound_off'));
     soundBtn.setAttribute('title', i18n.t(sOn ? 'sound_on' : 'sound_off'));
 

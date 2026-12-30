@@ -1353,4 +1353,34 @@ describe('SheetQuiz Frontend Contract Tests (QB-W3A)', () => {
     assert.ok(player.includes('<h1 class="view-title" tabindex="-1">'), 'player phase headings must allow programmatic focus');
     assert.ok(player.includes('<h1 class="player-question-prompt" tabindex="-1">'), 'player question heading must allow programmatic focus');
   });
+
+  it('ARIA toggle/current state parity: sound-toggle, nav quick phases, active nav item, and override chips', () => {
+    const html = readWeb('index.html');
+    const core = readWeb('core.js');
+    const host = readWeb('host.js');
+
+    // Sound toggle exposes aria-pressed in markup and syncControls().
+    assert.match(html, /<button[^>]*id="sound-toggle"[^>]*aria-pressed="true"/, 'index.html #sound-toggle must declare initial aria-pressed');
+    assert.ok(core.includes("soundBtn.setAttribute('aria-pressed', sOn ? 'true' : 'false');"), 'core.js syncControls must update #sound-toggle aria-pressed');
+
+    // Host navigator quick phase jump buttons expose aria-pressed.
+    for (const phase of ['LOBBY', 'LEADERBOARD', 'PODIUM']) {
+      assert.ok(
+        host.includes(`data-phase="${phase}" aria-pressed="\${s.phase === '${phase}' ? 'true' : 'false'}"`),
+        `host.js quick phase button ${phase} must expose aria-pressed`
+      );
+    }
+
+    // Active question in host navigator drawer declares aria-current="true".
+    assert.ok(
+      host.includes(`data-goto-idx="\${q.index}"\${isCurrent ? ' aria-current="true"' : ''}`),
+      'host.js active nav question button must set aria-current="true"'
+    );
+
+    // Open-ended override toggle chips expose aria-pressed.
+    assert.ok(
+      host.includes(`data-override-next="\${a.correct ? '0' : '1'}" aria-pressed="\${a.correct ? 'true' : 'false'}"`),
+      'host.js open-override-btn chips must expose aria-pressed'
+    );
+  });
 });

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -537,7 +538,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 	if len(metaRows) >= 2 {
 		headers := indexHeaders(metaRows[0])
 		row := metaRows[1]
-		if v := cell(row, headers, "title"); v != "" {
+		if v := sanitizeSheetText(cell(row, headers, "title")); v != "" {
 			if utf8.RuneCountInString(v) > MaxTitleRunes {
 				return nil, fmt.Errorf("Meta title exceeds %d characters", MaxTitleRunes)
 			}
@@ -603,7 +604,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 	}
 
 	for i, row := range qRows[1:] {
-		prompt := cell(row, qHeaders, "question")
+		prompt := sanitizeSheetText(cell(row, qHeaders, "question"))
 		if prompt == "" {
 			continue
 		}
@@ -617,7 +618,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 		var indexedOpts []indexedOpt
 		var opts []string
 		for _, col := range optCols {
-			if val := cell(row, qHeaders, col.name); val != "" {
+			if val := sanitizeSheetText(cell(row, qHeaders, col.name)); val != "" {
 				if utf8.RuneCountInString(val) > MaxOptionRunes {
 					return nil, fmt.Errorf("row %d: %s exceeds %d characters", i+2, col.name, MaxOptionRunes)
 				}
@@ -658,12 +659,12 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			}
 		}
 
-		imgAlt := cell(row, qHeaders, "image_alt")
+		imgAlt := sanitizeSheetText(cell(row, qHeaders, "image_alt"))
 		if utf8.RuneCountInString(imgAlt) > MaxImageAltRunes {
 			return nil, fmt.Errorf("row %d: image_alt exceeds %d characters", i+2, MaxImageAltRunes)
 		}
 
-		explanation := cell(row, qHeaders, "explanation")
+		explanation := sanitizeSheetText(cell(row, qHeaders, "explanation"))
 		if utf8.RuneCountInString(explanation) > MaxExplanationRunes {
 			return nil, fmt.Errorf("row %d: explanation exceeds %d characters", i+2, MaxExplanationRunes)
 		}
@@ -729,7 +730,7 @@ func ParseRows(sheetID string, metaRows, qRows [][]string) (*QuizSpec, error) {
 			}
 			var accepted []string
 			for _, part := range strings.Split(rawAns, "|") {
-				trimmed := strings.TrimSpace(part)
+				trimmed := sanitizeSheetText(part)
 				if trimmed != "" {
 					if utf8.RuneCountInString(trimmed) > MaxAnswerRunes {
 						return nil, fmt.Errorf("row %d: correct_answer alias exceeds %d characters", i+2, MaxAnswerRunes)
@@ -1481,6 +1482,54 @@ func indexHeaders(row []string) map[string]int {
 		m[strings.ToLower(clean)] = i
 	}
 	return m
+}
+
+func isUnsafeFormatRune(r rune) bool {
+	switch r {
+	case '\u00ad', // soft hyphen
+		'\u061c',           // Arabic letter mark
+		'\u200b',           // zero-width space
+		'\u200e', '\u200f', // LRM / RLM
+		'\u202a', '\u202b', '\u202c', '\u202d', // bidi embeddings/overrides
+		'\u202e',
+		'\u2066', '\u2067', '\u2068', '\u2069', // bidi isolates
+		'\ufeff',                     // BOM / ZWNBSP
+		'\ufff9', '\ufffa', '\ufffb': // interlinear annotation controls
+		return true
+	}
+	return false
+}
+
+// sanitizeSheetText strips non-whitespace control characters and unsafe bidi/zero-width
+// format runes from quiz display text while preserving valid ZWJ/ZWNJ sequences.
+func sanitizeSheetText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	needsClean := false
+	for _, r := range raw {
+		if (unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r') || isUnsafeFormatRune(r) || r == utf8.RuneError {
+			needsClean = true
+			break
+		}
+	}
+	if !needsClean {
+		return strings.TrimSpace(raw)
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for len(raw) > 0 {
+		r, size := utf8.DecodeRuneInString(raw)
+		raw = raw[size:]
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		if (unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r') || isUnsafeFormatRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func cell(row []string, headers map[string]int, key string) string {

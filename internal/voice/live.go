@@ -573,7 +573,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			err := clientConn.Write(wCtx, f.msgType, f.data)
 			cancel()
 			if err != nil {
-				_ = clientConn.Close(websocket.StatusGoingAway, "write failed")
+				_ = clientConn.CloseNow()
 				wsCancel()
 				return false
 			}
@@ -617,7 +617,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 					err := clientConn.Ping(pingCtx)
 					cancel()
 					if err != nil {
-						_ = clientConn.Close(websocket.StatusGoingAway, "ping timeout")
+						_ = clientConn.CloseNow()
 						wsCancel()
 						return
 					}
