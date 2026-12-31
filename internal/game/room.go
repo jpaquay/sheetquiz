@@ -411,6 +411,11 @@ func (r *Room) JoinPlayer(ctx context.Context, nickname string) (PlayerState, er
 
 // JoinOrReclaimPlayer joins a new player or reclaims an existing player via cookie ID or offline nickname match.
 func (r *Room) JoinOrReclaimPlayer(ctx context.Context, nickname, cookiePlayerID string) (PlayerState, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return PlayerState{}, false, err
+		}
+	}
 	req := joinReq{
 		nickname:       nickname,
 		cookiePlayerID: cookiePlayerID,
@@ -436,6 +441,11 @@ func (r *Room) JoinOrReclaimPlayer(ctx context.Context, nickname, cookiePlayerID
 
 // PlayerSession verifies whether an existing cookie playerID is still active in this room.
 func (r *Room) PlayerSession(ctx context.Context, playerID string) (PlayerState, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return PlayerState{}, false, err
+		}
+	}
 	req := playerSessionReq{
 		playerID: playerID,
 		respCh:   make(chan playerSessionResp, 1),
@@ -465,6 +475,11 @@ func (r *Room) SetWaitForRead(enabled bool) error {
 
 // ConfigureRoom updates room-level reading and lobby practice settings via the room actor.
 func (r *Room) ConfigureRoom(ctx context.Context, waitForRead *bool, practiceCount *int, lang string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	r.startMu.Lock()
 	if !r.started.Load() {
 		err := r.applyRoomConfig(waitForRead, practiceCount, lang)
@@ -498,6 +513,11 @@ func (r *Room) ConfigureRoom(ctx context.Context, waitForRead *bool, practiceCou
 
 // Info queries a consistent snapshot of room metadata from the actor.
 func (r *Room) Info(ctx context.Context) (RoomInfo, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return RoomInfo{}, err
+		}
+	}
 	req := infoReq{respCh: make(chan RoomInfo, 1)}
 	select {
 	case r.infoCh <- req:
@@ -520,6 +540,11 @@ func (r *Room) Info(ctx context.Context) (RoomInfo, error) {
 // Standings queries a consistent, peer-redacted snapshot of ranked player standings
 // without registering an observer WebSocket client or updating room TTL activity.
 func (r *Room) Standings(ctx context.Context) ([]PlayerState, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	req := standingsReq{respCh: make(chan []PlayerState, 1)}
 	select {
 	case r.standingsCh <- req:
@@ -541,6 +566,11 @@ func (r *Room) Standings(ctx context.Context) ([]PlayerState, error) {
 
 // QuestionSnapshot retrieves a race-free snapshot of a question and its reveal state.
 func (r *Room) QuestionSnapshot(ctx context.Context, index int) (QuestionSnapshot, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return QuestionSnapshot{}, err
+		}
+	}
 	req := qSnapReq{
 		index:  index,
 		respCh: make(chan qSnapResp, 1),
@@ -1176,6 +1206,27 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			}
 		}
 		r.recomputePlayerCompletedPoints(dst)
+		if r.Phase == PhaseQuestionActive && r.QIndex >= 0 && r.QIndex < len(r.Quiz.Questions) && r.QIndex < len(r.QuestionStatuses) && r.QuestionStatuses[r.QIndex] != QuestionRevealed {
+			if activeAns, ok := dst.Answers[r.QIndex]; ok {
+				if activeAns.Correct && !r.isQuestionPractice(r.QIndex) {
+					q := r.Quiz.Questions[r.QIndex]
+					elapsed := time.Duration(activeAns.ResponseMs) * time.Millisecond
+					if elapsed < 0 {
+						elapsed = 0
+					}
+					pts := CalculateScore(
+						r.Quiz.ScoringMode,
+						elapsed,
+						questionDuration(q.TimeSec),
+						r.currentStreak(dst)+1,
+					)
+					activeAns.Points = applyPointsMultiplier(pts, q.PointsMultiplier)
+				} else {
+					activeAns.Points = 0
+				}
+				dst.Answers[r.QIndex] = activeAns
+			}
+		}
 		r.recomputeAllStats()
 		if r.Phase == PhaseQuestionActive && !r.Reading {
 			r.broadcastAnswerCount()
@@ -1450,17 +1501,13 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		if elapsed < 0 {
 			elapsed = 0
 		}
-		timeSec := q.TimeSec
-		if timeSec <= 0 {
-			timeSec = 15
-		}
 		pts := 0
 		if isCorrect && !q.Practice {
 			newStreak := r.currentStreak(p) + 1
 			pts = CalculateScore(
 				r.Quiz.ScoringMode,
 				elapsed,
-				time.Duration(timeSec)*time.Second,
+				questionDuration(q.TimeSec),
 				newStreak,
 			)
 			pts = applyPointsMultiplier(pts, q.PointsMultiplier)
@@ -1551,11 +1598,26 @@ func (r *Room) resolvePlayer(targetID string) *PlayerState {
 	return nil
 }
 
+func questionDuration(timeSec int) time.Duration {
+	if timeSec <= 0 {
+		timeSec = 15
+	}
+	const maxSafeTimeSec = math.MaxInt64 / int64(time.Second)
+	if int64(timeSec) > maxSafeTimeSec {
+		return time.Duration(maxSafeTimeSec) * time.Second
+	}
+	return time.Duration(timeSec) * time.Second
+}
+
 func applyPointsMultiplier(pts int, mult float64) int {
 	if math.IsNaN(mult) || math.IsInf(mult, 0) || mult <= 0 || mult == 1 {
 		return pts
 	}
-	return int(math.Round(float64(pts) * mult))
+	scaled := math.Round(float64(pts) * mult)
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled > math.MaxInt32 || scaled < math.MinInt32 {
+		return pts
+	}
+	return int(scaled)
 }
 
 func stopTimer(t *time.Timer) {
@@ -1653,11 +1715,7 @@ func (r *Room) recomputePlayerCompletedPoints(p *PlayerState) {
 		}
 		streak++
 		q := r.Quiz.Questions[qIdx]
-		timeSec := q.TimeSec
-		if timeSec <= 0 {
-			timeSec = 15
-		}
-		dur := time.Duration(timeSec) * time.Second
+		dur := questionDuration(q.TimeSec)
 		elapsed := time.Duration(ans.ResponseMs) * time.Millisecond
 		if elapsed < 0 {
 			elapsed = 0
@@ -1733,10 +1791,6 @@ func (r *Room) startQuestion(timer *time.Timer, forceReset bool) {
 	r.Reading = false
 	r.readingDuration = 0
 	q := r.Quiz.Questions[r.QIndex]
-	timeSec := q.TimeSec
-	if timeSec <= 0 {
-		timeSec = 15
-	}
 	if forceReset {
 		for _, p := range r.Players {
 			delete(p.Answers, r.QIndex)
@@ -1749,7 +1803,7 @@ func (r *Room) startQuestion(timer *time.Timer, forceReset bool) {
 	r.recomputeAllStats()
 
 	stopTimer(timer)
-	dur := time.Duration(timeSec) * time.Second
+	dur := questionDuration(q.TimeSec)
 
 	if r.WaitForRead {
 		r.Reading = true
@@ -1779,11 +1833,7 @@ func (r *Room) beginQuestionTimer(timer *time.Timer) {
 	dur := r.readingDuration
 	if dur <= 0 {
 		q := r.Quiz.Questions[r.QIndex]
-		timeSec := q.TimeSec
-		if timeSec <= 0 {
-			timeSec = 15
-		}
-		dur = time.Duration(timeSec) * time.Second
+		dur = questionDuration(q.TimeSec)
 	}
 	r.Reading = false
 	r.readingDuration = 0
@@ -2670,6 +2720,10 @@ func (r *Room) postWebhookSummary(webhookURL, roomCode, title string, standings 
 }
 
 func (r *Room) postWebhookSummaryWithClient(client *http.Client, webhookURL, roomCode, title string, standings []PlayerState) {
+	if client == nil {
+		log.Printf("webhook client error (room=%s): nil http client", roomCode)
+		return
+	}
 	body, err := buildWebhookPayload(roomCode, title, standings)
 	if err != nil {
 		log.Printf("webhook marshal error (room=%s): %v", roomCode, err)
