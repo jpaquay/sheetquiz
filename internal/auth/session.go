@@ -183,7 +183,7 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil || exp <= 0 || exp <= unixNow {
+		if err != nil || exp <= 0 || exp <= unixNow || strconv.FormatInt(exp, 10) != parts[2] {
 			return "", "", false
 		}
 		payload := "h|" + parts[1] + "|" + parts[2]
@@ -200,7 +200,7 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 			return "", "", false
 		}
 		exp, err := strconv.ParseInt(parts[3], 10, 64)
-		if err != nil || exp <= 0 || exp <= unixNow {
+		if err != nil || exp <= 0 || exp <= unixNow || strconv.FormatInt(exp, 10) != parts[3] {
 			return "", "", false
 		}
 		payload := "p|" + parts[1] + "|" + parts[2] + "|" + parts[3]
@@ -310,6 +310,9 @@ func (s *Signer) macHex(payload string) string {
 }
 
 func (s *Signer) verifyMAC(payload, sigHex string) bool {
+	if len(sigHex) != sha256.Size*2 || !isLowerHex(sigHex) {
+		return false
+	}
 	got, err := hex.DecodeString(sigHex)
 	if err != nil || len(got) != sha256.Size {
 		return false

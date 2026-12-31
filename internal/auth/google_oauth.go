@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -138,9 +139,10 @@ func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
 	if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err != nil {
 		return nil, false
 	}
+	unixNow := g.now().UTC().Unix()
 	if strings.TrimSpace(sess.AccessToken) == "" || len(sess.AccessToken) > maxOAuthAccessTokenLen || hasUnsafeOAuthTokenChar(sess.AccessToken) ||
-		strings.TrimSpace(sess.Email) == "" || len(sess.Email) > maxOAuthEmailLen ||
-		sess.ExpiresAt <= g.now().UTC().Unix()+30 {
+		strings.TrimSpace(sess.Email) == "" || len(sess.Email) > maxOAuthEmailLen || hasUnsafeOAuthTokenChar(sess.Email) ||
+		unixNow > math.MaxInt64-30 || sess.ExpiresAt <= unixNow+30 {
 		return nil, false
 	}
 	return &sess, true
@@ -447,7 +449,7 @@ func (g *GoogleOAuth) revokeTokenBestEffort(ctx context.Context, token string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	revokeCtx, cancel := context.WithTimeout(ctx, oauthRevokeTimeout)
+	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthRevokeTimeout)
 	defer cancel()
 	_ = g.revokeToken(revokeCtx, token)
 }
@@ -574,7 +576,7 @@ func sanitizeHostHeader(raw string) string {
 	if idx := strings.Index(clean, ","); idx != -1 {
 		clean = strings.TrimSpace(clean[:idx])
 	}
-	if clean == "" || len(clean) > 253 || strings.ContainsAny(clean, " \t\r\n/@\\?#") {
+	if clean == "" || len(clean) > 253 || strings.ContainsAny(clean, " \t\r\n/@\\?#%") {
 		return ""
 	}
 	for i := 0; i < len(clean); i++ {
