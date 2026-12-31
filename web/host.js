@@ -8,14 +8,18 @@
   function safeNavUrl(raw, fallback) {
     if (!raw || typeof raw !== 'string') return fallback;
     const trimmed = raw.trim();
-    if (!trimmed) return fallback;
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return fallback;
     try {
       const u = new URL(trimmed, window.location.href);
-      if (u.protocol === 'https:' || u.protocol === 'http:') {
+      if (!u.username && !u.password && (u.protocol === 'https:' || u.protocol === 'http:')) {
         return u.toString();
       }
     } catch (_) {}
     return fallback;
+  }
+
+  function normalizeIndex(val) {
+    return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? val : -1;
   }
 
   const landingView = document.getElementById('view-landing');
@@ -491,7 +495,11 @@
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
-      authInfo = await resp.json();
+      const data = await resp.json();
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('invalid_auth_payload');
+      }
+      authInfo = data;
       authLoadError = false;
       renderAuthBox();
     } catch (_) {
@@ -513,7 +521,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestPayload),
       });
-      const data = await resp.json().catch(() => ({}));
+      const rawData = await resp.json().catch(() => null);
+      const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
       if (!resp.ok) {
         if (resp.status === 401 && data.error === 'google_picker_token_expired') {
           pickerToken = '';
@@ -586,16 +595,32 @@
 
   function connectWS() {
     clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
     if (!roomCode) return;
     if (ws) {
       try { ws.close(); } catch (_) {}
+      ws = null;
     }
     wsConnState = 'connecting';
     let didOpen = false;
-    const socket = new WebSocket(SQ.wsUrl(roomCode, wsUseTokenFallback ? hostToken : '', 'host'));
+    let socket;
+    try {
+      socket = new WebSocket(SQ.wsUrl(roomCode, wsUseTokenFallback ? hostToken : '', 'host'));
+    } catch (_) {
+      wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
+      if (hostState) syncHostConnUI();
+      const { waitMs, nextDelay } = SQ.reconnectDelayWithJitter(reconnectDelay, 10000);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = 0;
+        connectWS();
+      }, waitMs);
+      reconnectDelay = nextDelay;
+      return;
+    }
     ws = socket;
 
     socket.addEventListener('open', () => {
+      if (ws !== socket) return;
       didOpen = true;
       reconnectDelay = 500;
       wsConnState = 'connected';
@@ -603,6 +628,8 @@
     });
 
     socket.addEventListener('message', (ev) => {
+      if (ws !== socket) return;
+      if (!ev || typeof ev.data !== 'string') return;
       let msg;
       try {
         msg = JSON.parse(ev.data);
@@ -610,6 +637,7 @@
         return;
       }
       if (!msg || typeof msg !== 'object') return;
+      if (Array.isArray(msg)) return;
       handleServerMessage(msg);
     });
 
@@ -620,8 +648,12 @@
         clearReadingTimers();
         cancelAnimationFrame(timerRaf);
         SQ.clearSession();
+        reconnectTimer = 0;
+        timerRaf = 0;
+        ws = null;
         wsConnState = 'offline';
         roomCode = '';
+        SQ.announce(t('ws_offline'));
         if (hostState) syncHostConnUI();
         return;
       }
@@ -633,7 +665,10 @@
       wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
       if (hostState) syncHostConnUI();
       const { waitMs, nextDelay } = SQ.reconnectDelayWithJitter(reconnectDelay, 10000);
-      reconnectTimer = setTimeout(connectWS, waitMs);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = 0;
+        connectWS();
+      }, waitMs);
       reconnectDelay = nextDelay;
     });
   }
@@ -642,16 +677,17 @@
     const items = msg && msg.questions;
     if (!Array.isArray(items) || !items.length) return;
     let queued = 0;
-    const start = Math.max(0, (msg.question_index || 0) + 1);
+    const baseIdx = normalizeIndex(msg.question_index);
+    const start = Math.max(0, (baseIdx >= 0 ? baseIdx : 0) + 1);
     for (let i = start; i < items.length && queued < 2; i++) {
-      if (items[i] && items[i].image_url && items[i].status !== 'revealed') {
+      if (items[i] && typeof items[i] === 'object' && typeof items[i].image_url === 'string' && items[i].image_url && items[i].status !== 'revealed') {
         SQ.preloadImage(items[i].image_url);
         queued++;
       }
     }
     if (queued === 0) {
       for (let i = 0; i < Math.min(2, items.length); i++) {
-        if (items[i] && items[i].image_url && items[i].status !== 'revealed') {
+        if (items[i] && typeof items[i] === 'object' && typeof items[i].image_url === 'string' && items[i].image_url && items[i].status !== 'revealed') {
           SQ.preloadImage(items[i].image_url);
         }
       }
@@ -662,7 +698,7 @@
     if (phaseChanged) {
       if (msg.phase === 'LOBBY') {
         SQ.announce(t('announce_phase_lobby', { code: msg.room_code }));
-      } else if (msg.phase === 'QUESTION_ACTIVE' && msg.question) {
+      } else if (msg.phase === 'QUESTION_ACTIVE' && msg.question && typeof msg.question === 'object') {
         SQ.announce(t('announce_phase_question', {
           idx: msg.question_index + 1,
           total: msg.total_questions,
@@ -687,7 +723,11 @@
   function handleServerMessage(msg) {
     switch (msg.type) {
       case 'STATE_SYNC': {
-        clockOffsetMs = (msg.server_now_unix_ms || Date.now()) - Date.now();
+        if (typeof msg.phase !== 'string') return;
+        const serverNow = typeof msg.server_now_unix_ms === 'number' && Number.isFinite(msg.server_now_unix_ms)
+          ? msg.server_now_unix_ms
+          : Date.now();
+        clockOffsetMs = serverNow - Date.now();
         const prevPhase = lastPhase;
         const prevQIdx = lastQuestionIdx;
         const prevReading = lastReading;
@@ -696,28 +736,43 @@
         if (msg.wait_for_read != null) {
           waitForRead = Boolean(msg.wait_for_read);
         }
-        if (msg.ends_at_unix_ms && msg.ends_at_unix_ms > lastEndsAtMs) {
+        const safeEndsAt = typeof msg.ends_at_unix_ms === 'number' && Number.isFinite(msg.ends_at_unix_ms)
+          ? msg.ends_at_unix_ms
+          : 0;
+        if (safeEndsAt && safeEndsAt > lastEndsAtMs) {
           lastTickSec = -1;
         }
-        lastEndsAtMs = msg.ends_at_unix_ms || 0;
-        hostState = msg;
-        const phaseChanged = msg.phase !== prevPhase || msg.question_index !== prevQIdx;
-        const timerJustStarted = !phaseChanged && msg.phase === 'QUESTION_ACTIVE' && prevReading && !msg.reading;
-        lastReading = Boolean(msg.reading);
+        lastEndsAtMs = safeEndsAt;
+        const safeQIdx = normalizeIndex(msg.question_index);
+        const normalized = {
+          ...msg,
+          question_index: safeQIdx >= 0 ? safeQIdx : 0,
+          ends_at_unix_ms: safeEndsAt,
+          question: msg.question && typeof msg.question === 'object' && !Array.isArray(msg.question) ? msg.question : null,
+          players: Array.isArray(msg.players) ? msg.players.filter((p) => p && typeof p === 'object') : [],
+          questions: Array.isArray(msg.questions) ? msg.questions.filter((q) => q && typeof q === 'object') : [],
+          leaderboard: Array.isArray(msg.leaderboard) ? msg.leaderboard.filter((p) => p && typeof p === 'object') : [],
+          counts: Array.isArray(msg.counts) ? msg.counts : [],
+          open_answers: Array.isArray(msg.open_answers) ? msg.open_answers.filter((a) => a && typeof a === 'object') : [],
+        };
+        hostState = normalized;
+        const phaseChanged = normalized.phase !== prevPhase || normalized.question_index !== prevQIdx;
+        const timerJustStarted = !phaseChanged && normalized.phase === 'QUESTION_ACTIVE' && prevReading && !normalized.reading;
+        lastReading = Boolean(normalized.reading);
         if (timerJustStarted) {
           clearReadingTimers();
           audio.playQuestionStart();
           SQ.announce(t('announce_timer_started'));
         }
-        triggerPhaseAudioAndVoice(msg);
-        announceHostState(msg, phaseChanged, prevPaused, prevLocked);
-        preloadUpcomingImages(msg);
-        if (!phaseChanged && msg.phase === 'QUESTION_ACTIVE' && patchActiveHostDOM(msg)) {
+        triggerPhaseAudioAndVoice(normalized);
+        announceHostState(normalized, phaseChanged, prevPaused, prevLocked);
+        preloadUpcomingImages(normalized);
+        if (!phaseChanged && normalized.phase === 'QUESTION_ACTIVE' && patchActiveHostDOM(normalized)) {
           renderNavDrawer();
           break;
         }
-        if (!phaseChanged && msg.phase === 'LOBBY' && patchLobbyHeaderDOM(msg)) {
-          renderLobbyRoster(msg.players || []);
+        if (!phaseChanged && normalized.phase === 'LOBBY' && patchLobbyHeaderDOM(normalized)) {
+          renderLobbyRoster(normalized.players);
           renderNavDrawer();
           break;
         }
@@ -726,9 +781,9 @@
         break;
       }
       case 'LOBBY_UPDATE':
-        if (hostState) {
+        if (hostState && Array.isArray(msg.players)) {
           const prev = knownPlayerCount;
-          hostState.players = msg.players || [];
+          hostState.players = msg.players.filter((p) => p && typeof p === 'object');
           knownPlayerCount = hostState.players.length;
           if (hostState.phase === 'LOBBY' && knownPlayerCount > prev) {
             audio.playJoin();
@@ -743,23 +798,38 @@
         break;
       case 'ANSWER_COUNT':
         if (hostState) {
-          hostState.answered = msg.answered;
-          hostState.total_connected = msg.total;
+          const answered = Number(msg.answered);
+          const total = Number(msg.total);
+          if (!Number.isFinite(answered) || !Number.isFinite(total) || answered < 0 || total < 0) break;
+          hostState.answered = answered;
+          hostState.total_connected = total;
           const el = document.getElementById('host-answer-counter');
           if (el) {
-            el.textContent = t('answered_of', { answered: msg.answered, total: msg.total });
+            el.textContent = t('answered_of', { answered, total });
           }
         }
         break;
       case 'REVEAL':
-        if (hostState && hostState.question) {
-          hostState.counts = msg.counts;
-          hostState.open_answers = msg.open_answers;
-          hostState.leaderboard = msg.leaderboard;
-          hostState.question_stats = msg.question_stats;
-          hostState.question.correct_index = msg.correct_index;
-          hostState.question.correct_answer = msg.correct_answer;
-          if (msg.explanation) hostState.question.explanation = msg.explanation;
+        if (hostState && hostState.question && typeof hostState.question === 'object') {
+          if (Array.isArray(msg.counts)) hostState.counts = msg.counts;
+          if (Array.isArray(msg.open_answers)) {
+            hostState.open_answers = msg.open_answers.filter((a) => a && typeof a === 'object');
+          }
+          if (Array.isArray(msg.leaderboard)) {
+            hostState.leaderboard = msg.leaderboard.filter((p) => p && typeof p === 'object');
+          }
+          if (msg.question_stats && typeof msg.question_stats === 'object' && !Array.isArray(msg.question_stats)) {
+            hostState.question_stats = msg.question_stats;
+          }
+          if (msg.correct_index == null || Number.isInteger(msg.correct_index)) {
+            hostState.question.correct_index = msg.correct_index;
+          }
+          if (msg.correct_answer == null || typeof msg.correct_answer === 'string') {
+            hostState.question.correct_answer = msg.correct_answer;
+          }
+          if (typeof msg.explanation === 'string' && msg.explanation) {
+            hostState.question.explanation = msg.explanation;
+          }
         }
         break;
     }
@@ -791,7 +861,7 @@
     if (msg.phase === 'QUESTION_ACTIVE') {
       const effectiveLang = msg.quiz_lang || i18n.getLang();
       const willAutoSpeak = voice && voice.isEnabled() && voice.isAutoRead();
-      if (willAutoSpeak) {
+      if (willAutoSpeak && msg.question && typeof msg.question === 'object') {
         audio.playQuestionCueShort();
         voice.speakQuestion(msg.question, msg.question_index, msg.total_questions, effectiveLang);
         if (msg.reading) {
@@ -827,7 +897,9 @@
 
   function sendCommand(payload) {
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch (_) {}
     }
   }
 
@@ -992,8 +1064,8 @@
     const savedQuickFocus = (() => {
       if (!quickEl || !quickEl.contains(document.activeElement)) return null;
       const el = document.activeElement;
-      if (el.hasAttribute('data-nav-action')) return `[data-nav-action="${el.getAttribute('data-nav-action')}"]`;
-      if (el.hasAttribute('data-phase')) return `[data-phase="${el.getAttribute('data-phase')}"]`;
+      if (el.hasAttribute('data-nav-action')) return { attr: 'data-nav-action', val: el.getAttribute('data-nav-action') };
+      if (el.hasAttribute('data-phase')) return { attr: 'data-phase', val: el.getAttribute('data-phase') };
       return null;
     })();
     if (quickEl) {
@@ -1022,7 +1094,8 @@
         });
       });
       if (savedQuickFocus) {
-        const restoreEl = quickEl.querySelector(savedQuickFocus);
+        const restoreEl = Array.from(quickEl.querySelectorAll(`[${savedQuickFocus.attr}]`))
+          .find((el) => el.getAttribute(savedQuickFocus.attr) === savedQuickFocus.val);
         if (restoreEl && !restoreEl.disabled && typeof restoreEl.focus === 'function') {
           restoreEl.focus();
         }
@@ -1031,7 +1104,7 @@
 
     const scoresEl = document.getElementById('host-nav-scores');
     if (scoresEl) {
-      const top3 = (s.players || []).slice(0, 3);
+      const top3 = (Array.isArray(s.players) ? s.players : []).filter((p) => p && typeof p === 'object').slice(0, 3);
       const chips = top3.length
         ? top3.map((p, i) => `<span class="nav-score-chip"><strong>#${i + 1}</strong> ${SQ.esc(p.name)} <em>${SQ.esc(t('pts', { n: p.score }))}</em></span>`).join('')
         : `<span class="muted small">${SQ.esc(t('no_scores_yet'))}</span>`;
@@ -1047,29 +1120,31 @@
       const savedListFocus = (() => {
         if (!listEl.contains(document.activeElement)) return null;
         const el = document.activeElement;
-        if (el.hasAttribute('data-goto-idx')) return `[data-goto-idx="${el.getAttribute('data-goto-idx')}"]`;
-        if (el.hasAttribute('data-reopen-idx')) return `[data-reopen-idx="${el.getAttribute('data-reopen-idx')}"]`;
+        if (el.hasAttribute('data-goto-idx')) return { attr: 'data-goto-idx', val: el.getAttribute('data-goto-idx') };
+        if (el.hasAttribute('data-reopen-idx')) return { attr: 'data-reopen-idx', val: el.getAttribute('data-reopen-idx') };
         return null;
       })();
-      const items = s.questions || [];
+      const items = (Array.isArray(s.questions) ? s.questions : [])
+        .filter((q) => q && typeof q === 'object' && normalizeIndex(q.index) >= 0);
       listEl.innerHTML = items.map((q) => {
         const isCurrent = s.phase !== 'LOBBY' && s.phase !== 'PODIUM' && q.index === s.question_index;
-        const st = q.status || 'unplayed';
+        const st = q.status === 'revealed' || q.status === 'active' ? q.status : 'unplayed';
         const statusLabel = st === 'revealed'
           ? `✓ ${t('nav_status_revealed')}`
           : (st === 'active' ? `● ${t('nav_status_active')}` : `○ ${t('nav_status_unplayed')}`);
         const typeKey = q.type === 'number' ? 'nav_type_number' : (q.type === 'text' ? 'nav_type_text' : 'nav_type_mcq');
         const practiceTag = q.practice ? `<span class="nav-q-practice">${SQ.esc(t('practice_pill_short'))}</span>` : '';
-        const ansBadge = q.answered_count > 0 ? `<span class="nav-q-ans">${SQ.esc(t('nav_answered_badge', { n: q.answered_count }))}</span>` : '';
+        const ansCount = Number(q.answered_count);
+        const ansBadge = Number.isFinite(ansCount) && ansCount > 0 ? `<span class="nav-q-ans">${SQ.esc(t('nav_answered_badge', { n: ansCount }))}</span>` : '';
         const reopenBtn = st === 'revealed'
           ? `<button type="button" class="nav-reopen-btn" data-reopen-idx="${q.index}" title="${SQ.esc(t('nav_reopen_btn'))}" aria-label="${SQ.esc(t('nav_reopen_btn'))} Q${q.index + 1}">↺</button>`
           : '';
         return `
-          <div class="nav-q-item status-${SQ.esc(st)} ${isCurrent ? 'current' : ''}">
+          <div class="nav-q-item status-${st} ${isCurrent ? 'current' : ''}">
             <button type="button" class="nav-q-main" data-goto-idx="${q.index}"${isCurrent ? ' aria-current="true"' : ''}>
               <div class="nav-q-top">
                 <span class="nav-q-num">Q${q.index + 1}</span>
-                <span class="nav-q-status status-${SQ.esc(st)}">${SQ.esc(statusLabel)}</span>
+                <span class="nav-q-status status-${st}">${SQ.esc(statusLabel)}</span>
                 ${practiceTag}
                 <span class="nav-q-type">${SQ.esc(t(typeKey))}</span>
                 ${ansBadge}
@@ -1092,7 +1167,8 @@
         });
       });
       if (savedListFocus) {
-        const restoreEl = listEl.querySelector(savedListFocus);
+        const restoreEl = Array.from(listEl.querySelectorAll(`[${savedListFocus.attr}]`))
+          .find((el) => el.getAttribute(savedListFocus.attr) === savedListFocus.val);
         if (restoreEl && !restoreEl.disabled && typeof restoreEl.focus === 'function') {
           restoreEl.focus();
         }
@@ -1374,7 +1450,8 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `sheetquiz-${code}-results.csv`;
+      const safeCode = String(code).replace(/[^A-Za-z0-9_-]/g, '');
+      a.download = `sheetquiz-${safeCode || 'room'}-results.csv`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -1385,11 +1462,12 @@
   }
 
   function lobbyBadgesHTML(players) {
-    if (!players || !players.length) {
+    const list = Array.isArray(players) ? players.filter((p) => p && typeof p === 'object') : [];
+    if (!list.length) {
       return `<p class="muted">${SQ.esc(t('waiting_players'))}</p>`;
     }
-    const canMerge = players.length > 1;
-    return players.map((p) => {
+    const canMerge = list.length > 1;
+    return list.map((p) => {
       const mergeBtn = canMerge && !p.connected
         ? `<button type="button" class="player-merge-btn" data-merge-id="${SQ.esc(p.id)}" data-merge-name="${SQ.esc(p.name)}" aria-label="${SQ.esc(t('host_merge_btn', { name: p.name }))}" title="${SQ.esc(t('host_merge_btn', { name: p.name }))}">⇄</button>`
         : '';
@@ -1468,6 +1546,7 @@
     const countEl = document.getElementById('host-players-count');
     const gridEl = document.getElementById('host-roster-grid');
     if (!countEl || !gridEl) return false;
+    const list = Array.isArray(players) ? players.filter((p) => p && typeof p === 'object') : [];
     const savedRosterFocus = (() => {
       if (!gridEl.contains(document.activeElement)) return null;
       const el = document.activeElement;
@@ -1475,8 +1554,8 @@
       if (el.hasAttribute('data-merge-id')) return { attr: 'data-merge-id', val: el.getAttribute('data-merge-id') };
       return null;
     })();
-    countEl.textContent = t('players_count', { count: players.length });
-    gridEl.innerHTML = lobbyBadgesHTML(players);
+    countEl.textContent = t('players_count', { count: list.length });
+    gridEl.innerHTML = lobbyBadgesHTML(list);
     wireLobbyRosterEvents();
     if (savedRosterFocus) {
       const target = Array.from(gridEl.querySelectorAll(`[${savedRosterFocus.attr}]`))
@@ -1506,8 +1585,10 @@
 
   function startHostTimer(s) {
     cancelAnimationFrame(timerRaf);
-    if (!s || s.phase !== 'QUESTION_ACTIVE' || !s.question) return;
-    const totalMs = Math.max(1000, (s.question.time_sec || 15) * 1000);
+    timerRaf = 0;
+    if (!s || s.phase !== 'QUESTION_ACTIVE' || !s.question || typeof s.question !== 'object') return;
+    const rawTimeSec = Number(s.question.time_sec);
+    const totalMs = Math.max(1000, (Number.isFinite(rawTimeSec) && rawTimeSec > 0 ? rawTimeSec : 15) * 1000);
     const fill = document.getElementById('host-timer-fill');
     const secEl = document.getElementById('host-timer-sec');
 
@@ -1552,7 +1633,12 @@
     let lastShownSec = -1;
     let lastUrgent = null;
     const tick = () => {
-      if (!fill && !secEl) return;
+      const fillAlive = Boolean(fill && fill.isConnected !== false);
+      const secAlive = Boolean(secEl && secEl.isConnected !== false);
+      if (!fillAlive && !secAlive) {
+        timerRaf = 0;
+        return;
+      }
       const serverNow = Date.now() + clockOffsetMs;
       const rem = Math.max(0, s.ends_at_unix_ms - serverNow);
       const ratio = Math.max(0, Math.min(1, rem / totalMs));
@@ -1581,6 +1667,8 @@
       }
       if (rem > 0) {
         timerRaf = requestAnimationFrame(tick);
+      } else {
+        timerRaf = 0;
       }
     };
     timerRaf = requestAnimationFrame(tick);
@@ -1628,34 +1716,35 @@
   }
 
   function questionStatsHTML(stats, totalConnected) {
-    if (!stats) return '';
+    if (!stats || typeof stats !== 'object') return '';
     const chips = [];
-    if (stats.answered_count != null) {
+    if (stats.answered_count != null && Number.isFinite(Number(stats.answered_count))) {
       chips.push(`<span class="pill">${SQ.esc(t('stats_answered', { answered: stats.answered_count, total: totalConnected || stats.answered_count }))}</span>`);
     }
-    if (stats.accuracy_pct != null) {
-      chips.push(`<span class="pill">${SQ.esc(t('stats_accuracy', { pct: Math.round(stats.accuracy_pct) }))}</span>`);
+    if (stats.accuracy_pct != null && Number.isFinite(Number(stats.accuracy_pct))) {
+      chips.push(`<span class="pill">${SQ.esc(t('stats_accuracy', { pct: Math.round(Number(stats.accuracy_pct)) }))}</span>`);
     }
-    if (stats.avg_response_ms > 0) {
-      chips.push(`<span class="pill">${SQ.esc(t('stats_avg_time', { sec: (stats.avg_response_ms / 1000).toFixed(1) }))}</span>`);
+    if (Number.isFinite(Number(stats.avg_response_ms)) && Number(stats.avg_response_ms) > 0) {
+      chips.push(`<span class="pill">${SQ.esc(t('stats_avg_time', { sec: (Number(stats.avg_response_ms) / 1000).toFixed(1) }))}</span>`);
     }
-    if (stats.fastest_correct && stats.fastest_correct.name) {
-      chips.push(`<span class="pill streak-pill">⚡ ${SQ.esc(t('stats_fastest', { name: stats.fastest_correct.name, sec: (stats.fastest_correct.response_ms / 1000).toFixed(1) }))}</span>`);
+    if (stats.fastest_correct && typeof stats.fastest_correct === 'object' && stats.fastest_correct.name && Number.isFinite(Number(stats.fastest_correct.response_ms))) {
+      chips.push(`<span class="pill streak-pill">⚡ ${SQ.esc(t('stats_fastest', { name: stats.fastest_correct.name, sec: (Number(stats.fastest_correct.response_ms) / 1000).toFixed(1) }))}</span>`);
     }
     return chips.length ? `<div class="stats-strip">${chips.join('')}</div>` : '';
   }
 
   function podiumStatsHTML(ps) {
-    if (!ps) return '';
+    if (!ps || typeof ps !== 'object') return '';
     const cards = [];
-    if (ps.total_questions_played > 0) {
-      cards.push(`<div class="podium-stat-card">${SQ.esc(t('podium_best_accuracy', { pct: Math.round(ps.avg_accuracy_pct || 0), n: ps.total_questions_played }))}</div>`);
+    if (Number.isFinite(Number(ps.total_questions_played)) && Number(ps.total_questions_played) > 0) {
+      const avgPct = Number.isFinite(Number(ps.avg_accuracy_pct)) ? Math.round(Number(ps.avg_accuracy_pct)) : 0;
+      cards.push(`<div class="podium-stat-card">${SQ.esc(t('podium_best_accuracy', { pct: avgPct, n: Number(ps.total_questions_played) }))}</div>`);
     }
-    if (ps.fastest_player && ps.fastest_player.name) {
-      cards.push(`<div class="podium-stat-card">⚡ ${SQ.esc(t('podium_fastest_avg', { name: ps.fastest_player.name, sec: (ps.fastest_player.avg_response_ms / 1000).toFixed(1) }))}</div>`);
+    if (ps.fastest_player && typeof ps.fastest_player === 'object' && ps.fastest_player.name && Number.isFinite(Number(ps.fastest_player.avg_response_ms))) {
+      cards.push(`<div class="podium-stat-card">⚡ ${SQ.esc(t('podium_fastest_avg', { name: ps.fastest_player.name, sec: (Number(ps.fastest_player.avg_response_ms) / 1000).toFixed(1) }))}</div>`);
     }
-    if (ps.longest_streak_player && ps.longest_streak_player.name && ps.longest_streak_player.streak > 1) {
-      cards.push(`<div class="podium-stat-card">🔥 ${SQ.esc(t('podium_longest_streak', { name: ps.longest_streak_player.name, n: ps.longest_streak_player.streak }))}</div>`);
+    if (ps.longest_streak_player && typeof ps.longest_streak_player === 'object' && ps.longest_streak_player.name && Number.isFinite(Number(ps.longest_streak_player.streak)) && Number(ps.longest_streak_player.streak) > 1) {
+      cards.push(`<div class="podium-stat-card">🔥 ${SQ.esc(t('podium_longest_streak', { name: ps.longest_streak_player.name, n: Number(ps.longest_streak_player.streak) }))}</div>`);
     }
     if (!cards.length) return '';
     return `
@@ -1668,6 +1757,7 @@
 
   function renderHost() {
     cancelAnimationFrame(timerRaf);
+    timerRaf = 0;
     if (!hostState) {
       hostView.innerHTML = `<div id="host-ws-banner-slot">${wsBannerHTML()}</div><div class="card"><h1 class="view-title">${SQ.esc(t('connecting'))}</h1></div>`;
       wireHostRetryBtn();
@@ -1684,7 +1774,7 @@
       </div>
     `;
     const lockBtnHTML = `<button type="button" class="btn btn-secondary btn-compact ${s.locked ? 'is-locked' : ''}" id="host-lock-btn" aria-pressed="${s.locked ? 'true' : 'false'}">${SQ.esc(t(s.locked ? 'host_unlock_btn' : 'host_lock_btn'))}</button>`;
-    const lockedPillHTML = `<span class="pill urgent ${s.locked ? '' : 'hidden'}" id="host-locked-pill">🔒 ${SQ.esc(t('host_locked_badge'))}</span>`;
+    const lockedPillHTML = `<span class="pill urgent ${s.locked ? '' : 'hidden'}" id="host-locked-pill" role="status" aria-live="polite" aria-atomic="true">🔒 ${SQ.esc(t('host_locked_badge'))}</span>`;
 
     if (s.phase === 'LOBBY') {
       const qrSrc = SQ.apiUrl(`api/rooms/${encodeURIComponent(s.room_code)}/qr`);
@@ -1730,7 +1820,7 @@
           </div>
         </div>
       `;
-    } else if (s.phase === 'QUESTION_ACTIVE' || s.phase === 'QUESTION_REVEAL') {
+    } else if ((s.phase === 'QUESTION_ACTIVE' || s.phase === 'QUESTION_REVEAL') && s.question && typeof s.question === 'object') {
       const q = s.question;
       const isReveal = s.phase === 'QUESTION_REVEAL';
       const isOpen = q.type === 'text' || q.type === 'number';
@@ -1746,14 +1836,14 @@
         ? `<span class="pill practice-pill">🎯 ${SQ.esc(t('practice_badge'))}</span>`
         : '';
       const readingBadge = !isReveal
-        ? `<span class="pill reading-pill ${s.reading ? '' : 'hidden'}" id="host-reading-pill" role="status" aria-live="polite">🔊 ${SQ.esc(t('reading_badge'))}</span>`
+        ? `<span class="pill reading-pill ${s.reading ? '' : 'hidden'}" id="host-reading-pill" role="status" aria-live="polite" aria-atomic="true">🔊 ${SQ.esc(t('reading_badge'))}</span>`
         : '';
       const multBadge = q.points_multiplier && q.points_multiplier !== 1
         ? `<span class="pill multiplier-pill">${SQ.esc(t('points_multiplier_badge', { mult: q.points_multiplier }))}</span>`
         : '';
       const pausedPill = isReveal
         ? ''
-        : `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="host-paused-pill" role="status" aria-live="polite">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
+        : `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="host-paused-pill" role="status" aria-live="polite" aria-atomic="true">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
 
       let bodyHTML = '';
       if (isOpen) {
@@ -1762,7 +1852,7 @@
           ? `<span class="pill">${SQ.esc(t('open_tolerance', { tol: q.tolerance }))}</span>`
           : '';
         if (isReveal) {
-          const answers = s.open_answers || [];
+          const answers = Array.isArray(s.open_answers) ? s.open_answers.filter((a) => a && typeof a === 'object') : [];
           const chips = answers.length
             ? answers.map((a) => `
                 <button type="button" class="open-answer-chip open-override-btn ${a.correct ? 'ok' : 'miss'}" data-override-player="${SQ.esc(a.player_id)}" data-override-next="${a.correct ? '0' : '1'}" aria-pressed="${a.correct ? 'true' : 'false'}" aria-label="${SQ.esc(t(a.correct ? 'host_override_mark_miss' : 'host_override_mark_ok', { name: a.player_name }))}">
@@ -1792,13 +1882,13 @@
           `;
         }
       } else {
-        const opts = q.options || [];
+        const opts = Array.isArray(q.options) ? q.options : [];
         const totalOpts = opts.length;
-        const counts = s.counts || [];
+        const counts = Array.isArray(s.counts) ? s.counts : [];
         const tiles = opts.map((opt, idx) => {
           const isWinner = isReveal && q.correct_index === idx;
           const cls = isReveal ? (isWinner ? 'winner' : 'dimmed') : '';
-          const countBadge = isReveal ? `<span class="opt-count">${counts[idx] || 0}</span>` : '';
+          const countBadge = isReveal ? `<span class="opt-count">${SQ.esc(counts[idx] || 0)}</span>` : '';
           return `
             <div class="opt-tile opt-${idx} ${cls}">
               <span class="opt-letter">${SQ.optionLetter(idx)}</span>
@@ -1863,17 +1953,21 @@
 
       startHostTimer(s);
     } else if (s.phase === 'LEADERBOARD') {
-      const top5 = (s.leaderboard || []).slice(0, 5);
+      const top5 = (Array.isArray(s.leaderboard) ? s.leaderboard : []).filter((p) => p && typeof p === 'object').slice(0, 5);
       const isLast = s.completed_count >= s.total_questions;
       const rows = top5.length
-        ? top5.map((p, idx) => `
+        ? top5.map((p, idx) => {
+            const delta = Number(p.last_delta);
+            const deltaHTML = Number.isFinite(delta) && delta > 0 ? `<span class="lb-delta">+${SQ.esc(delta)}</span>` : '';
+            return `
             <div class="lb-row">
               <span class="lb-rank">#${idx + 1}</span>
               <span>${SQ.esc(p.name)}</span>
-              ${p.last_delta > 0 ? `<span class="lb-delta">+${p.last_delta}</span>` : ''}
+              ${deltaHTML}
               <span class="lb-score">${SQ.esc(t('pts', { n: p.score }))}</span>
             </div>
-          `).join('')
+          `;
+          }).join('')
         : `<p class="muted">${SQ.esc(t('no_scores_yet'))}</p>`;
 
       hostView.innerHTML = `
@@ -1896,7 +1990,7 @@
         </div>
       `;
     } else if (s.phase === 'PODIUM') {
-      const lb = s.leaderboard || [];
+      const lb = (Array.isArray(s.leaderboard) ? s.leaderboard : []).filter((p) => p && typeof p === 'object');
       const medals = [t('medal_1'), t('medal_2'), t('medal_3')];
       const top3 = lb.slice(0, 3).map((p, idx) => `
         <div class="podium-card place-${idx + 1}">
@@ -1940,6 +2034,8 @@
           <div class="lb-list" role="region" aria-label="${SQ.esc(t('full_standings'))}">${rest}</div>
         </div>
       `;
+    } else {
+      hostView.innerHTML = `<div id="host-ws-banner-slot">${banner}</div><div class="card"><h1 class="view-title">${SQ.esc(t('connecting'))}</h1></div>`;
     }
 
     wireHostRetryBtn();
@@ -2049,11 +2145,16 @@
         clearTimeout(reconnectTimer);
         clearReadingTimers();
         cancelAnimationFrame(timerRaf);
+        reconnectTimer = 0;
+        timerRaf = 0;
         if (voice) voice.disconnect();
         document.body.classList.remove('host-nav-docked');
         SQ.clearSession();
         roomCode = '';
-        if (ws) ws.close();
+        if (ws) {
+          try { ws.close(); } catch (_) {}
+          ws = null;
+        }
         window.location.href = SQ.apiUrl(isHostRoute ? 'host' : '');
       });
     }
