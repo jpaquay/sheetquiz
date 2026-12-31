@@ -264,8 +264,14 @@ func loadFromURLWithOAuthClient(ctx context.Context, rawURL, accessToken, apiBas
 	if err := checkMatrixBounds(body.ValueRanges[1].Values, maxQuestionsCSVRows, maxCSVColumns); err != nil {
 		return nil, fmt.Errorf("parse Questions CSV: %w", err)
 	}
-	metaRows := anyMatrixToStrings(body.ValueRanges[0].Values)
-	qRows := anyMatrixToStrings(body.ValueRanges[1].Values)
+	metaRows, err := anyMatrixToStringsBounded(body.ValueRanges[0].Values, maxCSVRowBytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse Meta CSV: %w", err)
+	}
+	qRows, err := anyMatrixToStringsBounded(body.ValueRanges[1].Values, maxCSVRowBytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse Questions CSV: %w", err)
+	}
 	return ParseRows(sheetID, metaRows, qRows)
 }
 
@@ -404,8 +410,14 @@ func resolveOAuthTabsAndFetch(ctx context.Context, client *http.Client, apiBaseU
 		if err := checkMatrixBounds(body.ValueRanges[1].Values, maxQuestionsCSVRows, maxCSVColumns); err != nil {
 			return nil, fmt.Errorf("parse Questions CSV: %w", err)
 		}
-		metaRows = anyMatrixToStrings(body.ValueRanges[0].Values)
-		qRows = anyMatrixToStrings(body.ValueRanges[1].Values)
+		metaRows, err = anyMatrixToStringsBounded(body.ValueRanges[0].Values, maxCSVRowBytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse Meta CSV: %w", err)
+		}
+		qRows, err = anyMatrixToStringsBounded(body.ValueRanges[1].Values, maxCSVRowBytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse Questions CSV: %w", err)
+		}
 	} else {
 		if len(body.ValueRanges) < 1 {
 			return nil, errors.New("Google Sheets API response missing Questions range")
@@ -417,7 +429,10 @@ func resolveOAuthTabsAndFetch(ctx context.Context, client *http.Client, apiBaseU
 		if title != "" {
 			metaRows = [][]string{{"title"}, {title}}
 		}
-		qRows = anyMatrixToStrings(body.ValueRanges[0].Values)
+		qRows, err = anyMatrixToStringsBounded(body.ValueRanges[0].Values, maxCSVRowBytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse Questions CSV: %w", err)
+		}
 	}
 	return ParseRows(sheetID, metaRows, qRows)
 }
@@ -437,26 +452,40 @@ func checkMatrixBounds[T any](in [][]T, maxRows, maxCols int) error {
 }
 
 func anyMatrixToStrings(in [][]any) [][]string {
+	out, _ := anyMatrixToStringsBounded(in, 0)
+	return out
+}
+
+func anyMatrixToStringsBounded(in [][]any, maxRowBytes int) ([][]string, error) {
 	out := make([][]string, len(in))
 	for i, row := range in {
 		srow := make([]string, len(row))
+		rowBytes := 0
 		for j, cell := range row {
+			var s string
 			switch v := cell.(type) {
 			case nil:
-				srow[j] = ""
+				s = ""
 			case string:
-				srow[j] = v
+				s = v
 			case float64:
-				srow[j] = strconv.FormatFloat(v, 'f', -1, 64)
+				s = strconv.FormatFloat(v, 'f', -1, 64)
 			case bool:
-				srow[j] = strconv.FormatBool(v)
+				s = strconv.FormatBool(v)
 			default:
-				srow[j] = fmt.Sprint(v)
+				s = fmt.Sprint(v)
 			}
+			if maxRowBytes > 0 {
+				rowBytes += len(s)
+				if rowBytes > maxRowBytes {
+					return nil, ErrCSVRowTooLarge
+				}
+			}
+			srow[j] = s
 		}
 		out[i] = srow
 	}
-	return out
+	return out, nil
 }
 
 func isValidBearerToken(tok string) bool {
@@ -1330,6 +1359,9 @@ func safeDialWithDeps(
 	}
 	if isBlockedHostname(host) {
 		return nil, fmt.Errorf("blocked destination host %q", host)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	ips, err := lookup(ctx, host)
 	if err != nil {

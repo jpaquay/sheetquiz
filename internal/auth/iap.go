@@ -104,13 +104,13 @@ type IAPVerifier struct {
 
 // NewIAPVerifier constructs an IAPVerifier with a 1-hour JWK cache and 60s refresh cooldown.
 func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
-	if cfg.JWKURL == "" {
+	if strings.TrimSpace(cfg.JWKURL) == "" {
 		cfg.JWKURL = DefaultIAPJWKURL
 	}
 	if len(cfg.AdminEmails) > 0 {
 		adminCopy := make(map[string]struct{}, len(cfg.AdminEmails))
 		for raw := range cfg.AdminEmails {
-			if email := strings.ToLower(strings.TrimSpace(raw)); email != "" {
+			if email := strings.ToLower(strings.TrimSpace(raw)); email != "" && !hasUnsafeHeaderRune(email) && !strings.ContainsAny(email, " \t\r\n") {
 				adminCopy[email] = struct{}{}
 			}
 		}
@@ -141,7 +141,7 @@ func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 // SignProxyAssertion signs an HMAC-SHA256 attestation binding now's Unix timestamp and the SHA-256 of iapJWT.
 // Format: "<unix_ts>.<hex_hmac_sha256(key=proxySubkey(secret), msg=ts+\n+sha256hex(iapJWT))>".
 func SignProxyAssertion(secret []byte, iapJWT string, now time.Time) string {
-	if len(secret) == 0 || len(iapJWT) > maxIAPTokenLen || strings.TrimSpace(iapJWT) == "" || strings.ContainsAny(iapJWT, " \t\r\n") {
+	if len(secret) == 0 || len(iapJWT) > maxIAPTokenLen || strings.TrimSpace(iapJWT) == "" || strings.ContainsAny(iapJWT, " \t\r\n") || hasUnsafeHeaderRune(iapJWT) {
 		return ""
 	}
 	unixNow := now.UTC().Unix()
@@ -182,6 +182,9 @@ func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now 
 		return false
 	}
 	unixNow := now.UTC().Unix()
+	if unixNow <= 0 {
+		return false
+	}
 	if ts > unixNow {
 		if ts-unixNow > proxyAuthMaxSkewSec {
 			return false
@@ -446,6 +449,9 @@ func (v *IAPVerifier) getKey(ctx context.Context, kid string) (*ecdsa.PublicKey,
 // refreshKeys coalesces concurrent JWK fetches via singleflight and enforces a 60s cooldown
 // so repeated unknown-kid requests cannot trigger outbound JWK fetch storms.
 func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	v.refreshMu.Lock()
 	if call := v.inFlight; call != nil {
 		v.refreshMu.Unlock()
