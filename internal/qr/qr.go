@@ -97,7 +97,8 @@ func sanitizePublicBaseURL(raw string) string {
 			}
 		}
 		lowerRaw := strings.ToLower(clean)
-		if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "\\") ||
+		if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "/./") || strings.HasSuffix(u.Path, "/.") ||
+			strings.Contains(u.Path, "\\") ||
 			strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%2f") ||
 			strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%00") ||
 			strings.Contains(lowerRaw, "%0a") || strings.Contains(lowerRaw, "%0d") ||
@@ -262,6 +263,11 @@ func (c *pngLRUCache) evictLocked() {
 func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 	cache := newPNGLRUCache(maxQRCacheEntries)
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		if hub == nil {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
@@ -300,6 +306,9 @@ func Handler(hub *game.Hub, publicBaseURL string) http.HandlerFunc {
 
 		pngBytes, ok := cache.get(joinURL)
 		if !ok {
+			if r.Context().Err() != nil {
+				return
+			}
 			var err error
 			pngBytes, err = qrcode.Encode(joinURL, qrcode.Medium, 320)
 			if err != nil || len(pngBytes) == 0 {
