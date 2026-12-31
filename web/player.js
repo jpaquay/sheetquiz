@@ -46,10 +46,24 @@
   let reconnectDelay = 500;
   let timerRaf = 0;
   let openFocusTimer = 0;
+  let openScrollTimer = 0;
   let clockOffsetMs = 0;
   let localLockedRound = -1;
   let localLockedChoice = -1;
   let localLockedText = '';
+
+  function normalizeIndex(val) {
+    return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? val : -1;
+  }
+
+  function clearPlayerTimers() {
+    cancelAnimationFrame(timerRaf);
+    timerRaf = 0;
+    clearTimeout(openFocusTimer);
+    openFocusTimer = 0;
+    clearTimeout(openScrollTimer);
+    openScrollTimer = 0;
+  }
 
   codeInput.addEventListener('input', () => {
     codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -59,13 +73,15 @@
     try {
       const resp = await fetch(SQ.apiUrl(`api/rooms/${encodeURIComponent(code)}`));
       if (!resp.ok) return;
-      previewInfo = await resp.json();
+      const data = await resp.json().catch(() => null);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+      previewInfo = data;
       renderPreview();
     } catch (_) {}
   }
 
   function renderPreview() {
-    if (!previewInfo) return;
+    if (!previewInfo || !roomPreview || typeof previewInfo !== 'object') return;
     roomPreview.innerHTML = t('joining_preview', {
       title: SQ.esc(previewInfo.quiz_title),
       count: SQ.esc(previewInfo.question_count),
@@ -102,7 +118,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name }),
       });
-      const data = await resp.json().catch(() => ({}));
+      const rawData = await resp.json().catch(() => null);
+      const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
       if (!resp.ok) {
         setPlayerError(data.error || t('err_join_room'), resp.status === 404, resp.status === 400);
         return;
@@ -137,16 +154,32 @@
 
   function connectWS() {
     clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
     if (!roomCode) return;
     if (ws) {
       try { ws.close(); } catch (_) {}
+      ws = null;
     }
     wsConnState = 'connecting';
     let didOpen = false;
-    const socket = new WebSocket(SQ.wsUrl(roomCode, wsUseTokenFallback ? playerToken : '', 'player'));
+    let socket;
+    try {
+      socket = new WebSocket(SQ.wsUrl(roomCode, wsUseTokenFallback ? playerToken : '', 'player'));
+    } catch (_) {
+      wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
+      if (playerState) syncPlayerConnUI();
+      const { waitMs, nextDelay } = SQ.reconnectDelayWithJitter(reconnectDelay, 10000);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = 0;
+        connectWS();
+      }, waitMs);
+      reconnectDelay = nextDelay;
+      return;
+    }
     ws = socket;
 
     socket.addEventListener('open', () => {
+      if (ws !== socket) return;
       didOpen = true;
       reconnectDelay = 500;
       wsConnState = 'connected';
@@ -154,6 +187,8 @@
     });
 
     socket.addEventListener('message', (ev) => {
+      if (ws !== socket || isKicked) return;
+      if (!ev || typeof ev.data !== 'string') return;
       let msg;
       try {
         msg = JSON.parse(ev.data);
@@ -161,22 +196,28 @@
         return;
       }
       if (!msg || typeof msg !== 'object') return;
+      if (Array.isArray(msg)) return;
       if (msg.type === 'KICKED') {
         isKicked = true;
-        cancelAnimationFrame(timerRaf);
-        clearTimeout(openFocusTimer);
+        clearPlayerTimers();
         clearTimeout(reconnectTimer);
+        reconnectTimer = 0;
         SQ.clearSession(roomCode);
         roomCode = '';
         wsConnState = 'offline';
+        ws = null;
         try { socket.close(); } catch (_) {}
         SQ.announce(t('kicked_title'));
         renderPlayer({ focusHeading: true });
         return;
       }
       if (msg.type === 'STATE_SYNC') {
+        if (typeof msg.phase !== 'string') return;
         wsConnState = 'connected';
-        clockOffsetMs = (msg.server_now_unix_ms || Date.now()) - Date.now();
+        const serverNow = typeof msg.server_now_unix_ms === 'number' && Number.isFinite(msg.server_now_unix_ms)
+          ? msg.server_now_unix_ms
+          : Date.now();
+        clockOffsetMs = serverNow - Date.now();
         const prevState = playerState;
         const prevPhase = lastPhase;
         const prevQIdx = lastQuestionIdx;
@@ -184,35 +225,46 @@
           prevState && prevState.phase === 'QUESTION_ACTIVE' &&
           (localLockedRound === prevState.question_index || (prevState.self && prevState.self.has_answered))
         );
-        playerState = msg;
-        if (msg.self) {
-          playerName = msg.self.name;
-          if (msg.self.has_answered) {
-            localLockedRound = msg.question_index;
-            localLockedChoice = msg.self.last_choice;
-            localLockedText = msg.self.last_text || '';
-          } else if (localLockedRound === msg.question_index) {
+        const safeSelf = msg.self && typeof msg.self === 'object' && !Array.isArray(msg.self) ? msg.self : null;
+        const safeQIdx = normalizeIndex(msg.question_index);
+        const qIdx = safeQIdx >= 0 ? safeQIdx : 0;
+        const safeQuestion = msg.question && typeof msg.question === 'object' && !Array.isArray(msg.question) ? msg.question : null;
+        const normalized = {
+          ...msg,
+          question_index: qIdx,
+          question: safeQuestion,
+          self: safeSelf,
+          leaderboard: Array.isArray(msg.leaderboard) ? msg.leaderboard : [],
+        };
+        playerState = normalized;
+        if (safeSelf) {
+          if (typeof safeSelf.name === 'string') playerName = safeSelf.name;
+          if (safeSelf.has_answered) {
+            localLockedRound = qIdx;
+            localLockedChoice = normalizeIndex(safeSelf.last_choice);
+            localLockedText = typeof safeSelf.last_text === 'string' ? safeSelf.last_text : '';
+          } else if (localLockedRound === qIdx) {
             // Host reopened the current question: unlock input cleanly.
             localLockedRound = -1;
             localLockedChoice = -1;
             localLockedText = '';
           }
         }
-        const phaseChanged = msg.phase !== prevPhase || msg.question_index !== prevQIdx;
+        const phaseChanged = normalized.phase !== prevPhase || normalized.question_index !== prevQIdx;
         if (phaseChanged) {
-          lastPhase = msg.phase;
-          lastQuestionIdx = msg.question_index;
-          if (msg.phase === 'QUESTION_REVEAL' && msg.self) {
-            audio.playReveal(msg.self.last_delta > 0);
+          lastPhase = normalized.phase;
+          lastQuestionIdx = normalized.question_index;
+          if (normalized.phase === 'QUESTION_REVEAL' && safeSelf) {
+            audio.playReveal(safeSelf.last_delta > 0);
           }
-          announcePlayerPhase(msg);
+          announcePlayerPhase(normalized);
         }
 
         const nextLocked = Boolean(
-          msg.phase === 'QUESTION_ACTIVE' &&
-          (localLockedRound === msg.question_index || (msg.self && msg.self.has_answered))
+          normalized.phase === 'QUESTION_ACTIVE' &&
+          (localLockedRound === normalized.question_index || (safeSelf && safeSelf.has_answered))
         );
-        if (!phaseChanged && msg.phase === 'QUESTION_ACTIVE' && prevLocked === nextLocked && patchActivePlayerDOM(msg)) {
+        if (!phaseChanged && normalized.phase === 'QUESTION_ACTIVE' && prevLocked === nextLocked && patchActivePlayerDOM(normalized)) {
           return;
         }
         renderPlayer({ focusHeading: phaseChanged });
@@ -228,15 +280,19 @@
             already_answered: 'answer_rejected_duplicate',
             empty_answer: 'answer_rejected_empty',
           };
-          const msgText = t(reasonMap[msg.reason] || 'answer_rejected');
+          const reasonKey = typeof msg.reason === 'string' && Object.prototype.hasOwnProperty.call(reasonMap, msg.reason)
+            ? reasonMap[msg.reason]
+            : 'answer_rejected';
+          const msgText = t(reasonKey);
           SQ.toast(msgText, true);
           try { if (navigator.vibrate) navigator.vibrate([40, 30, 40]); } catch (_) {}
           renderPlayer();
           return;
         }
-        localLockedRound = msg.question_index;
-        localLockedChoice = msg.choice;
-        localLockedText = msg.text || '';
+        const ackIdx = normalizeIndex(msg.question_index);
+        localLockedRound = ackIdx >= 0 ? ackIdx : (playerState ? playerState.question_index : -1);
+        localLockedChoice = normalizeIndex(msg.choice);
+        localLockedText = typeof msg.text === 'string' ? msg.text : '';
         SQ.announce(t('announce_answered'));
         try { if (navigator.vibrate) navigator.vibrate(20); } catch (_) {}
         renderPlayer({ focusHeading: true });
@@ -250,8 +306,15 @@
         clearTimeout(openFocusTimer);
         clearTimeout(reconnectTimer);
         SQ.clearSession(roomCode);
+        timerRaf = 0;
+        openFocusTimer = 0;
+        clearTimeout(openScrollTimer);
+        openScrollTimer = 0;
+        reconnectTimer = 0;
+        ws = null;
         wsConnState = 'offline';
         roomCode = '';
+        SQ.announce(t('ws_offline'));
         if (playerState) syncPlayerConnUI();
         return;
       }
@@ -263,7 +326,10 @@
       wsConnState = navigator.onLine === false ? 'offline' : 'reconnecting';
       if (playerState) syncPlayerConnUI();
       const { waitMs, nextDelay } = SQ.reconnectDelayWithJitter(reconnectDelay, 10000);
-      reconnectTimer = setTimeout(connectWS, waitMs);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = 0;
+        connectWS();
+      }, waitMs);
       reconnectDelay = nextDelay;
     });
   }
@@ -288,23 +354,29 @@
   }
 
   function submitChoice(qIdx, choiceIdx) {
+    if (!Number.isInteger(choiceIdx) || choiceIdx < 0) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
+      SQ.toast(t('ws_send_wait'), true);
+      return;
+    }
+    try {
+      ws.send(JSON.stringify({
+        type: 'PLAYER_ANSWER',
+        question_index: qIdx,
+        choice: choiceIdx,
+      }));
+    } catch (_) {
       SQ.toast(t('ws_send_wait'), true);
       return;
     }
     audio.playTap();
     localLockedRound = qIdx;
     localLockedChoice = choiceIdx;
-    ws.send(JSON.stringify({
-      type: 'PLAYER_ANSWER',
-      question_index: qIdx,
-      choice: choiceIdx,
-    }));
     renderPlayer({ focusHeading: true });
   }
 
   function submitText(qIdx, textVal, inputEl = null) {
-    const clean = textVal.trim();
+    const clean = String(textVal || '').trim();
     if (!clean) {
       if (inputEl) {
         inputEl.setAttribute('aria-invalid', 'true');
@@ -318,37 +390,44 @@
       SQ.toast(t('ws_send_wait'), true);
       return;
     }
+    try {
+      ws.send(JSON.stringify({
+        type: 'PLAYER_ANSWER',
+        question_index: qIdx,
+        text: clean,
+      }));
+    } catch (_) {
+      SQ.toast(t('ws_send_wait'), true);
+      return;
+    }
     if (inputEl) inputEl.removeAttribute('aria-invalid');
     audio.playTap();
     localLockedRound = qIdx;
     localLockedChoice = -1;
     localLockedText = clean;
-    ws.send(JSON.stringify({
-      type: 'PLAYER_ANSWER',
-      question_index: qIdx,
-      text: clean,
-    }));
     renderPlayer({ focusHeading: true });
   }
 
   function formatChoiceLabel(q, choiceIdx) {
-    if (choiceIdx == null || choiceIdx < 0) return '';
-    const letter = SQ.optionLetter(choiceIdx);
-    const opt = q && q.options && q.options[choiceIdx];
+    const idx = normalizeIndex(choiceIdx);
+    if (idx < 0) return '';
+    const letter = SQ.optionLetter(idx);
+    const opt = q && Array.isArray(q.options) ? q.options[idx] : undefined;
     return opt ? `${letter} — ${opt}` : letter;
   }
 
   function correctAnswerText(q) {
-    if (!q) return '';
-    if (q.correct_answer) return q.correct_answer;
-    if (q.correct_index != null && q.options && q.options[q.correct_index] != null) {
-      return `${SQ.optionLetter(q.correct_index)} — ${q.options[q.correct_index]}`;
+    if (!q || typeof q !== 'object') return '';
+    if (q.correct_answer) return String(q.correct_answer);
+    const cIdx = normalizeIndex(q.correct_index);
+    if (cIdx >= 0 && Array.isArray(q.options) && q.options[cIdx] != null) {
+      return `${SQ.optionLetter(cIdx)} — ${q.options[cIdx]}`;
     }
     return '';
   }
 
   function miniLeaderboardHTML(lb) {
-    const top3 = (lb || []).slice(0, 3);
+    const top3 = Array.isArray(lb) ? lb.filter((p) => p && typeof p === 'object').slice(0, 3) : [];
     if (!top3.length) return '';
     const rows = top3.map((p, idx) => `
       <div class="lb-row">
@@ -423,8 +502,10 @@
 
   function startPlayerTimer(s) {
     cancelAnimationFrame(timerRaf);
-    if (!s || s.phase !== 'QUESTION_ACTIVE' || !s.question) return;
-    const totalMs = Math.max(1000, (s.question.time_sec || 15) * 1000);
+    timerRaf = 0;
+    if (!s || s.phase !== 'QUESTION_ACTIVE' || !s.question || typeof s.question !== 'object') return;
+    const rawTimeSec = Number(s.question.time_sec);
+    const totalMs = Math.max(1000, (Number.isFinite(rawTimeSec) && rawTimeSec > 0 ? rawTimeSec : 15) * 1000);
     const fill = document.getElementById('player-timer-fill');
     const secEl = document.getElementById('player-timer-sec');
 
@@ -468,7 +549,12 @@
     let lastUrgent = null;
     let announcedFiveSec = false;
     const tick = () => {
-      if (!fill && !secEl) return;
+      const fillAlive = Boolean(fill && fill.isConnected !== false);
+      const secAlive = Boolean(secEl && secEl.isConnected !== false);
+      if (!fillAlive && !secAlive) {
+        timerRaf = 0;
+        return;
+      }
       const serverNow = Date.now() + clockOffsetMs;
       const rem = Math.max(0, s.ends_at_unix_ms - serverNow);
       const ratio = Math.max(0, Math.min(1, rem / totalMs));
@@ -494,6 +580,8 @@
       lastUrgent = isUrgent;
       if (rem > 0) {
         timerRaf = requestAnimationFrame(tick);
+      } else {
+        timerRaf = 0;
       }
     };
     timerRaf = requestAnimationFrame(tick);
@@ -525,8 +613,7 @@
   }
 
   function renderPlayer(opts = {}) {
-    cancelAnimationFrame(timerRaf);
-    clearTimeout(openFocusTimer);
+    clearPlayerTimers();
     const shouldFocusHeading = Boolean(opts && opts.focusHeading);
     const banner = wsBannerHTML();
     if (isKicked) {
@@ -577,7 +664,7 @@
           <p class="muted">${SQ.esc(t('wait_host_start'))}</p>
         </div>
       `;
-    } else if (s.phase === 'QUESTION_ACTIVE') {
+    } else if (s.phase === 'QUESTION_ACTIVE' && s.question && typeof s.question === 'object') {
       const q = s.question;
       const isOpen = q.type === 'text' || q.type === 'number';
       const locked = localLockedRound === s.question_index || self.has_answered;
@@ -592,13 +679,13 @@
       const multBadge = q.points_multiplier && q.points_multiplier !== 1
         ? `<span class="pill multiplier-pill">${SQ.esc(t('points_multiplier_badge', { mult: q.points_multiplier }))}</span>`
         : '';
-      const pausedPill = `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="player-paused-pill" role="status" aria-live="polite">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
-      const readingBanner = `<div class="player-reading-banner ${s.reading ? '' : 'hidden'}" id="player-reading-banner" role="status" aria-live="polite">🔊 ${SQ.esc(t('player_reading_banner'))}</div>`;
+      const pausedPill = `<span class="pill urgent paused-pill ${s.paused ? '' : 'hidden'}" id="player-paused-pill" role="status" aria-live="polite" aria-atomic="true">⏸ ${SQ.esc(t('host_paused_badge'))}</span>`;
+      const readingBanner = `<div class="player-reading-banner ${s.reading ? '' : 'hidden'}" id="player-reading-banner" role="status" aria-live="polite" aria-atomic="true">🔊 ${SQ.esc(t('player_reading_banner'))}</div>`;
       const inputDisabled = Boolean(s.paused || s.reading);
       const timerHeader = `
         <div class="host-header">
           <div class="host-header-actions">
-            <span class="pill">Q${s.question_index + 1} / ${s.total_questions}</span>
+            <span class="pill">Q${SQ.esc((normalizeIndex(s.question_index) >= 0 ? s.question_index : 0) + 1)} / ${SQ.esc(s.total_questions || 0)}</span>
             ${practicePill}
             ${multBadge}
             ${pausedPill}
@@ -613,7 +700,7 @@
       `;
 
       if (locked) {
-        const chosenIdx = localLockedChoice >= 0 ? localLockedChoice : self.last_choice;
+        const chosenIdx = localLockedChoice >= 0 ? localLockedChoice : normalizeIndex(self.last_choice);
         const displayLocked = isOpen
           ? (localLockedText || self.last_text || '')
           : formatChoiceLabel(q, chosenIdx);
@@ -661,7 +748,7 @@
           </div>
         `;
       } else {
-        const buttons = (q.options || []).map((opt, idx) => `
+        const buttons = (Array.isArray(q.options) ? q.options : []).map((opt, idx) => `
           <button type="button" class="pad-btn opt-${idx}" data-choice="${idx}" aria-label="${SQ.esc(SQ.optionLetter(idx))}: ${SQ.esc(opt)}" ${inputDisabled ? 'disabled' : ''}>
             <span class="pad-badge" aria-hidden="true">${SQ.shapeSVG(idx)}<span>${SQ.optionLetter(idx)}</span></span>
             <span class="pad-text">${SQ.esc(opt)}</span>
@@ -708,7 +795,7 @@
 
       const scoreFooter = isPractice
         ? `<p class="muted player-practice-note">${SQ.esc(t('practice_no_points'))}</p>`
-        : `<p class="player-reveal-score" aria-live="polite" aria-atomic="true">${SQ.esc(t('total_score'))} <strong>${SQ.esc(t('pts', { n: self.score }))}</strong>${self.rank ? ` &middot; ${SQ.esc(t('rank_hash', { rank: self.rank }))}` : ''} ${rankDeltaBadgeHTML(self.rank_delta)}</p>`;
+        : `<p class="player-reveal-score" aria-live="polite" aria-atomic="true" role="status">${SQ.esc(t('total_score'))} <strong>${SQ.esc(t('pts', { n: self.score }))}</strong>${self.rank ? ` &middot; ${SQ.esc(t('rank_hash', { rank: self.rank }))}` : ''} ${rankDeltaBadgeHTML(self.rank_delta)}</p>`;
 
       body = `
         <div class="status-banner ${cls}">
@@ -724,7 +811,7 @@
         <div class="status-banner">
           <div class="card-badge">${SQ.esc(t('standings'))}</div>
           <h1 class="view-title" tabindex="-1">${SQ.esc(t('rank_hash', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
-          <p class="player-standing-pts" aria-live="polite" aria-atomic="true"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
+          <p class="player-standing-pts" aria-live="polite" aria-atomic="true" role="status"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
           <p class="muted">${SQ.esc(t('next_q_soon'))}</p>
           ${miniLeaderboardHTML(s.leaderboard)}
         </div>
@@ -734,11 +821,17 @@
         <div class="status-banner good">
           <div class="card-badge accent">🏆 ${SQ.esc(t('game_complete'))}</div>
           <h1 class="view-title" tabindex="-1">${SQ.esc(t('final_rank', { rank: self.rank || '-' }))} ${rankDeltaBadgeHTML(self.rank_delta)}</h1>
-          <p class="player-standing-pts" aria-live="polite" aria-atomic="true"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
+          <p class="player-standing-pts" aria-live="polite" aria-atomic="true" role="status"><strong>${SQ.esc(t('pts', { n: self.score }))}</strong></p>
           ${miniLeaderboardHTML(s.leaderboard)}
           <div class="player-leave-wrap">
             <button type="button" class="btn btn-secondary" id="player-leave-btn">${SQ.esc(t('join_another'))}</button>
           </div>
+        </div>
+      `;
+    } else {
+      body = `
+        <div class="status-banner">
+          <h1 class="view-title" tabindex="-1">${SQ.esc(t('connecting'))}</h1>
         </div>
       `;
     }
@@ -769,12 +862,16 @@
         }
       });
       openInput.addEventListener('focus', () => {
-        setTimeout(() => {
+        clearTimeout(openScrollTimer);
+        openScrollTimer = setTimeout(() => {
+          openScrollTimer = 0;
+          if (!openInput.isConnected) return;
           try { openInput.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) {}
         }, 180);
       });
       if (!openInput.disabled && !document.querySelector('dialog[open]')) {
         openFocusTimer = setTimeout(() => {
+          openFocusTimer = 0;
           if (!openInput.isConnected || openInput.disabled || document.querySelector('dialog[open]')) return;
           try { openInput.focus({ preventScroll: true }); } catch (_) { openInput.focus(); }
         }, 50);
@@ -798,9 +895,15 @@
     const leaveBtn = document.getElementById('player-leave-btn');
     if (leaveBtn) {
       leaveBtn.addEventListener('click', () => {
+        clearPlayerTimers();
+        clearTimeout(reconnectTimer);
+        reconnectTimer = 0;
         SQ.clearSession(roomCode);
         roomCode = '';
-        if (ws) ws.close();
+        if (ws) {
+          try { ws.close(); } catch (_) {}
+          ws = null;
+        }
         window.location.href = './';
       });
     }
@@ -845,7 +948,7 @@
         const nextInput = document.getElementById('player-open-input');
         if (nextInput) {
           nextInput.value = savedDraft;
-          if (hadFocus) nextInput.focus();
+          if (hadFocus && typeof nextInput.focus === 'function') nextInput.focus();
         }
       }
     }
@@ -871,8 +974,8 @@
       try {
         const resp = await fetch(SQ.apiUrl(`api/rooms/${encodeURIComponent(urlRoom)}/session`), { cache: 'no-store' });
         if (resp.ok) {
-          const data = await resp.json();
-          if (data && data.active && data.player_token) {
+          const data = await resp.json().catch(() => null);
+          if (data && typeof data === 'object' && !Array.isArray(data) && data.active && data.player_token) {
             SQ.toast(t('reclaimed_welcome', { name: data.name }));
             startPlayerMode(data.room_code, data.player_token, data.name);
             return;
@@ -882,7 +985,9 @@
       codeInput.value = urlRoom;
       SQ.setVisible(hostCard, false);
       previewRoom(urlRoom);
-      setTimeout(() => nameInput.focus(), 50);
+      setTimeout(() => {
+        if (nameInput && nameInput.isConnected !== false) nameInput.focus();
+      }, 50);
       return;
     }
 
