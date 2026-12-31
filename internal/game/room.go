@@ -411,6 +411,11 @@ func (r *Room) JoinPlayer(ctx context.Context, nickname string) (PlayerState, er
 
 // JoinOrReclaimPlayer joins a new player or reclaims an existing player via cookie ID or offline nickname match.
 func (r *Room) JoinOrReclaimPlayer(ctx context.Context, nickname, cookiePlayerID string) (PlayerState, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return PlayerState{}, false, err
+		}
+	}
 	req := joinReq{
 		nickname:       nickname,
 		cookiePlayerID: cookiePlayerID,
@@ -436,6 +441,11 @@ func (r *Room) JoinOrReclaimPlayer(ctx context.Context, nickname, cookiePlayerID
 
 // PlayerSession verifies whether an existing cookie playerID is still active in this room.
 func (r *Room) PlayerSession(ctx context.Context, playerID string) (PlayerState, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return PlayerState{}, false, err
+		}
+	}
 	req := playerSessionReq{
 		playerID: playerID,
 		respCh:   make(chan playerSessionResp, 1),
@@ -465,6 +475,11 @@ func (r *Room) SetWaitForRead(enabled bool) error {
 
 // ConfigureRoom updates room-level reading and lobby practice settings via the room actor.
 func (r *Room) ConfigureRoom(ctx context.Context, waitForRead *bool, practiceCount *int, lang string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	r.startMu.Lock()
 	if !r.started.Load() {
 		err := r.applyRoomConfig(waitForRead, practiceCount, lang)
@@ -498,6 +513,11 @@ func (r *Room) ConfigureRoom(ctx context.Context, waitForRead *bool, practiceCou
 
 // Info queries a consistent snapshot of room metadata from the actor.
 func (r *Room) Info(ctx context.Context) (RoomInfo, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return RoomInfo{}, err
+		}
+	}
 	req := infoReq{respCh: make(chan RoomInfo, 1)}
 	select {
 	case r.infoCh <- req:
@@ -520,6 +540,11 @@ func (r *Room) Info(ctx context.Context) (RoomInfo, error) {
 // Standings queries a consistent, peer-redacted snapshot of ranked player standings
 // without registering an observer WebSocket client or updating room TTL activity.
 func (r *Room) Standings(ctx context.Context) ([]PlayerState, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	req := standingsReq{respCh: make(chan []PlayerState, 1)}
 	select {
 	case r.standingsCh <- req:
@@ -541,6 +566,11 @@ func (r *Room) Standings(ctx context.Context) ([]PlayerState, error) {
 
 // QuestionSnapshot retrieves a race-free snapshot of a question and its reveal state.
 func (r *Room) QuestionSnapshot(ctx context.Context, index int) (QuestionSnapshot, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return QuestionSnapshot{}, err
+		}
+	}
 	req := qSnapReq{
 		index:  index,
 		respCh: make(chan qSnapResp, 1),
