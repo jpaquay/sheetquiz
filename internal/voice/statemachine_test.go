@@ -392,6 +392,9 @@ func TestReconnectWithResumeHandleAndFakeBackoffClock(t *testing.T) {
 	var attempts atomic.Int32
 	var gotResumeHandle string
 	var mu sync.Mutex
+	releaseTurnComplete := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTurnComplete) }) }
 
 	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := attempts.Add(1)
@@ -425,6 +428,11 @@ func TestReconnectWithResumeHandleAndFakeBackoffClock(t *testing.T) {
 		if _, _, err := conn.Read(r.Context()); err != nil {
 			return
 		}
+		select {
+		case <-releaseTurnComplete:
+		case <-r.Context().Done():
+			return
+		}
 		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"serverContent":{"turnComplete":true}}`))
 		for {
 			if _, _, err := conn.Read(r.Context()); err != nil {
@@ -433,6 +441,7 @@ func TestReconnectWithResumeHandleAndFakeBackoffClock(t *testing.T) {
 		}
 	}))
 	defer mockGemini.Close()
+	defer release()
 
 	fakeTime := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	var slept []time.Duration
@@ -504,6 +513,23 @@ func TestReconnectWithResumeHandleAndFakeBackoffClock(t *testing.T) {
 	}
 	if !sawResuming || !sawReconnecting {
 		t.Fatalf("expected resuming & reconnecting transitions, got %+v", b.Transitions())
+	}
+
+	// Release turnComplete and verify the bridge returns to idle cleanly.
+	release()
+	var gotTurnComplete bool
+	for !gotTurnComplete {
+		select {
+		case f := <-ctrlCh:
+			if strings.Contains(string(f.data), `"TURN_COMPLETE"`) {
+				gotTurnComplete = true
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for TURN_COMPLETE after resume")
+		}
+	}
+	if got := b.State(); got != StateIdle {
+		t.Fatalf("state after turn complete = %s, want %s", got, StateIdle)
 	}
 }
 
