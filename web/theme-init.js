@@ -14,7 +14,9 @@
     const resolved = stored === 'light' || stored === 'dark' ? stored : (prefersLight ? 'light' : 'dark');
     if (meta) meta.content = stored === 'light' || stored === 'dark' ? stored : 'light dark';
     document.documentElement.setAttribute('data-theme', resolved);
+  } catch (_) {}
 
+  try {
     const params = new URLSearchParams(window.location.search);
     const qSeason = (params.get('season') || params.get('theme') || '').toLowerCase();
     let season = '';
