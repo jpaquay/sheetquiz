@@ -262,11 +262,17 @@ func proxyAssertionMessage(ts, iapJWT string) string {
 
 // Required reports whether admin endpoints require IAP verification.
 func (v *IAPVerifier) Required() bool {
+	if v == nil {
+		return false
+	}
 	return v.cfg.Required
 }
 
 // IsAllowedEmail reports whether email is explicitly present in the configured admin allowlist.
 func (v *IAPVerifier) IsAllowedEmail(email string) bool {
+	if v == nil {
+		return false
+	}
 	clean := strings.ToLower(strings.TrimSpace(email))
 	if clean == "" || len(v.cfg.AdminEmails) == 0 {
 		return false
