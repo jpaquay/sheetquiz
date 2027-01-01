@@ -2,7 +2,6 @@ package voice
 
 import (
 	"context"
-	"errors"
 	"time"
 )
 
@@ -120,9 +119,37 @@ func (e *geminiAPIError) Error() string {
 	return e.msg
 }
 
+const maxErrorUnwrapDepth = 64
+
 func isNonRetryableGeminiError(err error) bool {
-	var apiErr *geminiAPIError
-	return err != nil && errors.As(err, &apiErr) && apiErr != nil
+	return hasNonNilGeminiAPIError(err, 0)
+}
+
+func hasNonNilGeminiAPIError(err error, depth int) bool {
+	if err == nil || depth > maxErrorUnwrapDepth {
+		return false
+	}
+	if apiErr, ok := err.(*geminiAPIError); ok && apiErr != nil {
+		return true
+	}
+	if u, ok := err.(interface{ Unwrap() error }); ok {
+		if hasNonNilGeminiAPIError(u.Unwrap(), depth+1) {
+			return true
+		}
+	} else if u, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range u.Unwrap() {
+			if hasNonNilGeminiAPIError(sub, depth+1) {
+				return true
+			}
+		}
+	}
+	if a, ok := err.(interface{ As(any) bool }); ok {
+		var apiErr *geminiAPIError
+		if a.As(&apiErr) && apiErr != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultSleep(ctx context.Context, d time.Duration) error {

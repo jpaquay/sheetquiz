@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -60,12 +62,17 @@ type IAPConfig struct {
 	ProxySharedSecret []byte
 }
 
+var (
+	iapHeaderCanonicalKeys = []string{"alg", "kid", "crit"}
+	iapClaimsCanonicalKeys = []string{"iss", "aud", "sub", "email", "exp", "iat", "nbf"}
+)
+
 // ParseAdminEmails parses a comma-separated list of admin email addresses into a lowercase lookup set.
 func ParseAdminEmails(raw string) map[string]struct{} {
 	out := make(map[string]struct{})
 	for _, part := range strings.Split(raw, ",") {
-		email := strings.ToLower(strings.TrimSpace(part))
-		if email != "" && !hasUnsafeHeaderRune(email) && !strings.ContainsAny(email, " \t\r\n") {
+		email := asciiToLower(strings.TrimSpace(part))
+		if email != "" && !hasUnsafeHeaderRune(email) && !strings.ContainsFunc(email, unicode.IsSpace) {
 			out[email] = struct{}{}
 		}
 	}
@@ -110,7 +117,7 @@ func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 	if len(cfg.AdminEmails) > 0 {
 		adminCopy := make(map[string]struct{}, len(cfg.AdminEmails))
 		for raw := range cfg.AdminEmails {
-			if email := strings.ToLower(strings.TrimSpace(raw)); email != "" && !hasUnsafeHeaderRune(email) && !strings.ContainsAny(email, " \t\r\n") {
+			if email := asciiToLower(strings.TrimSpace(raw)); email != "" && !hasUnsafeHeaderRune(email) && !strings.ContainsFunc(email, unicode.IsSpace) {
 				adminCopy[email] = struct{}{}
 			}
 		}
@@ -141,7 +148,7 @@ func NewIAPVerifier(cfg IAPConfig) *IAPVerifier {
 // SignProxyAssertion signs an HMAC-SHA256 attestation binding now's Unix timestamp and the SHA-256 of iapJWT.
 // Format: "<unix_ts>.<hex_hmac_sha256(key=proxySubkey(secret), msg=ts+\n+sha256hex(iapJWT))>".
 func SignProxyAssertion(secret []byte, iapJWT string, now time.Time) string {
-	if len(secret) == 0 || len(iapJWT) > maxIAPTokenLen || strings.TrimSpace(iapJWT) == "" || strings.ContainsAny(iapJWT, " \t\r\n") || hasUnsafeHeaderRune(iapJWT) {
+	if len(secret) == 0 || len(iapJWT) > maxIAPTokenLen || strings.TrimSpace(iapJWT) == "" || strings.ContainsFunc(iapJWT, unicode.IsSpace) || hasUnsafeHeaderRune(iapJWT) {
 		return ""
 	}
 	unixNow := now.UTC().Unix()
@@ -170,7 +177,7 @@ func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now 
 	}
 	iapJWT = strings.TrimSpace(iapJWT)
 	proxyAuth = strings.TrimSpace(proxyAuth)
-	if iapJWT == "" || proxyAuth == "" || strings.ContainsAny(iapJWT, " \t\r\n") || hasUnsafeHeaderRune(iapJWT) {
+	if iapJWT == "" || proxyAuth == "" || strings.ContainsFunc(iapJWT, unicode.IsSpace) || hasUnsafeHeaderRune(iapJWT) {
 		return false
 	}
 	parts := strings.Split(proxyAuth, ".")
@@ -215,9 +222,11 @@ func isLowerHex(s string) bool {
 }
 
 func hasUnsafeHeaderRune(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c == 0x7f {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}
@@ -280,7 +289,7 @@ func (v *IAPVerifier) IsAllowedEmail(email string) bool {
 	if v == nil {
 		return false
 	}
-	clean := strings.ToLower(strings.TrimSpace(email))
+	clean := asciiToLower(strings.TrimSpace(email))
 	if clean == "" || len(v.cfg.AdminEmails) == 0 {
 		return false
 	}
@@ -327,7 +336,7 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 	if v == nil {
 		return nil, ErrIAPInvalidToken
 	}
-	if len(token) == 0 || len(token) > maxIAPTokenLen || strings.ContainsAny(token, " \t\r\n") || hasUnsafeHeaderRune(token) {
+	if len(token) == 0 || len(token) > maxIAPTokenLen || strings.ContainsFunc(token, unicode.IsSpace) || hasUnsafeHeaderRune(token) {
 		return nil, ErrIAPInvalidToken
 	}
 	parts := strings.Split(token, ".")
@@ -335,7 +344,7 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		return nil, ErrIAPInvalidToken
 	}
 
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	headerBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return nil, ErrIAPInvalidToken
 	}
@@ -344,13 +353,13 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		Kid  string   `json:"kid"`
 		Crit []string `json:"crit"`
 	}
-	if err := json.Unmarshal(headerBytes, &header); err != nil ||
+	if err := decodeStrictJSONObject(headerBytes, iapHeaderCanonicalKeys, &header); err != nil ||
 		header.Alg != "ES256" ||
 		header.Kid == "" ||
 		len(header.Kid) > maxIAPKidLen ||
 		len(header.Crit) > 0 ||
 		hasUnsafeHeaderRune(header.Kid) ||
-		strings.ContainsAny(header.Kid, " \t\r\n") {
+		strings.ContainsFunc(header.Kid, unicode.IsSpace) {
 		return nil, ErrIAPInvalidToken
 	}
 
@@ -359,7 +368,7 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		return nil, err
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
 	if err != nil || len(sigBytes) != 64 {
 		return nil, ErrIAPInvalidToken
 	}
@@ -371,7 +380,7 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		return nil, ErrIAPInvalidToken
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
 	if err != nil {
 		return nil, ErrIAPInvalidToken
 	}
@@ -384,7 +393,7 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		Iat   int64  `json:"iat"`
 		Nbf   int64  `json:"nbf"`
 	}
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+	if err := decodeStrictJSONObject(payloadBytes, iapClaimsCanonicalKeys, &claims); err != nil {
 		return nil, ErrIAPInvalidToken
 	}
 
@@ -406,7 +415,10 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 		return nil, ErrIAPInvalidToken
 	}
 
-	email := strings.ToLower(strings.TrimSpace(claims.Email))
+	email := asciiToLower(strings.Trim(claims.Email, " "))
+	if strings.ContainsFunc(email, unicode.IsSpace) {
+		return nil, ErrIAPInvalidToken
+	}
 	if !v.IsAllowedEmail(email) {
 		return &IAPIdentity{Email: email, Subject: claims.Sub, IsAdmin: false}, ErrIAPUnauthorized
 	}
@@ -420,7 +432,7 @@ func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Ti
 
 func (v *IAPVerifier) matchesAudience(got string) bool {
 	// Fail closed when IAP_AUDIENCE is empty so JWTs from arbitrary GCP projects are never accepted.
-	if strings.TrimSpace(v.cfg.Audience) == "" {
+	if v == nil || strings.TrimSpace(v.cfg.Audience) == "" {
 		return false
 	}
 	matched := 0
@@ -567,15 +579,19 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 	}
 
 	parsed := make(map[string]*ecdsa.PublicKey, len(jwks.Keys))
+	ambiguous := make(map[string]struct{})
 	for _, k := range jwks.Keys {
-		if k.Kty != "EC" || k.Crv != "P-256" || k.Kid == "" || len(k.Kid) > maxIAPKidLen || hasUnsafeHeaderRune(k.Kid) || strings.ContainsAny(k.Kid, " \t\r\n") {
+		if k.Kty != "EC" || k.Crv != "P-256" || k.Kid == "" || len(k.Kid) > maxIAPKidLen || hasUnsafeHeaderRune(k.Kid) || strings.ContainsFunc(k.Kid, unicode.IsSpace) {
 			continue
 		}
 		if (k.Use != "" && k.Use != "sig") || (k.Alg != "" && k.Alg != "ES256") {
 			continue
 		}
-		xBytes, err1 := base64.RawURLEncoding.DecodeString(k.X)
-		yBytes, err2 := base64.RawURLEncoding.DecodeString(k.Y)
+		if _, dup := ambiguous[k.Kid]; dup {
+			continue
+		}
+		xBytes, err1 := base64.RawURLEncoding.Strict().DecodeString(k.X)
+		yBytes, err2 := base64.RawURLEncoding.Strict().DecodeString(k.Y)
 		if err1 != nil || err2 != nil || len(xBytes) == 0 || len(xBytes) > 32 || len(yBytes) == 0 || len(yBytes) > 32 {
 			continue
 		}
@@ -585,6 +601,13 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 			Y:     new(big.Int).SetBytes(yBytes),
 		}
 		if !pub.Curve.IsOnCurve(pub.X, pub.Y) {
+			continue
+		}
+		if existing, exists := parsed[k.Kid]; exists {
+			if existing.X.Cmp(pub.X) != 0 || existing.Y.Cmp(pub.Y) != 0 {
+				delete(parsed, k.Kid)
+				ambiguous[k.Kid] = struct{}{}
+			}
 			continue
 		}
 		parsed[k.Kid] = pub

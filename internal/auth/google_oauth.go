@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -79,18 +80,27 @@ type GoogleOAuth struct {
 	now        func() time.Time
 }
 
+var (
+	oauthIDTokenCanonicalKeys  = []string{"nonce"}
+	oauthUserInfoCanonicalKeys = []string{"email", "email_verified"}
+)
+
 // NewGoogleOAuth constructs a GoogleOAuth manager.
 func NewGoogleOAuth(cfg GoogleOAuthConfig) (*GoogleOAuth, error) {
-	if strings.TrimSpace(cfg.AuthURL) == "" {
+	cfg.AuthURL = strings.TrimSpace(cfg.AuthURL)
+	if cfg.AuthURL == "" {
 		cfg.AuthURL = DefaultGoogleAuthURL
 	}
-	if strings.TrimSpace(cfg.TokenURL) == "" {
+	cfg.TokenURL = strings.TrimSpace(cfg.TokenURL)
+	if cfg.TokenURL == "" {
 		cfg.TokenURL = DefaultGoogleTokenURL
 	}
-	if strings.TrimSpace(cfg.UserInfoURL) == "" {
+	cfg.UserInfoURL = strings.TrimSpace(cfg.UserInfoURL)
+	if cfg.UserInfoURL == "" {
 		cfg.UserInfoURL = DefaultGoogleUserURL
 	}
-	if strings.TrimSpace(cfg.RevokeURL) == "" {
+	cfg.RevokeURL = strings.TrimSpace(cfg.RevokeURL)
+	if cfg.RevokeURL == "" {
 		cfg.RevokeURL = DefaultGoogleRevokeURL
 	}
 	var key []byte
@@ -102,6 +112,7 @@ func NewGoogleOAuth(cfg GoogleOAuthConfig) (*GoogleOAuth, error) {
 			return nil, fmt.Errorf("generate oauth cookie key: %w", err)
 		}
 	}
+	cfg.CookieKey = nil
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -486,8 +497,11 @@ func (g *GoogleOAuth) revokeTokenBestEffort(ctx context.Context, token string) {
 }
 
 func hasUnsafeOAuthTokenChar(tok string) bool {
-	for i := 0; i < len(tok); i++ {
-		if tok[i] <= 0x20 || tok[i] == 0x7f {
+	if !utf8.ValidString(tok) {
+		return true
+	}
+	for _, r := range tok {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}
@@ -495,24 +509,24 @@ func hasUnsafeOAuthTokenChar(tok string) bool {
 }
 
 func verifyIDTokenNonce(idToken, expectedNonce string) error {
-	if len(idToken) == 0 || len(idToken) > maxOAuthIDTokenLen || hasUnsafeOAuthTokenChar(idToken) {
+	if expectedNonce == "" || len(idToken) == 0 || len(idToken) > maxOAuthIDTokenLen || hasUnsafeOAuthTokenChar(idToken) {
 		return errors.New("invalid id_token")
 	}
 	parts := strings.Split(idToken, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 		return errors.New("malformed id_token")
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payload, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
 	if err != nil {
 		return errors.New("invalid id_token payload")
 	}
 	var claims struct {
 		Nonce string `json:"nonce"`
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
+	if err := decodeStrictJSONObject(payload, oauthIDTokenCanonicalKeys, &claims); err != nil {
 		return errors.New("invalid id_token claims")
 	}
-	if claims.Nonce == "" || len(claims.Nonce) > maxOAuthStateLen ||
+	if claims.Nonce == "" || len(claims.Nonce) > maxOAuthStateLen || hasUnsafeOAuthTokenChar(claims.Nonce) ||
 		subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
 		return errors.New("id_token nonce mismatch")
 	}
@@ -597,17 +611,21 @@ func (g *GoogleOAuth) fetchUserEmail(ctx context.Context, accessToken string) (s
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("userinfo status %d", resp.StatusCode)
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return "", err
+	}
 	var info struct {
 		Email         string `json:"email"`
 		EmailVerified bool   `json:"email_verified"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&info); err != nil {
+	if err := decodeStrictJSONObject(body, oauthUserInfoCanonicalKeys, &info); err != nil {
 		return "", err
 	}
 	if !info.EmailVerified {
 		return "", errors.New("google account email is not verified")
 	}
-	email := strings.ToLower(strings.TrimSpace(info.Email))
+	email := asciiToLower(strings.TrimSpace(info.Email))
 	if !isValidOAuthEmail(email) {
 		return "", errors.New("invalid google account email")
 	}
@@ -622,8 +640,8 @@ func sanitizeHostHeader(raw string) string {
 	if clean == "" || len(clean) > 253 || !utf8.ValidString(clean) || strings.HasSuffix(clean, ":") || strings.ContainsAny(clean, " \t\r\n/@\\?#%;") {
 		return ""
 	}
-	for i := 0; i < len(clean); i++ {
-		if clean[i] < 0x20 || clean[i] == 0x7f {
+	for _, r := range clean {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
 			return ""
 		}
 	}
@@ -633,7 +651,7 @@ func sanitizeHostHeader(raw string) string {
 	}
 	if port := u.Port(); port != "" {
 		p, err := strconv.Atoi(port)
-		if err != nil || p < 1 || p > 65535 {
+		if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
 			return ""
 		}
 	}
@@ -700,8 +718,8 @@ func safeIAPError(err error) string {
 }
 
 func constantTimeEqualFold(a, b string) bool {
-	la := strings.ToLower(strings.TrimSpace(a))
-	lb := strings.ToLower(strings.TrimSpace(b))
+	la := asciiToLower(strings.TrimSpace(a))
+	lb := asciiToLower(strings.TrimSpace(b))
 	if la == "" || lb == "" {
 		return false
 	}
@@ -762,12 +780,12 @@ func (g *GoogleOAuth) openJSONWithAAD(encoded string, dst any, aad string) error
 	if len(encoded) == 0 || len(encoded) > maxOAuthCookieLen || strings.ContainsAny(encoded, " \t\r\n") {
 		return errors.New("invalid ciphertext")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	if err != nil {
 		return err
 	}
 	ns := g.aead.NonceSize()
-	if len(raw) <= ns {
+	if len(raw) < ns+g.aead.Overhead() {
 		return errors.New("ciphertext too short")
 	}
 	var aadBytes []byte
