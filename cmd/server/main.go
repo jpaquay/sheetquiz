@@ -957,6 +957,19 @@ func parseRequestMediaType(r *http.Request) (string, bool) {
 	return strings.ToLower(strings.TrimSpace(mt)), true
 }
 
+func privateSheetAuthMessage(pickerEnabled, oauthConfigured bool) string {
+	switch {
+	case pickerEnabled && oauthConfigured:
+		return "Sheet is private; use 'Browse Google Drive' or 'Connect Google Sheets', or share it publicly."
+	case pickerEnabled:
+		return "Sheet is private; click 'Browse Google Drive' to pick it with one-file access, or share it publicly."
+	case oauthConfigured:
+		return "Sheet is private; click 'Connect Google Sheets' to read it with your Google account, or share it publicly."
+	default:
+		return ""
+	}
+}
+
 func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker pickerConfig, publicBaseURL string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if iap.Required() {
@@ -1072,15 +1085,8 @@ func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier,
 			if spec == nil && err == nil {
 				spec, err = sheets.LoadFromURL(sheetCtx, req.SheetURL)
 				if errors.Is(err, sheets.ErrPublicSheetAuthGate) {
-					switch {
-					case picker.Enabled() && googleOAuth != nil && googleOAuth.Configured():
-						writeError(w, http.StatusUnprocessableEntity, "Sheet is private; use 'Browse Google Drive' or 'Connect Google Sheets', or share it publicly.")
-						return
-					case picker.Enabled():
-						writeError(w, http.StatusUnprocessableEntity, "Sheet is private; click 'Browse Google Drive' to pick it with one-file access, or share it publicly.")
-						return
-					case googleOAuth != nil && googleOAuth.Configured():
-						writeError(w, http.StatusUnprocessableEntity, "Sheet is private; click 'Connect Google Sheets' to read it with your Google account, or share it publicly.")
+					if msg := privateSheetAuthMessage(picker.Enabled(), googleOAuth != nil && googleOAuth.Configured()); msg != "" {
+						writeError(w, http.StatusUnprocessableEntity, msg)
 						return
 					}
 				}
@@ -2001,6 +2007,11 @@ type cacheStatusWriter struct {
 }
 
 func (cw *cacheStatusWriter) WriteHeader(status int) {
+	// Do not lock Cache-Control on interim 1xx informational responses.
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		cw.ResponseWriter.WriteHeader(status)
+		return
+	}
 	if !cw.applied {
 		cw.applied = true
 		if status >= 400 {
@@ -2150,6 +2161,11 @@ func (g *gzipResponseWriter) decide(status int, sniff []byte) {
 }
 
 func (g *gzipResponseWriter) WriteHeader(status int) {
+	// Pass through interim 1xx informational responses without finalizing headers or compression.
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		g.ResponseWriter.WriteHeader(status)
+		return
+	}
 	if g.wroteHeader {
 		return
 	}
