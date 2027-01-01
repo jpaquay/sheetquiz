@@ -304,12 +304,18 @@ func (s *Signer) KeyMaterial() []byte {
 }
 
 func (s *Signer) macHex(payload string) string {
+	if s == nil || len(s.sessionKey) == 0 {
+		return ""
+	}
 	mac := hmac.New(sha256.New, s.sessionKey)
 	_, _ = mac.Write([]byte(payload))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (s *Signer) verifyMAC(payload, sigHex string) bool {
+	if s == nil || len(s.sessionKey) == 0 {
+		return false
+	}
 	if len(sigHex) != sha256.Size*2 || !isLowerHex(sigHex) {
 		return false
 	}

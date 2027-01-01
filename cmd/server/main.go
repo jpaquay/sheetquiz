@@ -631,6 +631,10 @@ func serveStaticEntry(w http.ResponseWriter, r *http.Request, name string, entry
 
 func (s *staticAssetStore) handleIndex() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s == nil || s.index == nil {
+			http.NotFound(w, r)
+			return
+		}
 		serveStaticEntry(w, r, "index.html", s.index)
 	}
 }
@@ -641,16 +645,18 @@ func (s *staticAssetStore) handleFS(assets fs.FS) http.HandlerFunc {
 		fallback = http.FileServerFS(assets)
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s == nil {
+			http.NotFound(w, r)
+			return
+		}
 		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if s != nil {
-			if clean == "" || clean == "." {
-				serveStaticEntry(w, r, "index.html", s.index)
-				return
-			}
-			if entry, ok := s.files[clean]; ok {
-				serveStaticEntry(w, r, clean, entry)
-				return
-			}
+		if clean == "" || clean == "." {
+			serveStaticEntry(w, r, "index.html", s.index)
+			return
+		}
+		if entry, ok := s.files[clean]; ok {
+			serveStaticEntry(w, r, clean, entry)
+			return
 		}
 		fallback.ServeHTTP(w, r)
 	}
