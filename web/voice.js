@@ -110,6 +110,7 @@
 
   let audioCtx = null;
   let masterGain = null;
+  let silentUnlockCtx = null;
   let nextPlayTime = 0;
   let pcmCarryByte = null;
   let flushTimer = 0;
@@ -310,6 +311,7 @@
     }
     const oldCtx = audioCtx;
     audioCtx = null;
+    silentUnlockCtx = null;
     nextPlayTime = 0;
     pcmCarryByte = null;
     if (oldCtx && oldCtx.state !== 'closed' && typeof oldCtx.close === 'function') {
@@ -346,23 +348,35 @@
         return null;
       }
     }
-    if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
+    if (audioCtx.state === 'running') {
+      silentUnlockCtx = null;
+    } else if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
       try {
         const res = audioCtx.resume && audioCtx.resume();
         if (res && typeof res.catch === 'function') res.catch(() => {});
       } catch (_) {}
-      // Unlock iOS Safari Web Audio on gesture with an inaudible 1-sample buffer.
-      try {
-        const silent = audioCtx.createBuffer(1, 1, normalizeSampleRate(audioCtx.sampleRate || status.sample_rate));
-        const src = audioCtx.createBufferSource();
-        src.buffer = silent;
-        src.connect(audioCtx.destination);
-        src.onended = () => {
-          src.onended = null;
-          try { src.disconnect(); } catch (_) {}
-        };
-        src.start(0);
-      } catch (_) {}
+      // Unlock iOS Safari Web Audio on gesture with an inaudible 1-sample buffer (at most once per suspended context).
+      if (silentUnlockCtx !== audioCtx) {
+        silentUnlockCtx = audioCtx;
+        let unlockSrc = null;
+        try {
+          const silent = audioCtx.createBuffer(1, 1, normalizeSampleRate(audioCtx.sampleRate || status.sample_rate));
+          unlockSrc = audioCtx.createBufferSource();
+          const activeUnlockSrc = unlockSrc;
+          activeUnlockSrc.buffer = silent;
+          activeUnlockSrc.connect(audioCtx.destination);
+          activeUnlockSrc.onended = () => {
+            activeUnlockSrc.onended = null;
+            try { activeUnlockSrc.disconnect(); } catch (_) {}
+          };
+          activeUnlockSrc.start(0);
+        } catch (_) {
+          if (unlockSrc) {
+            try { unlockSrc.onended = null; } catch (_) {}
+            try { unlockSrc.disconnect(); } catch (_) {}
+          }
+        }
+      }
     }
     return audioCtx;
   }
@@ -870,11 +884,18 @@
         const idx = Number.isInteger(question.correct_index) && question.correct_index >= 0 && question.correct_index < options.length
           ? question.correct_index
           : -1;
-        const opt = idx >= 0 ? sanitizeText(options[idx], MAX_TRANSCRIPT_CHARS) : '';
-        const letter = idx >= 0 ? (letters[idx] || String(idx + 1)) : '';
-        result = isFR
-          ? `Bonne réponse : option ${letter}, ${opt}.`
-          : `Correct answer: option ${letter}, ${opt}.`;
+        if (idx >= 0) {
+          const opt = sanitizeText(options[idx], MAX_TRANSCRIPT_CHARS);
+          const letter = letters[idx] || String(idx + 1);
+          result = isFR
+            ? `Bonne réponse : option ${letter}, ${opt}.`
+            : `Correct answer: option ${letter}, ${opt}.`;
+        } else {
+          const ans = sanitizeText(question.correct_answer, MAX_TRANSCRIPT_CHARS);
+          result = ans
+            ? (isFR ? `La bonne réponse est : ${ans}.` : `The correct answer is: ${ans}.`)
+            : (isFR ? 'Bonne réponse indisponible.' : 'Correct answer unavailable.');
+        }
       }
     } else {
       const prompt = sanitizeText(question.prompt, MAX_TRANSCRIPT_CHARS);
@@ -900,9 +921,17 @@
     return result.length > MAX_TRANSCRIPT_CHARS ? result.slice(0, MAX_TRANSCRIPT_CHARS).trim() : result;
   }
 
+  function getSpeechSynthesis() {
+    try {
+      return window.speechSynthesis || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function speakBrowserTTS(text, lang, epoch) {
     const cleanText = sanitizeText(text, MAX_TRANSCRIPT_CHARS);
-    const synth = window.speechSynthesis;
+    const synth = getSpeechSynthesis();
     if (!cleanText || !synth || typeof synth.speak !== 'function' || typeof SpeechSynthesisUtterance !== 'function') {
       turnDone = true;
       liveState = 'idle';
@@ -1078,8 +1107,9 @@
     };
     ensureAudioCtx();
     flushAudioQueue();
-    if (window.speechSynthesis && typeof window.speechSynthesis.cancel === 'function') {
-      try { window.speechSynthesis.cancel(); } catch (_) {}
+    const synth = getSpeechSynthesis();
+    if (synth && typeof synth.cancel === 'function') {
+      try { synth.cancel(); } catch (_) {}
     }
     transcript = '';
     lastError = '';
@@ -1129,8 +1159,9 @@
     activeTurnMeta = null;
     turnDone = true;
     flushAudioQueue(immediateFlush);
-    if (window.speechSynthesis && typeof window.speechSynthesis.cancel === 'function') {
-      try { window.speechSynthesis.cancel(); } catch (_) {}
+    const synth = getSpeechSynthesis();
+    if (synth && typeof synth.cancel === 'function') {
+      try { synth.cancel(); } catch (_) {}
     }
     if (isWsOpen(ws)) {
       try { ws.send(JSON.stringify({ type: 'STOP' })); } catch (_) {}

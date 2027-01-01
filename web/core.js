@@ -171,10 +171,10 @@ window.SheetQuiz = (() => {
       if (fallbackEl) fallbackEl.classList.remove('hidden');
     };
     const handleError = () => {
-      if (imgEl.dataset.fallbackTried !== '1') {
+      if (!imgEl.dataset || imgEl.dataset.fallbackTried !== '1') {
         const nextSrc = safeImageUrl(imageFallbackUrl(imgEl.currentSrc || imgEl.src));
         if (nextSrc && nextSrc !== imgEl.src && nextSrc !== imgEl.currentSrc) {
-          imgEl.dataset.fallbackTried = '1';
+          if (imgEl.dataset) imgEl.dataset.fallbackTried = '1';
           imgEl.src = nextSrc;
           return;
         }
@@ -419,8 +419,13 @@ window.SheetQuiz = (() => {
     dialogEl.addEventListener('pointerdown', (e) => {
       pressedOutside = isOutside(e);
     });
+    dialogEl.addEventListener('pointercancel', () => {
+      pressedOutside = false;
+    });
     dialogEl.addEventListener('pointerup', (e) => {
-      if (pressedOutside && isOutside(e)) dialogEl.close();
+      const shouldClose = pressedOutside && dialogEl.open !== false && isOutside(e);
+      pressedOutside = false;
+      if (shouldClose) dialogEl.close();
     });
   }
 
@@ -468,6 +473,8 @@ window.SheetQuiz = (() => {
   const imageLightboxClose = document.getElementById('image-lightbox-close');
   const shortcutsDialog = document.getElementById('shortcuts-dialog');
   const shortcutsCloseX = document.getElementById('shortcuts-close-x');
+  let lastPrivacyTrigger = null;
+  let privacyOpenedConsent = false;
   let lastLightboxTrigger = null;
   let lastShortcutsTrigger = null;
 
@@ -625,28 +632,42 @@ window.SheetQuiz = (() => {
 
   if (privacyOpenBtn && privacyDialog && typeof privacyDialog.showModal === 'function') {
     privacyOpenBtn.addEventListener('click', () => {
+      if (privacyDialog.open) return;
+      lastPrivacyTrigger = document.activeElement || privacyOpenBtn;
+      privacyOpenedConsent = false;
       if (privacyCookiesBtn) {
         const cookiesVisible = Boolean(footerConsentBtn && !footerConsentBtn.closest('.hidden'));
         privacyCookiesBtn.classList.toggle('hidden', !cookiesVisible);
       }
-      if (privacyCloseX) {
+      if (privacyCloseX && i18n) {
         privacyCloseX.setAttribute('aria-label', i18n.t('privacy_close_aria'));
       }
       privacyDialog.showModal();
     });
     if (privacyCookiesBtn) {
       privacyCookiesBtn.addEventListener('click', () => {
+        privacyOpenedConsent = true;
         privacyDialog.close();
         window.SheetQuizAnalytics?.openConsent();
       });
     }
+    privacyDialog.addEventListener('close', () => {
+      const restore = !privacyOpenedConsent ? lastPrivacyTrigger : null;
+      lastPrivacyTrigger = null;
+      privacyOpenedConsent = false;
+      if (restore && restore.isConnected !== false && typeof restore.focus === 'function') {
+        restore.focus();
+      }
+    });
     wireDialogBackdrop(privacyDialog);
   }
 
   function openImageLightbox(rawSrc, altText, triggerEl) {
     const safe = safeImageUrl(rawSrc);
     if (!safe || !imageLightbox || !imageLightboxImg || typeof imageLightbox.showModal !== 'function') return;
-    lastLightboxTrigger = triggerEl || document.activeElement;
+    if (!imageLightbox.open) {
+      lastLightboxTrigger = triggerEl || document.activeElement;
+    }
     const cleanAlt = String(altText || '').trim();
     imageLightboxImg.src = safe;
     imageLightboxImg.alt = cleanAlt;
@@ -654,10 +675,12 @@ window.SheetQuiz = (() => {
       imageLightboxCaption.textContent = cleanAlt;
       imageLightboxCaption.classList.toggle('hidden', !cleanAlt);
     }
-    if (imageLightboxClose) {
+    if (imageLightboxClose && i18n) {
       imageLightboxClose.setAttribute('aria-label', i18n.t('img_lightbox_close'));
     }
-    imageLightbox.showModal();
+    if (!imageLightbox.open) {
+      imageLightbox.showModal();
+    }
   }
 
   if (imageLightbox) {
@@ -678,7 +701,7 @@ window.SheetQuiz = (() => {
       return;
     }
     lastShortcutsTrigger = triggerEl || document.activeElement;
-    if (shortcutsCloseX) {
+    if (shortcutsCloseX && i18n) {
       shortcutsCloseX.setAttribute('aria-label', i18n.t('shortcuts_close_aria'));
     }
     shortcutsDialog.showModal();
