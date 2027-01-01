@@ -430,6 +430,9 @@ var (
 
 func computeAssetHashes(assets fs.FS) map[string]string {
 	hashes := make(map[string]string)
+	if assets == nil {
+		return hashes
+	}
 	_ = fs.WalkDir(assets, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || name == "index.html" {
 			return nil
@@ -560,6 +563,9 @@ func buildStaticAssetStore(indexHTML []byte, assets fs.FS) *staticAssetStore {
 		index: newStaticAssetEntry("index.html", indexHTML),
 		files: make(map[string]*staticAssetEntry),
 	}
+	if assets == nil {
+		return store
+	}
 	_ = fs.WalkDir(assets, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || name == "index.html" {
 			return nil
@@ -593,6 +599,10 @@ func ifNoneMatchMatches(headerVal, etag string) bool {
 }
 
 func serveStaticEntry(w http.ResponseWriter, r *http.Request, name string, entry *staticAssetEntry) {
+	if entry == nil {
+		http.NotFound(w, r)
+		return
+	}
 	if r.Header.Get("Range") != "" {
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(entry.raw))
 		return
@@ -626,16 +636,21 @@ func (s *staticAssetStore) handleIndex() http.HandlerFunc {
 }
 
 func (s *staticAssetStore) handleFS(assets fs.FS) http.HandlerFunc {
-	fallback := http.FileServerFS(assets)
+	var fallback http.Handler = http.NotFoundHandler()
+	if assets != nil {
+		fallback = http.FileServerFS(assets)
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if clean == "" || clean == "." {
-			serveStaticEntry(w, r, "index.html", s.index)
-			return
-		}
-		if entry, ok := s.files[clean]; ok {
-			serveStaticEntry(w, r, clean, entry)
-			return
+		if s != nil {
+			if clean == "" || clean == "." {
+				serveStaticEntry(w, r, "index.html", s.index)
+				return
+			}
+			if entry, ok := s.files[clean]; ok {
+				serveStaticEntry(w, r, clean, entry)
+				return
+			}
 		}
 		fallback.ServeHTTP(w, r)
 	}
