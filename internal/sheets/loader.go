@@ -1323,6 +1323,7 @@ var (
 	_, siteLocal6Net, _ = net.ParseCIDR("fec0::/10")
 	_, nat64Net, _      = net.ParseCIDR("64:ff9b::/96")
 	_, nat64LocalNet, _ = net.ParseCIDR("64:ff9b:1::/48")
+	_, v4Compat6Net, _  = net.ParseCIDR("::/96")
 	_, siitNet, _       = net.ParseCIDR("::ffff:0:0:0/96")
 	_, discard6Net, _   = net.ParseCIDR("100::/64")
 	_, doc6Net, _       = net.ParseCIDR("2001:db8::/32")
@@ -1350,7 +1351,7 @@ func IsBlockedIP(ip net.IP) bool {
 		ietfProto4.Contains(ip) || testNet1.Contains(ip) || testNet2.Contains(ip) || testNet3.Contains(ip) ||
 		benchmark4Net.Contains(ip) || reserved4Net.Contains(ip) ||
 		ula6Net.Contains(ip) || siteLocal6Net.Contains(ip) ||
-		nat64Net.Contains(ip) || nat64LocalNet.Contains(ip) ||
+		nat64Net.Contains(ip) || nat64LocalNet.Contains(ip) || v4Compat6Net.Contains(ip) ||
 		discard6Net.Contains(ip) || doc6Net.Contains(ip) || bmwg6Net.Contains(ip) ||
 		sixToFourNet.Contains(ip) || teredoNet.Contains(ip) {
 		return true
@@ -1371,12 +1372,18 @@ func safeDialWithDeps(
 	lookup func(context.Context, string) ([]net.IPAddr, error),
 	dial func(context.Context, string, string) (net.Conn, error),
 ) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	if isBlockedHostname(host) {
+	if strings.Contains(host, "%") || isBlockedHostname(host) {
 		return nil, fmt.Errorf("blocked destination host %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && IsBlockedIP(ip) {
+		return nil, fmt.Errorf("blocked destination IP %s", ip.String())
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1421,6 +1428,23 @@ var (
 	defaultSafeOAuthClient  = newSafeOAuthHTTPClient(10 * time.Second)
 )
 
+func effectiveURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
 // NewSafeHTTPClient returns an HTTP client whose transport blocks SSRF destinations on dial,
 // restricts redirects to safe https:// destinations, and strips sensitive auth headers across hosts.
 func NewSafeHTTPClient(timeout time.Duration) *http.Client {
@@ -1434,8 +1458,9 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 			if err := validateHTTPSURL(req.URL.String(), true); err != nil {
 				return fmt.Errorf("blocked redirect destination: %w", err)
 			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+			if len(via) > 0 && (!strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) || effectiveURLPort(req.URL) != effectiveURLPort(via[0].URL)) {
 				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
 				req.Header.Del("Cookie")
 			}
 			return nil
@@ -1454,7 +1479,7 @@ func newSafeOAuthHTTPClient(timeout time.Duration) *http.Client {
 			if err := validateHTTPSURL(req.URL.String(), true); err != nil {
 				return fmt.Errorf("blocked redirect destination: %w", err)
 			}
-			if !strings.EqualFold(req.URL.Hostname(), "sheets.googleapis.com") {
+			if !strings.EqualFold(req.URL.Hostname(), "sheets.googleapis.com") || effectiveURLPort(req.URL) != "443" {
 				return errors.New("blocked OAuth redirect off sheets.googleapis.com")
 			}
 			return nil

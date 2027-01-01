@@ -21,7 +21,7 @@ func sanitizeHost(raw string) string {
 	if idx := strings.Index(clean, ","); idx != -1 {
 		clean = strings.TrimSpace(clean[:idx])
 	}
-	if clean == "" || len(clean) > 253 || strings.ContainsAny(clean, " \t\r\n/@\\?#") {
+	if clean == "" || len(clean) > 253 || !utf8.ValidString(clean) || strings.HasSuffix(clean, ":") || strings.ContainsAny(clean, " \t\r\n/@\\?#%;") {
 		return ""
 	}
 	for i := 0; i < len(clean); i++ {
@@ -32,6 +32,12 @@ func sanitizeHost(raw string) string {
 	u, err := url.Parse("https://" + clean)
 	if err != nil || u.Host != clean || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return ""
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return ""
+		}
 	}
 	return clean
 }
@@ -75,7 +81,7 @@ const (
 
 func sanitizePublicBaseURL(raw string) string {
 	clean := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if clean == "" || len(clean) > maxPublicBaseURLLen {
+	if clean == "" || len(clean) > maxPublicBaseURLLen || !utf8.ValidString(clean) || strings.Contains(clean, "\\") {
 		return ""
 	}
 	for i := 0; i < len(clean); i++ {
@@ -98,7 +104,7 @@ func sanitizePublicBaseURL(raw string) string {
 		}
 		lowerRaw := strings.ToLower(clean)
 		if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "/./") || strings.HasSuffix(u.Path, "/.") ||
-			strings.Contains(u.Path, "\\") ||
+			strings.ContainsAny(u.Path, "\\;") ||
 			strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%2f") ||
 			strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%00") ||
 			strings.Contains(lowerRaw, "%0a") || strings.Contains(lowerRaw, "%0d") ||
@@ -119,7 +125,9 @@ func JoinURL(r *http.Request, publicBaseURL, roomCode string) string {
 
 	trustedProxy := r != nil && (r.RemoteAddr == "" || auth.IsTrustedProxyAddr(r.RemoteAddr))
 	scheme := "http"
-	if trustedProxy {
+	if r != nil && r.TLS != nil {
+		scheme = "https"
+	} else if trustedProxy {
 		rawScheme := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 		if idx := strings.Index(rawScheme, ","); idx != -1 {
 			rawScheme = strings.TrimSpace(rawScheme[:idx])
