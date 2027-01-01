@@ -587,8 +587,9 @@
     if (typeof navigator !== 'undefined') {
       if (typeof navigator.language === 'string' && navigator.language.trim()) {
         rawNav = navigator.language;
-      } else if (Array.isArray(navigator.languages) && typeof navigator.languages[0] === 'string') {
-        rawNav = navigator.languages[0];
+      } else if (Array.isArray(navigator.languages)) {
+        const first = navigator.languages.find((l) => typeof l === 'string' && l.trim());
+        if (first) rawNav = first;
       }
     }
     return rawNav.trim().toLowerCase().startsWith('fr') ? 'fr' : 'en';
@@ -610,8 +611,12 @@
       localStorage.setItem('sheetquiz_lang', lang);
     } catch (_) {}
     applyStaticTranslations();
-    if (typeof window.dispatchEvent === 'function') {
-      window.dispatchEvent(new CustomEvent('sq:langchange', { detail: { lang } }));
+    if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      let ev = null;
+      try {
+        ev = new CustomEvent('sq:langchange', { detail: { lang } });
+      } catch (_) {}
+      if (ev) window.dispatchEvent(ev);
     }
   }
 
@@ -687,9 +692,14 @@
     if (str === null) str = lookupDict(DICT.en, safeKey);
     if (str === null) str = safeKey;
     if (vars && typeof vars === 'object') {
-      str = str.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) =>
-        hasOwn(vars, k) ? safeString(vars[k]) : match
-      );
+      str = str.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) => {
+        if (!hasOwn(vars, k)) return match;
+        try {
+          return safeString(vars[k]);
+        } catch (_) {
+          return match;
+        }
+      });
     }
     return str;
   }

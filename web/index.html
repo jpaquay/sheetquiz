@@ -99,7 +99,7 @@
               <code>title, default_time_sec, scoring_mode, lang, webhook_url</code>
               <p data-i18n="guide_tab2" data-i18n-html><strong>Tab 2: <code>Questions</code></strong> (Row 1 headers, Rows 2..N questions)</p>
               <code>type, practice, question, option_a, option_b, option_c, option_d, correct_option, correct_answer, tolerance, time_sec, image_url</code>
-              <p class="muted small" data-i18n="guide_note" data-i18n-html>Leave <code>option_c</code> and <code>option_d</code> blank for True/False questions.</p>
+              <p class="muted small" data-i18n="guide_note" data-i18n-html>For MCQ: fill <code>option_a..d</code> and <code>correct_option</code>. For open questions: set <code>type</code> to <code>text</code> or <code>number</code>, fill <code>correct_answer</code> (use <code>|</code> for aliases) and optional <code>tolerance</code>. Optional <code>Meta.lang</code> (<code>fr</code>/<code>en</code>) locks voice pronunciation; optional <code>Questions.practice</code> (<code>true</code>/<code>false</code>) marks unscored dry-run questions. For <code>image_url</code>: paste an <code>https://</code> image URL, Google Drive share link, <code>gs://</code> / GCS URL, Dropbox link, or <code>=IMAGE("...")</code>.</p>
             </div>
           </details>
         </article>
@@ -115,7 +115,7 @@
             </label>
             <label class="field">
               <span data-i18n="nickname_label">Nickname</span>
-              <input id="join-name-input" type="text" maxlength="24" data-i18n-placeholder="nickname_placeholder" placeholder="Your name" autocomplete="off" enterkeyhint="go" aria-describedby="player-error" required>
+              <input id="join-name-input" type="text" maxlength="24" data-i18n-placeholder="nickname_placeholder" placeholder="Your name (e.g. Player 1)" autocomplete="off" enterkeyhint="go" aria-describedby="player-error" required>
             </label>
             <button type="submit" class="btn btn-accent" id="join-btn" data-i18n="join_btn">Join Game</button>
           </form>
@@ -191,7 +191,7 @@
       </form>
     </div>
     <ul class="shortcuts-list">
-      <li><kbd>Space</kbd> / <kbd>→</kbd> <span data-i18n="shortcut_advance">Advance phase / reveal / next question</span></li>
+      <li><kbd>Space</kbd> / <kbd>→</kbd> <span data-i18n="shortcut_advance">Start timer (when reading) / advance phase / next question</span></li>
       <li><kbd>←</kbd> <span data-i18n="shortcut_prev">Previous question</span></li>
       <li><kbd>N</kbd> <span data-i18n="shortcut_nav">Toggle Question Navigator drawer</span></li>
       <li><kbd>V</kbd> <span data-i18n="shortcut_voice">Read aloud / stop voice host</span></li>

@@ -97,6 +97,7 @@
     /^127(?:\.\d{1,3}){3}$/.test(host) ||
     host === '::1' ||
     host === '[::1]' ||
+    /^\[?::ffff:127(?:\.\d{1,3}){3}\]?$/.test(host) ||
     host === '0.0.0.0' ||
     host.endsWith('.local');
 
@@ -309,13 +310,19 @@
         const k = keys[i];
         if (!Object.prototype.hasOwnProperty.call(ALLOWED_PARAMS, k)) continue;
         const kind = ALLOWED_PARAMS[k];
+        let rawVal;
+        try {
+          rawVal = rawParams[k];
+        } catch (_) {
+          continue;
+        }
         if (kind === 'num') {
-          const n = safeNumber(rawParams[k]);
+          const n = safeNumber(rawVal);
           if (Number.isFinite(n) && n >= 0) {
             clean[k] = Math.min(100000, Math.floor(n));
           }
         } else {
-          const v = cleanVal(rawParams[k]);
+          const v = cleanVal(rawVal);
           if (v) clean[k] = v;
         }
       }
@@ -324,13 +331,13 @@
   }
 
   function t(key, fallback, vars) {
-    const i18n = window.SheetQuizI18n;
-    if (i18n && typeof i18n.t === 'function') {
-      try {
+    try {
+      const i18n = window.SheetQuizI18n;
+      if (i18n && typeof i18n.t === 'function') {
         const translated = i18n.t(key, vars);
         if (typeof translated === 'string' && translated && translated !== key) return translated;
-      } catch (_) {}
-    }
+      }
+    } catch (_) {}
     let out = safeString(fallback || key);
     if (vars && typeof vars === 'object') {
       out = out.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) =>
@@ -361,7 +368,9 @@
     const trigger = lastTriggerEl;
     lastTriggerEl = null;
     if (restoreFocus && trigger && trigger.isConnected !== false && typeof trigger.focus === 'function') {
-      trigger.focus();
+      try {
+        trigger.focus();
+      } catch (_) {}
     }
   }
 
@@ -481,7 +490,7 @@
   function initConsent() {
     const wrap = document.getElementById('footer-consent-wrap');
     if (wrap) wrap.classList.remove('hidden');
-    syncTriggerAria(false);
+    syncTriggerAria(isBannerMounted());
 
     const stored = getCookie(CONSENT_COOKIE);
     if (stored === 'granted') {
@@ -494,45 +503,51 @@
     }
   }
 
-  document.addEventListener('click', (e) => {
-    const target = e.target;
-    if (!target || typeof target.closest !== 'function') return;
-    const trigger = target.closest('[data-nd-consent]');
-    if (trigger) {
-      e.preventDefault();
-      toggleBanner(trigger);
-    }
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && bannerEl) {
-      if (!e.defaultPrevented && isBannerMounted()) {
-        hideBanner(true);
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('click', (e) => {
+      const target = e && e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const trigger = target.closest('[data-nd-consent]');
+      if (trigger) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        toggleBanner(trigger);
       }
-    }
-  });
+    });
 
-  window.addEventListener('sq:langchange', () => {
-    const open = isBannerMounted();
-    syncTriggerAria(open);
-    if (open) {
-      const active = document.activeElement;
-      const focusedAction =
-        active &&
-        typeof bannerEl.contains === 'function' &&
-        bannerEl.contains(active) &&
-        typeof active.getAttribute === 'function'
-          ? active.getAttribute('data-nd-action')
-          : null;
-      renderBannerContent(bannerEl);
-      if (focusedAction && typeof bannerEl.querySelector === 'function') {
-        const nextBtn = bannerEl.querySelector(`[data-nd-action="${focusedAction}"]`);
-        if (nextBtn && typeof nextBtn.focus === 'function') {
-          try { nextBtn.focus(); } catch (_) {}
+    document.addEventListener('keydown', (e) => {
+      if (!e) return;
+      if (e.key === 'Escape' && bannerEl) {
+        if (!e.defaultPrevented && isBannerMounted()) {
+          hideBanner(true);
         }
       }
-    }
-  });
+    });
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('sq:langchange', () => {
+      const open = isBannerMounted();
+      syncTriggerAria(open);
+      if (open) {
+        const active = document.activeElement;
+        const rawAction =
+          active &&
+          typeof bannerEl.contains === 'function' &&
+          bannerEl.contains(active) &&
+          typeof active.getAttribute === 'function'
+            ? active.getAttribute('data-nd-action')
+            : null;
+        const focusedAction = rawAction === 'accept' || rawAction === 'decline' ? rawAction : null;
+        renderBannerContent(bannerEl);
+        if (focusedAction && typeof bannerEl.querySelector === 'function') {
+          const nextBtn = bannerEl.querySelector(`[data-nd-action="${focusedAction}"]`);
+          if (nextBtn && typeof nextBtn.focus === 'function') {
+            try { nextBtn.focus(); } catch (_) {}
+          }
+        }
+      }
+    });
+  }
 
   window.SheetQuizAnalytics = {
     track: safeTrack,

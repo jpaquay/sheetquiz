@@ -62,7 +62,7 @@
     }
     if ((ctx.state === 'suspended' || ctx.state === 'interrupted') && !resumePending) {
       try {
-        const res = ctx.resume && ctx.resume();
+        const res = typeof ctx.resume === 'function' ? ctx.resume() : null;
         if (res && typeof res.then === 'function') {
           const targetCtx = ctx;
           resumePending = true;
@@ -233,7 +233,11 @@
       if (closing.state !== 'closed' && typeof closing.close === 'function') {
         try {
           const res = closing.close();
-          if (res && typeof res.catch === 'function') res.catch(() => {});
+          if (res && typeof res.catch === 'function') {
+            res.catch(() => {});
+          } else if (res && typeof res.then === 'function') {
+            res.then(undefined, () => {});
+          }
         } catch (_) {}
       }
     }
