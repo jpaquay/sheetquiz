@@ -15,8 +15,10 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -142,17 +144,28 @@ func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
 	if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err != nil {
 		return nil, false
 	}
-	nowFn := g.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	unixNow := nowFn().UTC().Unix()
+	unixNow := g.nowTime().UTC().Unix()
 	if strings.TrimSpace(sess.AccessToken) == "" || len(sess.AccessToken) > maxOAuthAccessTokenLen || hasUnsafeOAuthTokenChar(sess.AccessToken) ||
-		strings.TrimSpace(sess.Email) == "" || len(sess.Email) > maxOAuthEmailLen || hasUnsafeOAuthTokenChar(sess.Email) ||
+		!isValidOAuthEmail(sess.Email) ||
 		unixNow > math.MaxInt64-30 || sess.ExpiresAt <= unixNow+30 {
 		return nil, false
 	}
 	return &sess, true
+}
+
+func (g *GoogleOAuth) nowTime() time.Time {
+	if g != nil && g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func isValidOAuthEmail(email string) bool {
+	if email == "" || len(email) > maxOAuthEmailLen || strings.TrimSpace(email) != email || hasUnsafeOAuthTokenChar(email) {
+		return false
+	}
+	at := strings.IndexByte(email, '@')
+	return at > 0 && at < len(email)-1 && strings.IndexByte(email[at+1:], '@') == -1
 }
 
 // ClearSession removes the Google OAuth cookie.
@@ -175,6 +188,7 @@ func (g *GoogleOAuth) ClearSession(w http.ResponseWriter, r *http.Request) {
 func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		if !g.Configured() {
 			http.Error(w, "Google OAuth is not configured", http.StatusServiceUnavailable)
 			return
@@ -219,7 +233,7 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 			CodeVerifier:  codeVerifier,
 			ExpectedEmail: expectedEmail,
 			ReturnTo:      returnTo,
-			ExpiresAt:     g.now().UTC().Add(oauthStateTTL).Unix(),
+			ExpiresAt:     g.nowTime().UTC().Add(oauthStateTTL).Unix(),
 		}, oauthAADState)
 		if err != nil {
 			http.Error(w, "failed to seal state", http.StatusInternalServerError)
@@ -237,12 +251,12 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 		})
 
 		u, err := url.Parse(g.cfg.AuthURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 			http.Error(w, "invalid oauth auth url", http.StatusInternalServerError)
 			return
 		}
 		q := u.Query()
-		q.Set("client_id", g.cfg.ClientID)
+		q.Set("client_id", strings.TrimSpace(g.cfg.ClientID))
 		q.Set("redirect_uri", g.redirectURL(r))
 		q.Set("response_type", "code")
 		q.Set("scope", GoogleSheetsScope)
@@ -265,6 +279,7 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		if !g.Configured() {
 			http.Error(w, "Google OAuth is not configured", http.StatusServiceUnavailable)
 			return
@@ -290,7 +305,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			return
 		}
 		returnTo := sanitizeReturnTo(savedState.ReturnTo)
-		if savedState.ExpiresAt <= g.now().UTC().Unix() {
+		if savedState.ExpiresAt <= g.nowTime().UTC().Unix() {
 			http.Redirect(w, r, returnTo+"?oauth_error=state_expired", http.StatusFound)
 			return
 		}
@@ -382,7 +397,7 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 		} else if ttl > maxOAuthSessionTTL {
 			ttl = maxOAuthSessionTTL
 		}
-		expiresAt := g.now().UTC().Add(time.Duration(ttl) * time.Second).Unix()
+		expiresAt := g.nowTime().UTC().Add(time.Duration(ttl) * time.Second).Unix()
 		sealedSess, err := g.sealJSONWithAAD(GoogleOAuthSession{
 			Email:       email,
 			AccessToken: tok.AccessToken,
@@ -430,6 +445,12 @@ func (g *GoogleOAuth) HandleDisconnect() http.HandlerFunc {
 }
 
 func (g *GoogleOAuth) revokeToken(ctx context.Context, token string) error {
+	if g == nil || g.httpClient == nil {
+		return errors.New("oauth http client unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(token) == "" || strings.TrimSpace(g.cfg.RevokeURL) == "" {
 		return nil
 	}
@@ -506,10 +527,16 @@ type tokenResponse struct {
 }
 
 func (g *GoogleOAuth) exchangeCode(ctx context.Context, code, redirectURI, codeVerifier string) (tokenResponse, error) {
+	if g == nil || g.httpClient == nil {
+		return tokenResponse{}, errors.New("oauth http client unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	form := url.Values{}
 	form.Set("code", code)
-	form.Set("client_id", g.cfg.ClientID)
-	form.Set("client_secret", g.cfg.ClientSecret)
+	form.Set("client_id", strings.TrimSpace(g.cfg.ClientID))
+	form.Set("client_secret", strings.TrimSpace(g.cfg.ClientSecret))
 	form.Set("redirect_uri", redirectURI)
 	form.Set("grant_type", "authorization_code")
 	form.Set("code_verifier", codeVerifier)
@@ -549,6 +576,12 @@ func (g *GoogleOAuth) exchangeCode(ctx context.Context, code, redirectURI, codeV
 }
 
 func (g *GoogleOAuth) fetchUserEmail(ctx context.Context, accessToken string) (string, error) {
+	if g == nil || g.httpClient == nil {
+		return "", errors.New("oauth http client unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.cfg.UserInfoURL, nil)
 	if err != nil {
 		return "", err
@@ -575,7 +608,7 @@ func (g *GoogleOAuth) fetchUserEmail(ctx context.Context, accessToken string) (s
 		return "", errors.New("google account email is not verified")
 	}
 	email := strings.ToLower(strings.TrimSpace(info.Email))
-	if email == "" || len(email) > maxOAuthEmailLen || !strings.Contains(email, "@") || hasUnsafeOAuthTokenChar(email) {
+	if !isValidOAuthEmail(email) {
 		return "", errors.New("invalid google account email")
 	}
 	return email, nil
@@ -586,7 +619,7 @@ func sanitizeHostHeader(raw string) string {
 	if idx := strings.Index(clean, ","); idx != -1 {
 		clean = strings.TrimSpace(clean[:idx])
 	}
-	if clean == "" || len(clean) > 253 || strings.ContainsAny(clean, " \t\r\n/@\\?#%") {
+	if clean == "" || len(clean) > 253 || !utf8.ValidString(clean) || strings.HasSuffix(clean, ":") || strings.ContainsAny(clean, " \t\r\n/@\\?#%;") {
 		return ""
 	}
 	for i := 0; i < len(clean); i++ {
@@ -597,6 +630,12 @@ func sanitizeHostHeader(raw string) string {
 	u, err := url.Parse("https://" + clean)
 	if err != nil || u.Host != clean || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return ""
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return ""
+		}
 	}
 	return clean
 }
@@ -612,10 +651,13 @@ func (g *GoogleOAuth) redirectURL(r *http.Request) string {
 	if IsHTTPS(r) {
 		scheme = "https"
 	}
-	host := sanitizeHostHeader(r.Host)
-	if r.RemoteAddr == "" || IsTrustedProxyAddr(r.RemoteAddr) {
-		if fwd := sanitizeHostHeader(r.Header.Get("X-Forwarded-Host")); fwd != "" {
-			host = fwd
+	var host string
+	if r != nil {
+		host = sanitizeHostHeader(r.Host)
+		if r.RemoteAddr == "" || IsTrustedProxyAddr(r.RemoteAddr) {
+			if fwd := sanitizeHostHeader(r.Header.Get("X-Forwarded-Host")); fwd != "" {
+				host = fwd
+			}
 		}
 	}
 	if host == "" {

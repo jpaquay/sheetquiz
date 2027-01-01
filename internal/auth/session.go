@@ -246,6 +246,9 @@ func SetPlayerCookie(w http.ResponseWriter, r *http.Request, token string) {
 }
 
 func setCookie(w http.ResponseWriter, r *http.Request, name, value string) {
+	if w == nil {
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    value,
