@@ -15,8 +15,13 @@
   const joinBtn = document.getElementById('join-btn');
   const playerError = document.getElementById('player-error');
 
+  function safeStr(val) {
+    if (val === null || val === undefined || typeof val === 'symbol') return '';
+    try { return String(val); } catch (_) { return ''; }
+  }
+
   function setPlayerError(msg, invalidCode = false, invalidName = false) {
-    const text = String(msg || '');
+    const text = safeStr(msg);
     if (playerError) playerError.textContent = text;
     if (codeInput) {
       if (text && invalidCode) codeInput.setAttribute('aria-invalid', 'true');
@@ -36,6 +41,7 @@
   let previewInfo = null;
   let wsConnState = 'connected';
   let isKicked = false;
+  let isJoining = false;
 
   let ws = null;
   let wsUseTokenFallback = false;
@@ -115,6 +121,7 @@
   if (joinForm) {
     joinForm.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (isJoining) return;
       setPlayerError('');
       const code = codeInput ? codeInput.value.trim().toUpperCase() : '';
       const name = nameInput ? nameInput.value.trim() : '';
@@ -125,6 +132,7 @@
         return;
       }
 
+      isJoining = true;
       setJoinLoading(true);
       try {
         const resp = await fetch(SQ.apiUrl(`api/rooms/${encodeURIComponent(code)}/join`), {
@@ -138,18 +146,26 @@
           setPlayerError(data.error || t('err_join_room'), resp.status === 404, resp.status === 400);
           return;
         }
+        const joinedRoom = typeof data.room_code === 'string' ? data.room_code.trim() : '';
+        const joinedToken = typeof data.player_token === 'string' ? data.player_token : '';
+        if (!joinedRoom || !joinedToken) {
+          setPlayerError(t('err_join_room'));
+          return;
+        }
+        const joinedName = typeof data.name === 'string' ? data.name : name;
         if (audio && typeof audio.playJoin === 'function') audio.playJoin();
         window.SheetQuizAnalytics?.track('quiz_player_joined', {
           via: new URLSearchParams(window.location.search).has('room') ? 'qr_link' : 'code',
           lang: i18n.getLang(),
         });
         if (data.reclaimed) {
-          SQ.toast(t('reclaimed_welcome', { name: data.name }));
+          SQ.toast(t('reclaimed_welcome', { name: joinedName }));
         }
-        startPlayerMode(data.room_code, data.player_token, data.name);
+        startPlayerMode(joinedRoom, joinedToken, joinedName);
       } catch (_) {
         setPlayerError(t('err_network_join'));
       } finally {
+        isJoining = false;
         setJoinLoading(false);
       }
     });
@@ -253,9 +269,17 @@
         const safeQIdx = normalizeIndex(msg.question_index);
         const qIdx = safeQIdx >= 0 ? safeQIdx : 0;
         const safeQuestion = msg.question && typeof msg.question === 'object' && !Array.isArray(msg.question) ? msg.question : null;
+        const safeEndsAt = typeof msg.ends_at_unix_ms === 'number' && Number.isFinite(msg.ends_at_unix_ms) && msg.ends_at_unix_ms > 0
+          ? msg.ends_at_unix_ms
+          : 0;
+        const safeRemaining = typeof msg.remaining_ms === 'number' && Number.isFinite(msg.remaining_ms) && msg.remaining_ms > 0
+          ? msg.remaining_ms
+          : 0;
         const normalized = {
           ...msg,
           question_index: qIdx,
+          ends_at_unix_ms: safeEndsAt,
+          remaining_ms: safeRemaining,
           question: safeQuestion,
           self: safeSelf,
           leaderboard: Array.isArray(msg.leaderboard) ? msg.leaderboard : [],
@@ -294,6 +318,10 @@
         }
         renderPlayer({ focusHeading: phaseChanged });
       } else if (msg.type === 'ANSWER_ACK') {
+        const ackIdx = normalizeIndex(msg.question_index);
+        if (playerState && (playerState.phase !== 'QUESTION_ACTIVE' || (ackIdx >= 0 && ackIdx !== playerState.question_index))) {
+          return;
+        }
         if (msg.accepted === false) {
           localLockedRound = -1;
           localLockedChoice = -1;
@@ -312,10 +340,6 @@
           SQ.toast(msgText, true);
           try { if (navigator.vibrate) navigator.vibrate([40, 30, 40]); } catch (_) {}
           renderPlayer();
-          return;
-        }
-        const ackIdx = normalizeIndex(msg.question_index);
-        if (playerState && (playerState.phase !== 'QUESTION_ACTIVE' || (ackIdx >= 0 && ackIdx !== playerState.question_index))) {
           return;
         }
         localLockedRound = ackIdx >= 0 ? ackIdx : (playerState ? playerState.question_index : -1);
@@ -400,11 +424,12 @@
     if (audio && typeof audio.playTap === 'function') audio.playTap();
     localLockedRound = qIdx;
     localLockedChoice = choiceIdx;
+    localLockedText = '';
     renderPlayer({ focusHeading: true });
   }
 
   function submitText(qIdx, textVal, inputEl = null) {
-    const clean = String(textVal || '').trim();
+    const clean = safeStr(textVal).trim();
     if (!clean) {
       if (inputEl) {
         inputEl.setAttribute('aria-invalid', 'true');
@@ -446,10 +471,11 @@
 
   function correctAnswerText(q) {
     if (!q || typeof q !== 'object') return '';
-    if (q.correct_answer != null && String(q.correct_answer) !== '') return String(q.correct_answer);
+    const ca = safeStr(q.correct_answer);
+    if (ca !== '') return ca;
     const cIdx = normalizeIndex(q.correct_index);
     if (cIdx >= 0 && Array.isArray(q.options) && q.options[cIdx] != null) {
-      return `${SQ.optionLetter(cIdx)} — ${q.options[cIdx]}`;
+      return `${SQ.optionLetter(cIdx)} — ${safeStr(q.options[cIdx])}`;
     }
     return '';
   }
@@ -474,7 +500,7 @@
 
   function rankDeltaBadgeHTML(delta) {
     const d = Number(delta || 0);
-    if (!d) return '';
+    if (!Number.isFinite(d) || d === 0) return '';
     if (d > 0) {
       return `<span class="rank-delta is-up">${SQ.esc(t('rank_up', { n: d }))}</span>`;
     }
@@ -555,7 +581,8 @@
     if (fill) fill.classList.remove('reading');
 
     if (s.paused) {
-      const rem = Math.max(0, s.remaining_ms || 0);
+      const rawRem = Number(s.remaining_ms);
+      const rem = Number.isFinite(rawRem) && rawRem > 0 ? rawRem : 0;
       const ratio = Math.max(0, Math.min(1, rem / totalMs));
       const secLeft = Math.ceil(rem / 1000);
       if (fill) {
@@ -573,7 +600,7 @@
 
     if (fill) fill.classList.remove('paused');
     if (secEl) secEl.classList.remove('paused');
-    if (!s.ends_at_unix_ms) return;
+    if (typeof s.ends_at_unix_ms !== 'number' || !Number.isFinite(s.ends_at_unix_ms) || s.ends_at_unix_ms <= 0) return;
 
     let lastShownSec = -1;
     let lastUrgent = null;
@@ -650,6 +677,7 @@
     clearPlayerTimers();
     if (!playerView) return;
     const shouldFocusHeading = Boolean(opts && opts.focusHeading);
+    const skipAutoFocus = Boolean(opts && opts.skipAutoFocus);
     const banner = wsBannerHTML();
     if (isKicked) {
       if (topbarMeta) topbarMeta.innerHTML = '';
@@ -905,7 +933,7 @@
           try { openInput.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) {}
         }, 180);
       });
-      if (!openInput.disabled && !document.querySelector('dialog[open]')) {
+      if (!skipAutoFocus && !openInput.disabled && !document.querySelector('dialog[open]')) {
         openFocusTimer = setTimeout(() => {
           openFocusTimer = 0;
           if (!openInput.isConnected || openInput.disabled || document.querySelector('dialog[open]')) return;
@@ -979,7 +1007,7 @@
       const existingInput = document.getElementById('player-open-input');
       const savedDraft = existingInput ? existingInput.value : '';
       const hadFocus = existingInput && document.activeElement === existingInput;
-      renderPlayer();
+      renderPlayer({ skipAutoFocus: !hadFocus });
       const nextInput = document.getElementById('player-open-input');
       if (nextInput) {
         if (savedDraft) nextInput.value = savedDraft;
@@ -1011,10 +1039,15 @@
         const resp = await fetch(SQ.apiUrl(`api/rooms/${encodeURIComponent(urlRoom)}/session`), { cache: 'no-store' });
         if (resp.ok) {
           const data = await resp.json().catch(() => null);
-          if (data && typeof data === 'object' && !Array.isArray(data) && data.active && data.player_token) {
-            SQ.toast(t('reclaimed_welcome', { name: data.name }));
-            startPlayerMode(data.room_code, data.player_token, data.name);
-            return;
+          if (data && typeof data === 'object' && !Array.isArray(data) && data.active) {
+            const sessionRoom = typeof data.room_code === 'string' ? data.room_code.trim() : '';
+            const sessionToken = typeof data.player_token === 'string' ? data.player_token : '';
+            if (sessionRoom && sessionToken) {
+              const sessionName = typeof data.name === 'string' ? data.name : '';
+              SQ.toast(t('reclaimed_welcome', { name: sessionName }));
+              startPlayerMode(sessionRoom, sessionToken, sessionName);
+              return;
+            }
           }
         }
       } catch (_) {}

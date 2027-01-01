@@ -89,6 +89,13 @@
   } catch (_) {}
   let autoTimerStartDelay = 0;
   let readingFailsafeTimer = 0;
+  let copyLinkTimer = 0;
+  let copyCodeTimer = 0;
+
+  function clearCopyTimers() {
+    if (copyLinkTimer) { clearTimeout(copyLinkTimer); copyLinkTimer = 0; }
+    if (copyCodeTimer) { clearTimeout(copyCodeTimer); copyCodeTimer = 0; }
+  }
 
   let ws = null;
   let wsUseTokenFallback = false;
@@ -151,8 +158,16 @@
     if (externalScriptLoads.has(src)) return externalScriptLoads.get(src);
     const p = new Promise((resolve, reject) => {
       const existing = Array.from(document.scripts).find((el) => el.getAttribute('src') === src || el.src === src);
-      if (existing && existing.dataset.loaded === '1') {
-        resolve();
+      if (existing) {
+        if (existing.dataset && existing.dataset.loaded === '1') {
+          resolve();
+          return;
+        }
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener('error', () => {
+          externalScriptLoads.delete(src);
+          reject(new Error('script_load_failed'));
+        }, { once: true });
         return;
       }
       const s = document.createElement('script');
@@ -160,11 +175,14 @@
       s.async = true;
       s.defer = true;
       s.onload = () => {
-        s.dataset.loaded = '1';
+        if (s.dataset) s.dataset.loaded = '1';
         resolve();
       };
       s.onerror = () => {
         externalScriptLoads.delete(src);
+        if (s.parentNode) {
+          try { s.parentNode.removeChild(s); } catch (_) {}
+        }
         reject(new Error('script_load_failed'));
       };
       document.head.appendChild(s);
@@ -544,6 +562,12 @@
         }
         return;
       }
+      const createdRoom = typeof data.room_code === 'string' ? data.room_code.trim() : '';
+      const createdToken = typeof data.host_token === 'string' ? data.host_token : '';
+      if (!createdRoom) {
+        setHostError(t('err_create_room'));
+        return;
+      }
       pickerToken = '';
       pickerSheetID = '';
       pickerSheetName = '';
@@ -554,7 +578,7 @@
         question_count: data.question_count || 0,
         lang: i18n.getLang(),
       });
-      startHostMode(data.room_code, data.host_token);
+      startHostMode(createdRoom, createdToken);
     } catch (_) {
       setHostError(t('err_network_create'));
     } finally {
@@ -581,7 +605,13 @@
     });
   }
 
-  const isDesktopLayout = () => window.matchMedia('(min-width: 1100px)').matches;
+  const isDesktopLayout = () => {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia('(min-width: 1100px)').matches);
+    } catch (_) {
+      return false;
+    }
+  };
 
   function startHostMode(code, token) {
     clearReadingTimers();
@@ -663,6 +693,7 @@
     socket.addEventListener('close', (ev) => {
       if (ws !== socket || !roomCode) return;
       if (ev && (ev.code === 4001 || ev.code === 4004 || ev.code === 1008)) {
+        clearCopyTimers();
         clearTimeout(reconnectTimer);
         clearReadingTimers();
         cancelAnimationFrame(timerRaf);
@@ -781,7 +812,7 @@
         lastReading = Boolean(normalized.reading);
         if (timerJustStarted) {
           clearReadingTimers();
-          audio.playQuestionStart();
+          if (audio && typeof audio.playQuestionStart === 'function') audio.playQuestionStart();
           SQ.announce(t('announce_timer_started'));
         }
         triggerPhaseAudioAndVoice(normalized);
@@ -806,7 +837,7 @@
           hostState.players = msg.players.filter((p) => p && typeof p === 'object');
           knownPlayerCount = hostState.players.length;
           if (hostState.phase === 'LOBBY' && knownPlayerCount > prev) {
-            audio.playJoin();
+            if (audio && typeof audio.playJoin === 'function') audio.playJoin();
           }
           if (hostState.phase === 'LOBBY' && renderLobbyRoster(hostState.players)) {
             renderNavDrawer();
@@ -885,7 +916,7 @@
       const effectiveLang = msg.quiz_lang || i18n.getLang();
       const willAutoSpeak = voice && voice.isEnabled() && voice.isAutoRead();
       if (willAutoSpeak && msg.question && typeof msg.question === 'object') {
-        audio.playQuestionCueShort();
+        if (audio && typeof audio.playQuestionCueShort === 'function') audio.playQuestionCueShort();
         voice.speakQuestion(msg.question, msg.question_index, msg.total_questions, effectiveLang);
         if (msg.reading) {
           const armedIdx = msg.question_index;
@@ -899,15 +930,15 @@
       } else {
         if (voice) voice.stop();
         if (!msg.reading) {
-          audio.playQuestionStart();
+          if (audio && typeof audio.playQuestionStart === 'function') audio.playQuestionStart();
         }
       }
     } else if (msg.phase === 'QUESTION_REVEAL') {
       if (voice) voice.stop();
-      audio.playReveal(true);
+      if (audio && typeof audio.playReveal === 'function') audio.playReveal(true);
     } else if (msg.phase === 'PODIUM') {
       if (voice) voice.stop();
-      audio.playPodium();
+      if (audio && typeof audio.playPodium === 'function') audio.playPodium();
       window.SheetQuizAnalytics?.track('quiz_completed', {
         question_count: msg.total_questions || 0,
         player_count: (msg.players || []).length,
@@ -962,7 +993,7 @@
   }
 
   function syncNavDockClass() {
-    const docked = Boolean(navOpen && isDesktopLayout() && !hostView.classList.contains('hidden'));
+    const docked = Boolean(navOpen && isDesktopLayout() && hostView && !hostView.classList.contains('hidden'));
     document.body.classList.toggle('host-nav-docked', docked);
     const drawer = document.getElementById('host-nav-drawer');
     if (drawer) {
@@ -992,9 +1023,11 @@
       const chev = tab.querySelector('.nav-tab-chevron');
       if (chev) chev.textContent = navOpen ? '›' : '‹';
     }
-    hostView.querySelectorAll('[data-open-nav]').forEach((btn) => {
-      btn.setAttribute('aria-expanded', navOpen ? 'true' : 'false');
-    });
+    if (hostView) {
+      hostView.querySelectorAll('[data-open-nav]').forEach((btn) => {
+        btn.setAttribute('aria-expanded', navOpen ? 'true' : 'false');
+      });
+    }
     syncNavDockClass();
     if (!opts.skipFocus) {
       if (navOpen) {
@@ -1498,7 +1531,7 @@
     }
     const canMerge = list.length > 1;
     return list.map((p) => {
-      const mergeBtn = canMerge && !p.connected
+      const mergeBtn = canMerge && !p.connected && p.id
         ? `<button type="button" class="player-merge-btn" data-merge-id="${SQ.esc(p.id)}" data-merge-name="${SQ.esc(p.name)}" aria-label="${SQ.esc(t('host_merge_btn', { name: p.name }))}" title="${SQ.esc(t('host_merge_btn', { name: p.name }))}">⇄</button>`
         : '';
       return `
@@ -1517,11 +1550,12 @@
     const descEl = document.getElementById('merge-dialog-desc');
     const listEl = document.getElementById('merge-target-list');
     const closeX = document.getElementById('merge-dialog-close-x');
-    if (!dlg || !listEl || !hostState || typeof dlg.showModal !== 'function' || dlg.open) return;
+    if (!dlg || !listEl || !hostState || !srcID || typeof dlg.showModal !== 'function' || dlg.open) return;
+    const candidates = (Array.isArray(hostState.players) ? hostState.players : []).filter((p) => p && typeof p === 'object' && p.id && p.id !== srcID);
+    if (!candidates.length) return;
     if (closeX) closeX.setAttribute('aria-label', t('nav_close'));
     if (descEl) descEl.textContent = t('merge_dialog_desc', { name: srcName });
 
-    const candidates = (Array.isArray(hostState.players) ? hostState.players : []).filter((p) => p && typeof p === 'object' && p.id !== srcID);
     listEl.innerHTML = candidates.map((p) => `
       <button type="button" class="merge-target-btn" data-target-id="${SQ.esc(p.id)}" data-target-name="${SQ.esc(p.name)}">
         <span class="dot ${p.connected ? 'is-online' : 'is-offline'}" aria-hidden="true"></span>
@@ -1533,6 +1567,7 @@
     listEl.querySelectorAll('[data-target-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const dstID = btn.getAttribute('data-target-id');
+        if (!dstID) return;
         const dstName = btn.getAttribute('data-target-name') || '';
         sendCommand({
           type: 'HOST_MERGE_PLAYER',
@@ -1623,7 +1658,8 @@
     const secEl = document.getElementById('host-timer-sec');
 
     if (s.reading) {
-      const rem = Math.max(0, s.remaining_ms || totalMs);
+      const rawRem = Number(s.remaining_ms);
+      const rem = Number.isFinite(rawRem) && rawRem > 0 ? rawRem : totalMs;
       const secLeft = Math.ceil(rem / 1000);
       if (fill) {
         fill.style.transform = 'scaleX(1)';
@@ -1640,7 +1676,8 @@
     if (fill) fill.classList.remove('reading');
 
     if (s.paused) {
-      const rem = Math.max(0, s.remaining_ms || 0);
+      const rawRem = Number(s.remaining_ms);
+      const rem = Number.isFinite(rawRem) && rawRem > 0 ? rawRem : 0;
       const ratio = Math.max(0, Math.min(1, rem / totalMs));
       const secLeft = Math.ceil(rem / 1000);
       if (fill) {
@@ -1658,7 +1695,7 @@
 
     if (fill) fill.classList.remove('paused');
     if (secEl) secEl.classList.remove('paused');
-    if (!s.ends_at_unix_ms) return;
+    if (typeof s.ends_at_unix_ms !== 'number' || !Number.isFinite(s.ends_at_unix_ms) || s.ends_at_unix_ms <= 0) return;
 
     let lastShownSec = -1;
     let lastUrgent = null;
@@ -1690,7 +1727,7 @@
       lastUrgent = isUrgent;
       if (secLeft > 0 && secLeft <= 5 && secLeft !== lastTickSec) {
         lastTickSec = secLeft;
-        audio.playTick(secLeft <= 2);
+        if (audio && typeof audio.playTick === 'function') audio.playTick(secLeft <= 2);
         if (secLeft === 5) {
           SQ.announce(t('player_seconds_left', { s: secLeft }));
         }
@@ -1748,17 +1785,17 @@
   function questionStatsHTML(stats, totalConnected) {
     if (!stats || typeof stats !== 'object') return '';
     const chips = [];
-    if (stats.answered_count != null && Number.isFinite(Number(stats.answered_count))) {
+    if (typeof stats.answered_count === 'number' && Number.isFinite(stats.answered_count)) {
       chips.push(`<span class="pill">${SQ.esc(t('stats_answered', { answered: stats.answered_count, total: totalConnected || stats.answered_count }))}</span>`);
     }
-    if (stats.accuracy_pct != null && Number.isFinite(Number(stats.accuracy_pct))) {
-      chips.push(`<span class="pill">${SQ.esc(t('stats_accuracy', { pct: Math.round(Number(stats.accuracy_pct)) }))}</span>`);
+    if (typeof stats.accuracy_pct === 'number' && Number.isFinite(stats.accuracy_pct)) {
+      chips.push(`<span class="pill">${SQ.esc(t('stats_accuracy', { pct: Math.round(stats.accuracy_pct) }))}</span>`);
     }
-    if (Number.isFinite(Number(stats.avg_response_ms)) && Number(stats.avg_response_ms) > 0) {
-      chips.push(`<span class="pill">${SQ.esc(t('stats_avg_time', { sec: (Number(stats.avg_response_ms) / 1000).toFixed(1) }))}</span>`);
+    if (typeof stats.avg_response_ms === 'number' && Number.isFinite(stats.avg_response_ms) && stats.avg_response_ms > 0) {
+      chips.push(`<span class="pill">${SQ.esc(t('stats_avg_time', { sec: (stats.avg_response_ms / 1000).toFixed(1) }))}</span>`);
     }
-    if (stats.fastest_correct && typeof stats.fastest_correct === 'object' && stats.fastest_correct.name && Number.isFinite(Number(stats.fastest_correct.response_ms))) {
-      chips.push(`<span class="pill streak-pill">⚡ ${SQ.esc(t('stats_fastest', { name: stats.fastest_correct.name, sec: (Number(stats.fastest_correct.response_ms) / 1000).toFixed(1) }))}</span>`);
+    if (stats.fastest_correct && typeof stats.fastest_correct === 'object' && stats.fastest_correct.name && typeof stats.fastest_correct.response_ms === 'number' && Number.isFinite(stats.fastest_correct.response_ms)) {
+      chips.push(`<span class="pill streak-pill">⚡ ${SQ.esc(t('stats_fastest', { name: stats.fastest_correct.name, sec: (stats.fastest_correct.response_ms / 1000).toFixed(1) }))}</span>`);
     }
     return chips.length ? `<div class="stats-strip">${chips.join('')}</div>` : '';
   }
@@ -1766,15 +1803,15 @@
   function podiumStatsHTML(ps) {
     if (!ps || typeof ps !== 'object') return '';
     const cards = [];
-    if (Number.isFinite(Number(ps.total_questions_played)) && Number(ps.total_questions_played) > 0) {
-      const avgPct = Number.isFinite(Number(ps.avg_accuracy_pct)) ? Math.round(Number(ps.avg_accuracy_pct)) : 0;
-      cards.push(`<div class="podium-stat-card">${SQ.esc(t('podium_best_accuracy', { pct: avgPct, n: Number(ps.total_questions_played) }))}</div>`);
+    if (typeof ps.total_questions_played === 'number' && Number.isFinite(ps.total_questions_played) && ps.total_questions_played > 0) {
+      const avgPct = typeof ps.avg_accuracy_pct === 'number' && Number.isFinite(ps.avg_accuracy_pct) ? Math.round(ps.avg_accuracy_pct) : 0;
+      cards.push(`<div class="podium-stat-card">${SQ.esc(t('podium_best_accuracy', { pct: avgPct, n: ps.total_questions_played }))}</div>`);
     }
-    if (ps.fastest_player && typeof ps.fastest_player === 'object' && ps.fastest_player.name && Number.isFinite(Number(ps.fastest_player.avg_response_ms))) {
-      cards.push(`<div class="podium-stat-card">⚡ ${SQ.esc(t('podium_fastest_avg', { name: ps.fastest_player.name, sec: (Number(ps.fastest_player.avg_response_ms) / 1000).toFixed(1) }))}</div>`);
+    if (ps.fastest_player && typeof ps.fastest_player === 'object' && ps.fastest_player.name && typeof ps.fastest_player.avg_response_ms === 'number' && Number.isFinite(ps.fastest_player.avg_response_ms)) {
+      cards.push(`<div class="podium-stat-card">⚡ ${SQ.esc(t('podium_fastest_avg', { name: ps.fastest_player.name, sec: (ps.fastest_player.avg_response_ms / 1000).toFixed(1) }))}</div>`);
     }
-    if (ps.longest_streak_player && typeof ps.longest_streak_player === 'object' && ps.longest_streak_player.name && Number.isFinite(Number(ps.longest_streak_player.streak)) && Number(ps.longest_streak_player.streak) > 1) {
-      cards.push(`<div class="podium-stat-card">🔥 ${SQ.esc(t('podium_longest_streak', { name: ps.longest_streak_player.name, n: Number(ps.longest_streak_player.streak) }))}</div>`);
+    if (ps.longest_streak_player && typeof ps.longest_streak_player === 'object' && ps.longest_streak_player.name && typeof ps.longest_streak_player.streak === 'number' && Number.isFinite(ps.longest_streak_player.streak) && ps.longest_streak_player.streak > 1) {
+      cards.push(`<div class="podium-stat-card">🔥 ${SQ.esc(t('podium_longest_streak', { name: ps.longest_streak_player.name, n: ps.longest_streak_player.streak }))}</div>`);
     }
     if (!cards.length) return '';
     return `
@@ -2032,7 +2069,7 @@
       `).join('');
 
       const rest = lb.map((p, idx) => {
-        const mergeBtn = lb.length > 1
+        const mergeBtn = lb.length > 1 && p.id
           ? `<button type="button" class="player-merge-btn" data-merge-id="${SQ.esc(p.id)}" data-merge-name="${SQ.esc(p.name)}" aria-label="${SQ.esc(t('host_merge_btn', { name: p.name }))}" title="${SQ.esc(t('host_merge_btn', { name: p.name }))}">⇄</button>`
           : '';
         return `
@@ -2106,7 +2143,9 @@
         SQ.toast(t(ok ? 'copy_link_done' : 'copy_link_fail'), !ok);
         copyBtn.textContent = t(ok ? 'copy_link_done' : 'copy_link_fail');
         copyBtn.classList.toggle('copied', ok);
-        setTimeout(() => {
+        if (copyLinkTimer) clearTimeout(copyLinkTimer);
+        copyLinkTimer = setTimeout(() => {
+          copyLinkTimer = 0;
           const btnNow = document.getElementById('copy-join-link-btn');
           if (btnNow) {
             btnNow.textContent = t('copy_link_btn');
@@ -2125,7 +2164,9 @@
         if (codeBtn) {
           codeBtn.textContent = t(ok ? 'copy_code_done' : 'copy_link_fail');
           codeBtn.classList.toggle('copied', ok);
-          setTimeout(() => {
+          if (copyCodeTimer) clearTimeout(copyCodeTimer);
+          copyCodeTimer = setTimeout(() => {
+            copyCodeTimer = 0;
             const btnNow = document.getElementById('copy-room-code-btn');
             if (btnNow) {
               btnNow.textContent = t('copy_code_btn');
@@ -2173,6 +2214,7 @@
     const resetBtn = document.getElementById('host-reset-btn');
     if (resetBtn) {
       resetBtn.addEventListener('click', () => {
+        clearCopyTimers();
         clearTimeout(reconnectTimer);
         clearReadingTimers();
         cancelAnimationFrame(timerRaf);
@@ -2194,7 +2236,7 @@
   }
 
   document.addEventListener('keydown', (e) => {
-    if (hostView.classList.contains('hidden')) return;
+    if (!hostView || hostView.classList.contains('hidden')) return;
     if (e.key === 'Tab' && navOpen && !isDesktopLayout()) {
       const drawer = document.getElementById('host-nav-drawer');
       if (drawer && (drawer.contains(document.activeElement) || !document.querySelector('dialog[open]'))) {
@@ -2286,7 +2328,7 @@
       return;
     }
 
-    if ((e.code === 'Space' || e.code === 'Enter') && !(target && target.closest('button, a, summary, [role="button"]'))) {
+    if ((e.code === 'Space' || e.code === 'Enter') && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey && !(target && target.closest('button, a, summary, [role="button"]'))) {
       const btn = document.getElementById('host-next-btn');
       if (btn) {
         e.preventDefault();
@@ -2323,13 +2365,13 @@
   });
 
   window.addEventListener('resize', () => {
-    if (!hostView.classList.contains('hidden')) {
+    if (hostView && !hostView.classList.contains('hidden')) {
       syncNavDockClass();
     }
   });
 
   window.addEventListener('sq:voicestate', () => {
-    if (!hostView.classList.contains('hidden')) {
+    if (hostView && !hostView.classList.contains('hidden')) {
       updateVoiceUI();
     }
   });
@@ -2354,7 +2396,7 @@
   window.addEventListener('sq:langchange', () => {
     syncDrivePickerUI();
     checkAuthStatus();
-    if (!hostView.classList.contains('hidden')) {
+    if (hostView && !hostView.classList.contains('hidden')) {
       renderHost();
       renderNavDrawer();
     }
