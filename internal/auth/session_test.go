@@ -34,8 +34,14 @@ func TestSignerHostAndPlayer(t *testing.T) {
 		t.Fatalf("unexpected player verify: role=%q pid=%q ok=%v", role, pid, ok)
 	}
 
-	// Tamper signature
-	tampered := playerTok[:len(playerTok)-2] + "00"
+	// Tamper signature deterministically at len(playerTok)-2
+	targetIdx := len(playerTok) - 2
+	char := playerTok[targetIdx]
+	replacement := "A"
+	if char == 'A' {
+		replacement = "0"
+	}
+	tampered := playerTok[:targetIdx] + replacement + playerTok[targetIdx+1:]
 	if _, _, ok := s.Verify(tampered, "K7P9M2"); ok {
 		t.Fatal("expected tampered token to fail")
 	}
