@@ -1384,6 +1384,23 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	b.mu.Unlock()
 
 	b.emitSpeakingStartForEpoch(qIndex, voice, lang, requestID, epoch)
+
+	b.mu.Lock()
+	closed := b.closed
+	superseded := b.epoch != epoch
+	b.mu.Unlock()
+	if closed || superseded {
+		_ = newConn.CloseNow()
+		b.wg.Done()
+		if closed {
+			return errors.New("voice bridge closed")
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
+
 	go b.readUpstreamLoop(newConn, epoch)
 
 	wCtx, cancel := context.WithTimeout(dialCtx, 10*time.Second)
@@ -1415,6 +1432,21 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 		}
 		_ = newConn.Close(websocket.StatusGoingAway, "gemini live write")
 		return fmt.Errorf("gemini live write: %w", err)
+	}
+
+	b.mu.Lock()
+	closed = b.closed
+	superseded = b.epoch != epoch
+	b.mu.Unlock()
+	if closed || superseded {
+		_ = newConn.CloseNow()
+		if closed {
+			return errors.New("voice bridge closed")
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
 	}
 
 	return nil
