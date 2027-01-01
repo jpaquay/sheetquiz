@@ -87,7 +87,7 @@ func sanitizePublicBaseURL(raw string) string {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return ""
 	}
-	if sanitizeHost(u.Host) == "" {
+	if sanitizeHost(u.Host) != u.Host {
 		return ""
 	}
 	if u.Path != "" {
