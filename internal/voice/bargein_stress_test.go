@@ -276,6 +276,190 @@ func TestVoiceConcurrentCanReuseWriteFailureDoesNotClobberNewTurn(t *testing.T) 
 	}
 }
 
+// TestVoiceNewConnWriteSupersededReturnsCanceled deterministically parks Speak
+// after registering b.conn and before calling newConn.Write, then supersedes it
+// with Stop() or Close() to ensure the failing write returns context.Canceled
+// (or "voice bridge closed") instead of wrapping a closed-connection error.
+func TestVoiceNewConnWriteSupersededReturnsCanceled(t *testing.T) {
+	t.Run("Stop", func(t *testing.T) {
+		mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close(websocket.StatusNormalClosure, "")
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+			_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{}}`))
+			for {
+				if _, _, err := conn.Read(r.Context()); err != nil {
+					return
+				}
+			}
+		}))
+		defer mockGemini.Close()
+
+		ctrlCh := make(chan outFrame, 1)
+		audioCh := make(chan outFrame, 16)
+		writerDone := make(chan struct{})
+		defer close(writerDone)
+
+		b := newUpstreamBridge(Config{
+			APIKey:   "test-key",
+			Endpoint: "ws" + strings.TrimPrefix(mockGemini.URL, "http"),
+			Model:    DefaultModel,
+			Voice:    DefaultVoice,
+		}, ctrlCh, audioCh, writerDone)
+		defer b.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Fill ctrlCh so Speak blocks in emitSpeakingStartForEpoch right after
+		// registering b.conn and before calling newConn.Write.
+		ctrlCh <- outFrame{msgType: websocket.MessageText, data: []byte(`{"type":"FILLER"}`)}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- b.Speak(ctx, "en", DefaultVoice, "turn-1", 0, 1)
+		}()
+
+		// Drain "connecting" and "connected" status frames, leaving ctrlCh full for SPEAKING_START.
+		for range 2 {
+			select {
+			case <-ctrlCh:
+			case <-ctx.Done():
+				t.Fatal("timed out draining initial status frames")
+			}
+		}
+
+		// Wait until Speak has published b.conn and entered StateSpeaking.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			b.mu.Lock()
+			ready := b.conn != nil && b.turnActive
+			b.mu.Unlock()
+			if ready {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for Speak to register newConn")
+			}
+			runtime.Gosched()
+		}
+
+		// Supersede the turn while Speak is between b.mu.Unlock() and newConn.Write().
+		// Stop() bumps epoch (unblocking emitSpeakingStartForEpoch), cancels dialCtx,
+		// and closes newConn immediately; run it concurrently because Stop() also
+		// enqueues an unscoped INTERRUPTED frame onto ctrlCh.
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			b.Stop()
+		}()
+
+		select {
+		case err := <-errCh:
+			if err != context.Canceled {
+				<-ctrlCh
+				<-stopDone
+				t.Fatalf("Speak error when superseded by Stop = %v, want exact context.Canceled", err)
+			}
+		case <-ctx.Done():
+			<-ctrlCh
+			<-stopDone
+			t.Fatal("timed out waiting for superseded Speak to return")
+		}
+		<-ctrlCh
+		<-stopDone
+		if m := b.Metrics(); m.InvalidTransitions != 0 {
+			t.Fatalf("expected 0 invalid transitions, got %d (history=%+v)", m.InvalidTransitions, b.Transitions())
+		}
+		if b.State() == StateError {
+			t.Fatalf("superseded Speak must not leave bridge in StateError")
+		}
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close(websocket.StatusNormalClosure, "")
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+			_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{}}`))
+			for {
+				if _, _, err := conn.Read(r.Context()); err != nil {
+					return
+				}
+			}
+		}))
+		defer mockGemini.Close()
+
+		ctrlCh := make(chan outFrame, 1)
+		audioCh := make(chan outFrame, 16)
+		writerDone := make(chan struct{})
+		defer close(writerDone)
+
+		b := newUpstreamBridge(Config{
+			APIKey:   "test-key",
+			Endpoint: "ws" + strings.TrimPrefix(mockGemini.URL, "http"),
+			Model:    DefaultModel,
+			Voice:    DefaultVoice,
+		}, ctrlCh, audioCh, writerDone)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ctrlCh <- outFrame{msgType: websocket.MessageText, data: []byte(`{"type":"FILLER"}`)}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- b.Speak(ctx, "en", DefaultVoice, "turn-1", 0, 1)
+		}()
+
+		for range 2 {
+			select {
+			case <-ctrlCh:
+			case <-ctx.Done():
+				t.Fatal("timed out draining initial status frames")
+			}
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			b.mu.Lock()
+			ready := b.conn != nil && b.turnActive
+			b.mu.Unlock()
+			if ready {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for Speak to register newConn")
+			}
+			runtime.Gosched()
+		}
+
+		b.Close()
+
+		select {
+		case err := <-errCh:
+			if err == nil || err.Error() != "voice bridge closed" {
+				t.Fatalf("Speak error when superseded by Close = %v, want %q", err, "voice bridge closed")
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for closed Speak to return")
+		}
+		if b.State() != StateClosed {
+			t.Fatalf("state after Close = %s, want %s", b.State(), StateClosed)
+		}
+	})
+}
+
 // TestVoiceConcurrentSpeakStopCloseRace hammers a single upstreamBridge directly from
 // multiple goroutines invoking Speak, Stop, stale/current audio sends, Metrics, and
 // Transitions, then closes the bridge and asserts terminal Closed invariants and
