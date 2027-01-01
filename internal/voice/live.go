@@ -241,12 +241,48 @@ func (s *Service) acquireSlot(roomCode string) error {
 	}
 	s.roomConns[roomCode]++
 	s.totalConns++
+	return nil
+}
+
+// acquireSessionSlot reserves a room/global voice slot and registers the
+// HandleWS goroutine with s.wg atomically against Service.Close so wg.Add
+// never races with wg.Wait and Close never observes unreleased slots.
+func (s *Service) acquireSessionSlot(roomCode string) error {
+	if s == nil {
+		return errGlobalVoiceCapReached
+	}
+	s.roomMu.Lock()
+	defer s.roomMu.Unlock()
+	if s.closed || (s.ctx != nil && s.ctx.Err() != nil) {
+		return errVoiceServiceClosed
+	}
+	if s.totalConns >= s.cfg.MaxGlobalConns {
+		return errGlobalVoiceCapReached
+	}
+	if s.roomConns == nil {
+		s.roomConns = make(map[string]int)
+	}
+	if s.roomConns[roomCode] >= s.cfg.MaxConnsPerRoom {
+		return errRoomVoiceCapReached
+	}
+	s.roomConns[roomCode]++
+	s.totalConns++
 	s.wg.Add(1)
 	return nil
 }
 
-// beginSession checks whether the service is closed or shutting down
-// and returns true if new sessions are allowed to start.
+// isClosed reports whether the voice service has begun shutting down.
+func (s *Service) isClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.roomMu.Lock()
+	defer s.roomMu.Unlock()
+	return s.closed || (s.ctx != nil && s.ctx.Err() != nil)
+}
+
+// beginSession registers an active HandleWS goroutine with s.wg atomically
+// against Service.Close so wg.Add never races with wg.Wait.
 func (s *Service) beginSession() bool {
 	if s == nil {
 		return false
@@ -256,6 +292,7 @@ func (s *Service) beginSession() bool {
 	if s.closed || (s.ctx != nil && s.ctx.Err() != nil) {
 		return false
 	}
+	s.wg.Add(1)
 	return true
 }
 
@@ -615,7 +652,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			return
 		}
 
-		if err := s.acquireSlot(code); err != nil {
+		if err := s.acquireSessionSlot(code); err != nil {
 			status := http.StatusTooManyRequests
 			if errors.Is(err, errGlobalVoiceCapReached) || errors.Is(err, errVoiceServiceClosed) {
 				status = http.StatusServiceUnavailable
@@ -623,8 +660,10 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			writeJSONError(w, status, err.Error())
 			return
 		}
-		defer s.releaseSlot(code)
-		defer s.wg.Done()
+		defer func() {
+			s.releaseSlot(code)
+			s.wg.Done()
+		}()
 
 		clientConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			CompressionMode: websocket.CompressionDisabled,
@@ -636,7 +675,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		clientConn.SetReadLimit(DefaultClientWSReadLimit)
 		defer clientConn.Close(websocket.StatusNormalClosure, "")
 
-		if !s.beginSession() {
+		if s.isClosed() {
 			_ = clientConn.Close(websocket.StatusGoingAway, "voice service shutting down")
 			return
 		}
