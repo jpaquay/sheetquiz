@@ -1492,7 +1492,7 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 	for retry := range maxRetries {
 		b.mu.Lock()
 		superseded = b.closed || b.epoch != startEpoch
-		if !superseded {
+		if !superseded && ctx.Err() == nil {
 			b.transitionLocked(StateReconnecting)
 		}
 		b.mu.Unlock()
@@ -1518,7 +1518,7 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 
 		b.mu.Lock()
 		superseded = b.closed || b.epoch != startEpoch
-		if !superseded && resumeHandle != "" {
+		if !superseded && ctx.Err() == nil && resumeHandle != "" {
 			b.transitionLocked(StateResuming)
 		}
 		b.mu.Unlock()
