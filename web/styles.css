@@ -1737,6 +1737,8 @@ html[data-season="christmas"] .edition-pill {
   body,
   .container,
   .site-footer,
+  .site-footer .footer-link,
+  .footer-consent-btn,
   .btn,
   .icon-btn,
   .pad-btn,
@@ -2353,14 +2355,6 @@ html[data-season="christmas"] .edition-pill {
 :root:not([data-season="christmas"]) {
   --accent: #047857;
   --accent-hover: #065f46;
-}
-
-/* Gold buttons: same AA-safe tone in both themes. */
-.btn-gold {
-  background: #b45309;
-}
-.btn-gold:hover:not(:disabled) {
-  background: #92400e;
 }
 
 /* Form controls use the page font instead of the browser default. */

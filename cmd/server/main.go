@@ -212,7 +212,7 @@ func main() {
 	)
 	if cfg.hostProxyTarget != "" {
 		targetURL, err := url.Parse(cfg.hostProxyTarget)
-		if err != nil || targetURL.Scheme == "" || targetURL.Host == "" {
+		if err != nil || (targetURL.Scheme != "http" && targetURL.Scheme != "https") || targetURL.Host == "" {
 			log.Fatalf("invalid HOST_PROXY_TARGET %q", cfg.hostProxyTarget)
 		}
 		handler = buildHostProxyHandler(mux, targetURL, iapVerifier, signer.KeyMaterial(), buildContentSecurityPolicy(validGAMeasurementID(cfg.gaMeasurementID) != "", cfg.picker.Enabled(), allowInsecureWS))
@@ -603,15 +603,15 @@ func serveStaticEntry(w http.ResponseWriter, r *http.Request, name string, entry
 		http.NotFound(w, r)
 		return
 	}
+	h := w.Header()
+	h.Set("Content-Type", entry.contentType)
+	h.Set("ETag", entry.etag)
 	if r.Header.Get("Range") != "" {
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(entry.raw))
 		return
 	}
-	h := w.Header()
-	h.Set("Content-Type", entry.contentType)
-	h.Set("ETag", entry.etag)
 	if len(entry.gz) > 0 {
-		h.Add("Vary", "Accept-Encoding")
+		addVaryToken(h, "Accept-Encoding")
 	}
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), entry.etag) {
 		w.WriteHeader(http.StatusNotModified)
@@ -650,7 +650,7 @@ func (s *staticAssetStore) handleFS(assets fs.FS) http.HandlerFunc {
 			return
 		}
 		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if clean == "" || clean == "." {
+		if clean == "" || clean == "." || clean == "index.html" {
 			serveStaticEntry(w, r, "index.html", s.index)
 			return
 		}
@@ -755,7 +755,7 @@ func handleAuthMe(iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker p
 			}
 		}
 
-		if !iap.Required() {
+		if iap == nil || !iap.Required() {
 			resp := map[string]any{
 				"iap_required":     false,
 				"authenticated":    false,
@@ -993,7 +993,7 @@ func privateSheetAuthMessage(pickerEnabled, oauthConfigured bool) string {
 
 func handleCreateRoom(hub *game.Hub, signer *auth.Signer, iap *auth.IAPVerifier, googleOAuth *auth.GoogleOAuth, picker pickerConfig, publicBaseURL string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if iap.Required() {
+		if iap != nil && iap.Required() {
 			if _, err := iap.VerifyRequest(r.Context(), r); err != nil {
 				status := http.StatusUnauthorized
 				if errors.Is(err, auth.ErrIAPUnauthorized) {
@@ -1462,7 +1462,15 @@ func (t *wsConnTracker) release() {
 	if t == nil {
 		return
 	}
-	t.active.Add(-1)
+	for {
+		cur := t.active.Load()
+		if cur <= 0 {
+			return
+		}
+		if t.active.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
 }
 
 func parseOriginHost(origin string) (string, bool) {
@@ -1477,6 +1485,9 @@ func parseOriginHost(origin string) (string, bool) {
 }
 
 func isAllowedWSOrigin(r *http.Request, originPatterns []string) bool {
+	if r == nil {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
@@ -1490,7 +1501,7 @@ func isAllowedWSOrigin(r *http.Request, originPatterns []string) bool {
 	}
 	for _, p := range originPatterns {
 		pattern := strings.ToLower(strings.TrimSpace(p))
-		if pattern == "" {
+		if pattern == "" || pattern == "*" {
 			continue
 		}
 		if originHost == pattern {
@@ -1950,11 +1961,15 @@ func (sw *securityHeadersResponseWriter) applyHeaders() {
 	if sw.isHTTPS {
 		setHeaderOnce(h, "Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
 	} else {
-		setHeaderOnce(h, "Strict-Transport-Security", "")
+		h.Del("Strict-Transport-Security")
 	}
 }
 
 func (sw *securityHeadersResponseWriter) WriteHeader(status int) {
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		sw.ResponseWriter.WriteHeader(status)
+		return
+	}
 	sw.applyHeaders()
 	sw.ResponseWriter.WriteHeader(status)
 }
@@ -2055,6 +2070,12 @@ func (cw *cacheStatusWriter) Unwrap() http.ResponseWriter {
 	return cw.ResponseWriter
 }
 
+func addVaryToken(h http.Header, token string) {
+	if !headerContainsToken(h.Values("Vary"), token) {
+		h.Add("Vary", token)
+	}
+}
+
 func cacheControlMiddlewareWithHashes(hashes map[string]string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isWebSocketRequest(r) {
@@ -2062,13 +2083,15 @@ func cacheControlMiddlewareWithHashes(hashes map[string]string, next http.Handle
 			return
 		}
 		p := r.URL.Path
+		cleaned := path.Clean(p)
 		switch {
-		case p == "/" || p == "/index.html" || p == "/host" || p == "/host/" || strings.HasPrefix(p, "/api/"):
+		case p == "/" || p == "/index.html" || p == "/host" || p == "/host/" || strings.HasPrefix(p, "/api/") ||
+			cleaned == "/" || cleaned == "/index.html" || cleaned == "/host" || cleaned == "/api" || strings.HasPrefix(cleaned, "/api/"):
 			w.Header().Set("Cache-Control", "no-store")
 		default:
-			switch strings.ToLower(path.Ext(p)) {
-			case ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2", ".webmanifest":
-				name := strings.TrimPrefix(path.Clean(p), "/")
+			switch strings.ToLower(path.Ext(cleaned)) {
+			case ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2", ".webmanifest":
+				name := strings.TrimPrefix(cleaned, "/")
 				publicVal := "public, max-age=300, stale-while-revalidate=600"
 				if expected, ok := hashes[name]; ok && expected != "" && r.URL.Query().Get("v") == expected {
 					publicVal = "public, max-age=31536000, immutable"
@@ -2174,7 +2197,7 @@ func (g *gzipResponseWriter) decide(status int, sniff []byte) {
 		g.compress = true
 		h.Del("Content-Length")
 		h.Set("Content-Encoding", "gzip")
-		h.Add("Vary", "Accept-Encoding")
+		addVaryToken(h, "Accept-Encoding")
 		gz := gzipWriterPool.Get().(*gzip.Writer)
 		gz.Reset(g.ResponseWriter)
 		g.gz = gz
