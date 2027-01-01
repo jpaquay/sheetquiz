@@ -31,14 +31,17 @@
   } catch (_) {}
 
   try {
-    const params = new URLSearchParams(window.location.search);
-    const rawSeason = params.get('season');
-    const rawThemeParam = params.get('theme');
-    const qSeason = (
-      (typeof rawSeason === 'string' && rawSeason.trim()) ||
-      (typeof rawThemeParam === 'string' && rawThemeParam.trim()) ||
-      ''
-    ).toLowerCase();
+    let qSeason = '';
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawSeason = params.get('season');
+      const rawThemeParam = params.get('theme');
+      qSeason = (
+        (typeof rawSeason === 'string' && rawSeason.trim()) ||
+        (typeof rawThemeParam === 'string' && rawThemeParam.trim()) ||
+        ''
+      ).toLowerCase();
+    } catch (_) {}
     let season = '';
     if (qSeason === 'christmas' || qSeason === 'xmas') {
       season = 'christmas';

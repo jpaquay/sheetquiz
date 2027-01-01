@@ -1341,8 +1341,8 @@ html[data-season="christmas"] .edition-pill {
 .lb-delta {
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(16, 185, 129, 0.22);
-  color: var(--success-fg);
+  background: var(--badge-player-bg);
+  color: var(--badge-player-fg);
   font-size: 0.85rem;
 }
 
@@ -1745,7 +1745,9 @@ html[data-season="christmas"] .edition-pill {
   .timer-fill,
   .host-nav-tab,
   .host-nav-backdrop,
+  .host-nav-backdrop.open,
   .host-nav-drawer,
+  .host-nav-drawer.open,
   .host-nav-progress-fill,
   .nav-q-item,
   .voice-eq i,
@@ -1931,7 +1933,7 @@ html[data-season="christmas"] .edition-pill {
   font-weight: 700;
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(148, 163, 184, 0.16);
+  background: rgba(148, 163, 184, 0.08);
   color: var(--muted);
 }
 
@@ -1941,8 +1943,8 @@ html[data-season="christmas"] .edition-pill {
 }
 
 .nav-q-status.status-revealed {
-  background: rgba(16, 185, 129, 0.2);
-  color: var(--success-fg);
+  background: var(--badge-player-bg);
+  color: var(--badge-player-fg);
 }
 
 .nav-q-type,
@@ -1967,7 +1969,7 @@ html[data-season="christmas"] .edition-pill {
 
 .nav-reopen-btn:hover {
   border-color: var(--gold);
-  color: var(--gold);
+  color: var(--gold-fg);
 }
 
 .nav-q-prompt {
@@ -2463,6 +2465,7 @@ textarea {
 .image-lightbox {
   width: min(920px, calc(100vw - 24px));
   max-height: calc(100dvh - 24px);
+  overflow-y: auto;
   padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -2472,9 +2475,15 @@ textarea {
   margin: auto;
 }
 
+.image-lightbox:modal {
+  overscroll-behavior: contain;
+}
+
 .image-lightbox::backdrop {
   background: rgba(2, 6, 23, 0.78);
   backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .image-lightbox-head {
@@ -2674,12 +2683,12 @@ textarea {
 }
 
 .rank-delta.is-up {
-  background: rgba(16, 185, 129, 0.22);
-  color: var(--success-fg);
+  background: var(--badge-player-bg);
+  color: var(--badge-player-fg);
 }
 
 .rank-delta.is-down {
-  background: rgba(244, 63, 94, 0.2);
+  background: rgba(244, 63, 94, 0.12);
   color: var(--danger-fg);
 }
 
