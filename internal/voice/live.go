@@ -204,7 +204,9 @@ func (s *Service) Close() {
 	if s == nil {
 		return
 	}
-	s.cancel()
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.wg.Wait()
 }
 
@@ -214,10 +216,16 @@ var (
 )
 
 func (s *Service) acquireSlot(roomCode string) error {
+	if s == nil {
+		return errGlobalVoiceCapReached
+	}
 	s.roomMu.Lock()
 	defer s.roomMu.Unlock()
 	if s.totalConns >= s.cfg.MaxGlobalConns {
 		return errGlobalVoiceCapReached
+	}
+	if s.roomConns == nil {
+		s.roomConns = make(map[string]int)
 	}
 	if s.roomConns[roomCode] >= s.cfg.MaxConnsPerRoom {
 		return errRoomVoiceCapReached
@@ -228,6 +236,9 @@ func (s *Service) acquireSlot(roomCode string) error {
 }
 
 func (s *Service) releaseSlot(roomCode string) {
+	if s == nil {
+		return
+	}
 	s.roomMu.Lock()
 	defer s.roomMu.Unlock()
 	if s.totalConns > 0 {
@@ -241,12 +252,22 @@ func (s *Service) releaseSlot(roomCode string) {
 }
 
 func (s *Service) allowTurn(roomCode string) bool {
-	now := time.Now()
+	if s == nil || s.cfg.TurnInterval <= 0 || s.cfg.TurnBurst <= 0 {
+		return false
+	}
+	clockFn := s.cfg.Clock
+	if clockFn == nil {
+		clockFn = time.Now
+	}
+	now := clockFn()
 	ratePerSec := 1.0 / s.cfg.TurnInterval.Seconds()
 	burst := float64(s.cfg.TurnBurst)
 
 	s.roomMu.Lock()
 	defer s.roomMu.Unlock()
+	if s.roomTurns == nil {
+		s.roomTurns = make(map[string]*turnBucket)
+	}
 
 	if len(s.roomTurns) >= 512 {
 		cutoff := now.Add(-15 * time.Minute)
@@ -553,6 +574,10 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			writeJSONError(w, http.StatusServiceUnavailable, "Gemini Live API key not configured")
 			return
 		}
+		if s.ctx != nil && s.ctx.Err() != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "voice service shutting down")
+			return
+		}
 
 		if err := s.acquireSlot(code); err != nil {
 			status := http.StatusTooManyRequests
@@ -577,7 +602,11 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		s.wg.Add(1)
 		defer s.wg.Done()
 
-		wsCtx, wsCancel := context.WithCancel(s.ctx)
+		baseCtx := s.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		wsCtx, wsCancel := context.WithCancel(baseCtx)
 		defer wsCancel()
 		stopAfter := context.AfterFunc(r.Context(), wsCancel)
 		defer stopAfter()
@@ -1075,6 +1104,13 @@ func (b *upstreamBridge) sendControlFrameForEpoch(frame outFrame, frameEpoch uin
 		}
 	}
 	select {
+	case <-b.doneCh:
+		return false
+	case <-b.writerDone:
+		return false
+	default:
+	}
+	select {
 	case <-epochCh:
 		b.staleFramesDropped.Add(1)
 		return false
@@ -1227,6 +1263,9 @@ func (b *upstreamBridge) Close() {
 }
 
 func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, qIndex int, requestID int64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	payload := map[string]any{
 		"clientContent": map[string]any{
 			"turns": []map[string]any{
@@ -1260,6 +1299,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	canReuse := b.conn != nil && !b.turnActive && b.activeLang == lang && b.activeVoice == voice && b.turnsOnConn < maxTurnsPerUpstreamConn
 	var conn *websocket.Conn
 	var staleConn *websocket.Conn
+	var staleClearResume bool
 	if canReuse {
 		conn = b.conn
 		reuseEpoch := b.epoch
@@ -1309,6 +1349,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 			return ctx.Err()
 		}
 		if b.conn == conn {
+			staleClearResume = b.turnActive || b.turnsOnConn >= maxTurnsPerUpstreamConn
 			b.conn = nil
 			b.bumpEpochLocked()
 			b.turnActive = false
@@ -1324,7 +1365,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	b.conn = nil
 	b.bumpEpochLocked()
 	startEpoch := b.epoch
-	if b.activeLang != lang || b.activeVoice != voice || b.turnActive || b.turnsOnConn >= maxTurnsPerUpstreamConn {
+	if staleClearResume || b.activeLang != lang || b.activeVoice != voice || b.turnActive || b.turnsOnConn >= maxTurnsPerUpstreamConn {
 		b.resumeHandle = ""
 	}
 	b.turnActive = false

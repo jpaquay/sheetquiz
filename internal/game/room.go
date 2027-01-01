@@ -225,6 +225,9 @@ type Room struct {
 
 // NewRoom constructs a Room actor ready to run.
 func NewRoom(code string, quiz *sheets.QuizSpec) *Room {
+	if quiz == nil {
+		quiz = &sheets.QuizSpec{}
+	}
 	statuses := make([]QuestionStatus, len(quiz.Questions))
 	for i := range statuses {
 		statuses[i] = QuestionUnplayed
@@ -289,6 +292,9 @@ func (r *Room) ConnectedCount() int {
 
 // Start launches the room actor goroutine bound to parentCtx.
 func (r *Room) Start(parentCtx context.Context) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
 	if r.started.Load() {
@@ -595,6 +601,9 @@ func (r *Room) QuestionSnapshot(ctx context.Context, index int) (QuestionSnapsho
 
 // Run executes the single-goroutine room actor loop until ctx is cancelled.
 func (r *Room) Run(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer close(r.doneCh)
 
 	timer := time.NewTimer(time.Hour)

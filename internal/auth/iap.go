@@ -170,7 +170,7 @@ func verifyProxyAssertionWithKey(proxyKey []byte, iapJWT, proxyAuth string, now 
 	}
 	iapJWT = strings.TrimSpace(iapJWT)
 	proxyAuth = strings.TrimSpace(proxyAuth)
-	if iapJWT == "" || proxyAuth == "" || strings.ContainsAny(iapJWT, " \t\r\n") {
+	if iapJWT == "" || proxyAuth == "" || strings.ContainsAny(iapJWT, " \t\r\n") || hasUnsafeHeaderRune(iapJWT) {
 		return false
 	}
 	parts := strings.Split(proxyAuth, ".")
@@ -260,6 +260,13 @@ func proxyAssertionMessage(ts, iapJWT string) string {
 	return ts + "\n" + hex.EncodeToString(jwtSum[:])
 }
 
+func (v *IAPVerifier) currentTime() time.Time {
+	if v != nil && v.now != nil {
+		return v.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
 // Required reports whether admin endpoints require IAP verification.
 func (v *IAPVerifier) Required() bool {
 	if v == nil {
@@ -286,7 +293,10 @@ func (v *IAPVerifier) VerifyRequest(ctx context.Context, r *http.Request) (*IAPI
 	if r == nil {
 		return nil, ErrIAPMissingHeader
 	}
-	now := v.now().UTC()
+	if v == nil {
+		return nil, ErrIAPInvalidToken
+	}
+	now := v.currentTime()
 	token, ok := singleHeaderValue(r.Header, IAPAssertionHeader)
 	if !ok {
 		return nil, ErrIAPInvalidToken
@@ -314,6 +324,9 @@ func (v *IAPVerifier) VerifyRequest(ctx context.Context, r *http.Request) (*IAPI
 
 // VerifyToken cryptographically verifies a raw ES256 IAP JWT assertion.
 func (v *IAPVerifier) VerifyToken(ctx context.Context, token string, now time.Time) (*IAPIdentity, error) {
+	if v == nil {
+		return nil, ErrIAPInvalidToken
+	}
 	if len(token) == 0 || len(token) > maxIAPTokenLen || strings.ContainsAny(token, " \t\r\n") || hasUnsafeHeaderRune(token) {
 		return nil, ErrIAPInvalidToken
 	}
@@ -420,7 +433,10 @@ func (v *IAPVerifier) matchesAudience(got string) bool {
 }
 
 func (v *IAPVerifier) getKey(ctx context.Context, kid string) (*ecdsa.PublicKey, error) {
-	now := v.now().UTC()
+	if v == nil {
+		return nil, ErrIAPInvalidToken
+	}
+	now := v.currentTime()
 	v.mu.RLock()
 	key, ok := v.keys[kid]
 	fresh := !v.fetchedAt.IsZero() && now.Sub(v.fetchedAt) < jwkCacheTTL
@@ -454,7 +470,10 @@ func (v *IAPVerifier) getKey(ctx context.Context, kid string) (*ecdsa.PublicKey,
 
 // refreshKeys coalesces concurrent JWK fetches via singleflight and enforces a 60s cooldown
 // so repeated unknown-kid requests cannot trigger outbound JWK fetch storms.
-func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
+func (v *IAPVerifier) refreshKeys(ctx context.Context) (err error) {
+	if v == nil {
+		return ErrIAPInvalidToken
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -469,7 +488,7 @@ func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 		}
 	}
 
-	now := v.now().UTC()
+	now := v.currentTime()
 	v.mu.RLock()
 	hasKeys := len(v.keys) > 0
 	v.mu.RUnlock()
@@ -486,27 +505,35 @@ func (v *IAPVerifier) refreshKeys(ctx context.Context) error {
 	v.inFlight = call
 	v.refreshMu.Unlock()
 
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("fetch IAP JWKs panic: %v", r)
+		}
+		v.mu.Lock()
+		v.lastRefreshErr = err
+		v.mu.Unlock()
+
+		v.refreshMu.Lock()
+		if err == nil || hasKeys {
+			v.lastRefreshAttempt = v.currentTime()
+		}
+		call.err = err
+		v.inFlight = nil
+		close(call.done)
+		v.refreshMu.Unlock()
+	}()
+
 	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	err := v.fetchAndStoreKeys(fetchCtx)
+	err = v.fetchAndStoreKeys(fetchCtx)
 	cancel()
-
-	v.mu.Lock()
-	v.lastRefreshErr = err
-	v.mu.Unlock()
-
-	v.refreshMu.Lock()
-	if err == nil || hasKeys {
-		v.lastRefreshAttempt = v.now().UTC()
-	}
-	call.err = err
-	v.inFlight = nil
-	close(call.done)
-	v.refreshMu.Unlock()
 
 	return err
 }
 
 func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
+	if v == nil || v.httpClient == nil {
+		return errors.New("IAP verifier HTTP client not configured")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.cfg.JWKURL, nil)
 	if err != nil {
 		return err
@@ -514,6 +541,9 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 	resp, err := v.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("fetch IAP JWKs: %w", err)
+	}
+	if resp == nil {
+		return errors.New("fetch IAP JWKs: empty response")
 	}
 	defer resp.Body.Close()
 
@@ -565,7 +595,7 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 
 	v.mu.Lock()
 	v.keys = parsed
-	v.fetchedAt = v.now().UTC()
+	v.fetchedAt = v.currentTime()
 	v.lastRefreshErr = nil
 	v.mu.Unlock()
 	return nil
