@@ -291,6 +291,10 @@ func (s *Service) allowTurn(roomCode string) bool {
 
 // HandleStatus returns non-secret capability metadata for the frontend voice host UI.
 func (s *Service) HandleStatus(w http.ResponseWriter, _ *http.Request) {
+	if s == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "voice service unavailable")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -482,6 +486,9 @@ type outFrame struct {
 }
 
 func isAllowedWSOrigin(r *http.Request, allowedPatterns []string) bool {
+	if r == nil {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
@@ -512,11 +519,19 @@ func isAllowedWSOrigin(r *http.Request, allowedPatterns []string) bool {
 // HandleWS upgrades a host-only WebSocket and bridges narration commands to Gemini 4 Live.
 func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "voice service unavailable")
+			return
+		}
 		if !isAllowedWSOrigin(r, s.cfg.AllowedOriginPatterns) {
 			writeJSONError(w, http.StatusForbidden, "origin not allowed")
 			return
 		}
 
+		if hub == nil {
+			writeJSONError(w, http.StatusNotFound, "room not found")
+			return
+		}
 		code := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("room")))
 		room, ok := hub.GetRoom(code)
 		if !ok {
@@ -730,6 +745,9 @@ func normalizeLang(raw string) string {
 }
 
 func authenticateHost(r *http.Request, signer *auth.Signer, roomCode string) (auth.Role, string, bool) {
+	if r == nil || signer == nil {
+		return "", "", false
+	}
 	if c, err := r.Cookie(auth.HostCookieName); err == nil {
 		if role, pid, ok := signer.Verify(c.Value, roomCode); ok && role == auth.RoleHost {
 			return role, pid, true
@@ -1585,6 +1603,9 @@ func (b *upstreamBridge) dialAndSetup(ctx context.Context, lang, voice, resumeHa
 }
 
 func (b *upstreamBridge) dialAndSetupForEpoch(ctx context.Context, lang, voice, resumeHandle string, frameEpoch uint64) (*websocket.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
