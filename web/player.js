@@ -65,9 +65,21 @@
     openScrollTimer = 0;
   }
 
-  codeInput.addEventListener('input', () => {
-    codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  });
+  if (codeInput) {
+    codeInput.addEventListener('input', () => {
+      codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (codeInput.getAttribute('aria-invalid') === 'true' && codeInput.value.trim()) {
+        codeInput.removeAttribute('aria-invalid');
+      }
+    });
+  }
+  if (nameInput) {
+    nameInput.addEventListener('input', () => {
+      if (nameInput.getAttribute('aria-invalid') === 'true' && nameInput.value.trim()) {
+        nameInput.removeAttribute('aria-invalid');
+      }
+    });
+  }
 
   async function previewRoom(code) {
     try {
@@ -89,6 +101,7 @@
   }
 
   function setJoinLoading(loading) {
+    if (!joinBtn) return;
     joinBtn.disabled = loading;
     if (loading) {
       joinBtn.setAttribute('aria-busy', 'true');
@@ -99,48 +112,59 @@
     }
   }
 
-  joinForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    setPlayerError('');
-    const code = codeInput.value.trim().toUpperCase();
-    const name = nameInput.value.trim();
-    if (!code || !name) {
-      setPlayerError(t('err_need_code_name'), !code, !name);
-      const firstInvalid = !code ? codeInput : nameInput;
-      if (firstInvalid) firstInvalid.focus();
-      return;
-    }
-
-    setJoinLoading(true);
-    try {
-      const resp = await fetch(SQ.apiUrl(`api/rooms/${encodeURIComponent(code)}/join`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name }),
-      });
-      const rawData = await resp.json().catch(() => null);
-      const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
-      if (!resp.ok) {
-        setPlayerError(data.error || t('err_join_room'), resp.status === 404, resp.status === 400);
+  if (joinForm) {
+    joinForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      setPlayerError('');
+      const code = codeInput ? codeInput.value.trim().toUpperCase() : '';
+      const name = nameInput ? nameInput.value.trim() : '';
+      if (!code || !name) {
+        setPlayerError(t('err_need_code_name'), !code, !name);
+        const firstInvalid = !code ? codeInput : nameInput;
+        if (firstInvalid) firstInvalid.focus();
         return;
       }
-      audio.playJoin();
-      window.SheetQuizAnalytics?.track('quiz_player_joined', {
-        via: new URLSearchParams(window.location.search).has('room') ? 'qr_link' : 'code',
-        lang: i18n.getLang(),
-      });
-      if (data.reclaimed) {
-        SQ.toast(t('reclaimed_welcome', { name: data.name }));
+
+      setJoinLoading(true);
+      try {
+        const resp = await fetch(SQ.apiUrl(`api/rooms/${encodeURIComponent(code)}/join`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        const rawData = await resp.json().catch(() => null);
+        const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
+        if (!resp.ok) {
+          setPlayerError(data.error || t('err_join_room'), resp.status === 404, resp.status === 400);
+          return;
+        }
+        if (audio && typeof audio.playJoin === 'function') audio.playJoin();
+        window.SheetQuizAnalytics?.track('quiz_player_joined', {
+          via: new URLSearchParams(window.location.search).has('room') ? 'qr_link' : 'code',
+          lang: i18n.getLang(),
+        });
+        if (data.reclaimed) {
+          SQ.toast(t('reclaimed_welcome', { name: data.name }));
+        }
+        startPlayerMode(data.room_code, data.player_token, data.name);
+      } catch (_) {
+        setPlayerError(t('err_network_join'));
+      } finally {
+        setJoinLoading(false);
       }
-      startPlayerMode(data.room_code, data.player_token, data.name);
-    } catch (_) {
-      setPlayerError(t('err_network_join'));
-    } finally {
-      setJoinLoading(false);
-    }
-  });
+    });
+  }
 
   function startPlayerMode(code, token, name) {
+    clearPlayerTimers();
+    isKicked = false;
+    playerState = null;
+    lastPhase = '';
+    lastQuestionIdx = -1;
+    localLockedRound = -1;
+    localLockedChoice = -1;
+    localLockedText = '';
+    reconnectDelay = 500;
     roomCode = code;
     playerToken = token || '';
     playerName = name || '';
@@ -254,8 +278,9 @@
         if (phaseChanged) {
           lastPhase = normalized.phase;
           lastQuestionIdx = normalized.question_index;
-          if (normalized.phase === 'QUESTION_REVEAL' && safeSelf) {
-            audio.playReveal(safeSelf.last_delta > 0);
+          if (normalized.phase === 'QUESTION_REVEAL' && safeSelf && audio && typeof audio.playReveal === 'function') {
+            const isPractice = Boolean(normalized.question && normalized.question.practice);
+            audio.playReveal(isPractice ? Boolean(safeSelf.last_correct) : safeSelf.last_delta > 0);
           }
           announcePlayerPhase(normalized);
         }
@@ -290,6 +315,9 @@
           return;
         }
         const ackIdx = normalizeIndex(msg.question_index);
+        if (playerState && (playerState.phase !== 'QUESTION_ACTIVE' || (ackIdx >= 0 && ackIdx !== playerState.question_index))) {
+          return;
+        }
         localLockedRound = ackIdx >= 0 ? ackIdx : (playerState ? playerState.question_index : -1);
         localLockedChoice = normalizeIndex(msg.choice);
         localLockedText = typeof msg.text === 'string' ? msg.text : '';
@@ -369,7 +397,7 @@
       SQ.toast(t('ws_send_wait'), true);
       return;
     }
-    audio.playTap();
+    if (audio && typeof audio.playTap === 'function') audio.playTap();
     localLockedRound = qIdx;
     localLockedChoice = choiceIdx;
     renderPlayer({ focusHeading: true });
@@ -401,7 +429,7 @@
       return;
     }
     if (inputEl) inputEl.removeAttribute('aria-invalid');
-    audio.playTap();
+    if (audio && typeof audio.playTap === 'function') audio.playTap();
     localLockedRound = qIdx;
     localLockedChoice = -1;
     localLockedText = clean;
@@ -413,12 +441,12 @@
     if (idx < 0) return '';
     const letter = SQ.optionLetter(idx);
     const opt = q && Array.isArray(q.options) ? q.options[idx] : undefined;
-    return opt ? `${letter} — ${opt}` : letter;
+    return opt != null && String(opt) !== '' ? `${letter} — ${opt}` : letter;
   }
 
   function correctAnswerText(q) {
     if (!q || typeof q !== 'object') return '';
-    if (q.correct_answer) return String(q.correct_answer);
+    if (q.correct_answer != null && String(q.correct_answer) !== '') return String(q.correct_answer);
     const cIdx = normalizeIndex(q.correct_index);
     if (cIdx >= 0 && Array.isArray(q.options) && q.options[cIdx] != null) {
       return `${SQ.optionLetter(cIdx)} — ${q.options[cIdx]}`;
@@ -492,7 +520,9 @@
       return;
     }
     const self = playerState.self || { name: playerName, score: 0 };
-    topbarMeta.innerHTML = `${wsStatusPillHTML()}<span class="pill">${SQ.esc(self.name)} &middot; ${SQ.esc(t('pts', { n: self.score }))}</span>`;
+    if (topbarMeta) {
+      topbarMeta.innerHTML = `${wsStatusPillHTML()}<span class="pill">${SQ.esc(self.name)} &middot; ${SQ.esc(t('pts', { n: self.score }))}</span>`;
+    }
     const slot = document.getElementById('player-ws-banner-slot');
     if (slot) {
       slot.innerHTML = wsBannerHTML();
@@ -592,6 +622,10 @@
     const fillEl = document.getElementById('player-timer-fill');
     if (!secEl && !fillEl) return false;
     syncPlayerConnUI();
+    const scorePill = document.getElementById('player-score-pill');
+    if (scorePill && s.self) {
+      scorePill.textContent = t('pts', { n: s.self.score });
+    }
     const pausedBanner = document.getElementById('player-paused-pill');
     if (pausedBanner) {
       pausedBanner.classList.toggle('hidden', !s.paused);
@@ -614,10 +648,11 @@
 
   function renderPlayer(opts = {}) {
     clearPlayerTimers();
+    if (!playerView) return;
     const shouldFocusHeading = Boolean(opts && opts.focusHeading);
     const banner = wsBannerHTML();
     if (isKicked) {
-      topbarMeta.innerHTML = '';
+      if (topbarMeta) topbarMeta.innerHTML = '';
       playerView.innerHTML = `
         <div class="player-shell">
           <div class="status-banner bad" role="alert" aria-live="assertive" aria-atomic="true">
@@ -652,8 +687,9 @@
 
     const s = playerState;
     const self = s.self || { name: playerName, score: 0, streak: 0, rank: 0, rank_delta: 0, last_delta: 0 };
-    topbarMeta.innerHTML = `${wsStatusPillHTML()}<span class="pill">${SQ.esc(self.name)} &middot; ${SQ.esc(t('pts', { n: self.score }))}</span>`;
-
+    if (topbarMeta) {
+      topbarMeta.innerHTML = `${wsStatusPillHTML()}<span class="pill">${SQ.esc(self.name)} &middot; ${SQ.esc(t('pts', { n: self.score }))}</span>`;
+    }
     let body = '';
     if (s.phase === 'LOBBY') {
       body = `
@@ -939,16 +975,16 @@
 
   window.addEventListener('sq:langchange', () => {
     renderPreview();
-    if (!playerView.classList.contains('hidden')) {
+    if (playerView && !playerView.classList.contains('hidden')) {
       const existingInput = document.getElementById('player-open-input');
       const savedDraft = existingInput ? existingInput.value : '';
       const hadFocus = existingInput && document.activeElement === existingInput;
       renderPlayer();
-      if (savedDraft) {
-        const nextInput = document.getElementById('player-open-input');
-        if (nextInput) {
-          nextInput.value = savedDraft;
-          if (hadFocus && typeof nextInput.focus === 'function') nextInput.focus();
+      const nextInput = document.getElementById('player-open-input');
+      if (nextInput) {
+        if (savedDraft) nextInput.value = savedDraft;
+        if (hadFocus && !nextInput.disabled && !document.querySelector('dialog[open]') && typeof nextInput.focus === 'function') {
+          nextInput.focus();
         }
       }
     }
@@ -982,11 +1018,13 @@
           }
         }
       } catch (_) {}
-      codeInput.value = urlRoom;
+      if (codeInput) codeInput.value = urlRoom;
       SQ.setVisible(hostCard, false);
       previewRoom(urlRoom);
       setTimeout(() => {
-        if (nameInput && nameInput.isConnected !== false) nameInput.focus();
+        if (nameInput && nameInput.isConnected !== false && (!landingView || !landingView.classList.contains('hidden')) && !document.querySelector('dialog[open]')) {
+          nameInput.focus();
+        }
       }, 50);
       return;
     }

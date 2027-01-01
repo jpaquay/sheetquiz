@@ -295,25 +295,29 @@
     isCreatingRoom = loading;
     activeCreateAction = loading ? action : '';
     const disable = loading || hostBlockedByIAP;
-    launchBtn.disabled = disable;
-    demoBtn.disabled = disable;
+    if (launchBtn) launchBtn.disabled = disable;
+    if (demoBtn) demoBtn.disabled = disable;
     if (sheetInput) sheetInput.disabled = loading || hostBlockedByIAP;
     syncDrivePickerUI();
 
-    if (loading && action === 'launch') {
-      launchBtn.setAttribute('aria-busy', 'true');
-      launchBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${SQ.esc(t('launching_btn'))}</span>`;
-    } else {
-      launchBtn.removeAttribute('aria-busy');
-      launchBtn.textContent = t('launch_btn');
+    if (launchBtn) {
+      if (loading && action === 'launch') {
+        launchBtn.setAttribute('aria-busy', 'true');
+        launchBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${SQ.esc(t('launching_btn'))}</span>`;
+      } else {
+        launchBtn.removeAttribute('aria-busy');
+        launchBtn.textContent = t('launch_btn');
+      }
     }
 
-    if (loading && action === 'demo') {
-      demoBtn.setAttribute('aria-busy', 'true');
-      demoBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${SQ.esc(t('demo_loading_btn'))}</span>`;
-    } else {
-      demoBtn.removeAttribute('aria-busy');
-      demoBtn.textContent = t('demo_btn');
+    if (demoBtn) {
+      if (loading && action === 'demo') {
+        demoBtn.setAttribute('aria-busy', 'true');
+        demoBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${SQ.esc(t('demo_loading_btn'))}</span>`;
+      } else {
+        demoBtn.removeAttribute('aria-busy');
+        demoBtn.textContent = t('demo_btn');
+      }
     }
   }
 
@@ -558,24 +562,39 @@
     }
   }
 
-  createForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const raw = sheetInput.value.trim();
-    if (!raw) {
-      setHostError(t('err_need_sheet'), true);
-      sheetInput.focus();
-      return;
-    }
-    createRoom({ sheet_url: raw }, 'launch');
-  });
+  if (createForm) {
+    createForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const raw = sheetInput ? sheetInput.value.trim() : '';
+      if (!raw) {
+        setHostError(t('err_need_sheet'), true);
+        if (sheetInput) sheetInput.focus();
+        return;
+      }
+      createRoom({ sheet_url: raw }, 'launch');
+    });
+  }
 
-  demoBtn.addEventListener('click', () => {
-    createRoom({ demo: true }, 'demo');
-  });
+  if (demoBtn) {
+    demoBtn.addEventListener('click', () => {
+      createRoom({ demo: true }, 'demo');
+    });
+  }
 
   const isDesktopLayout = () => window.matchMedia('(min-width: 1100px)').matches;
 
   function startHostMode(code, token) {
+    clearReadingTimers();
+    cancelAnimationFrame(timerRaf);
+    timerRaf = 0;
+    hostState = null;
+    lastPhase = '';
+    lastQuestionIdx = -1;
+    lastReading = false;
+    knownPlayerCount = 0;
+    lastTickSec = -1;
+    lastEndsAtMs = 0;
+    reconnectDelay = 500;
     roomCode = code;
     hostToken = token || '';
     wsUseTokenFallback = false;
@@ -648,6 +667,7 @@
         clearReadingTimers();
         cancelAnimationFrame(timerRaf);
         SQ.clearSession();
+        if (voice && typeof voice.disconnect === 'function') voice.disconnect();
         reconnectTimer = 0;
         timerRaf = 0;
         ws = null;
@@ -811,6 +831,9 @@
         break;
       case 'REVEAL':
         if (hostState && hostState.question && typeof hostState.question === 'object') {
+          if (msg.question_index != null && normalizeIndex(msg.question_index) !== hostState.question_index) {
+            break;
+          }
           if (Array.isArray(msg.counts)) hostState.counts = msg.counts;
           if (Array.isArray(msg.open_answers)) {
             hostState.open_answers = msg.open_answers.filter((a) => a && typeof a === 'object');
@@ -1020,13 +1043,14 @@
       </aside>
     `;
 
-    document.getElementById('host-nav-tab').addEventListener('click', toggleNavDrawer);
-    document.getElementById('host-nav-close').addEventListener('click', () => setNavOpen(false));
-    document.getElementById('host-nav-backdrop').addEventListener('click', () => setNavOpen(false));
+    document.getElementById('host-nav-tab')?.addEventListener('click', toggleNavDrawer);
+    document.getElementById('host-nav-close')?.addEventListener('click', () => setNavOpen(false));
+    document.getElementById('host-nav-backdrop')?.addEventListener('click', () => setNavOpen(false));
   }
 
   function renderNavDrawer() {
-    if (!hostState || hostView.classList.contains('hidden')) {
+    if (!navRoot) return;
+    if (!hostState || !hostView || hostView.classList.contains('hidden')) {
       navRoot.classList.add('hidden');
       navRoot.inert = true;
       document.body.classList.remove('host-nav-docked');
@@ -1183,7 +1207,7 @@
     const isActive = s.phase === 'QUESTION_ACTIVE';
     const isReveal = s.phase === 'QUESTION_REVEAL';
     const showSpeakBtn = isActive || isReveal;
-    const isSpeaking = vs.state === 'speaking' || vs.state === 'connecting';
+    const isVoiceBusy = vs.state === 'speaking' || vs.state === 'connecting' || vs.state === 'reconnecting' || vs.state === 'resuming';
 
     const voiceSelect = vs.geminiLive && (vs.availableVoices || []).length
       ? `<select id="voice-select" class="voice-select" aria-label="${SQ.esc(t('voice_select_aria'))}">
@@ -1192,7 +1216,7 @@
       : '';
 
     const speakBtn = showSpeakBtn
-      ? `<button type="button" class="btn btn-secondary voice-action-btn" id="voice-speak-btn">${SQ.esc(isSpeaking ? t('voice_stop_btn') : (isReveal ? t('voice_read_answer_btn') : t('voice_read_btn')))}</button>`
+      ? `<button type="button" class="btn btn-secondary voice-action-btn" id="voice-speak-btn">${SQ.esc(isVoiceBusy ? t('voice_stop_btn') : (isReveal ? t('voice_read_answer_btn') : t('voice_read_btn')))}</button>`
       : '';
 
     const hint = s.phase === 'LOBBY'
@@ -1207,7 +1231,7 @@
       <div class="voice-bar" id="host-voice-bar">
         <div class="voice-bar-row">
           <span class="voice-badge ${vs.geminiLive ? 'gemini' : 'local'}">
-            <span class="voice-eq ${isSpeaking ? 'speaking' : ''}" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="voice-eq ${isVoiceBusy ? 'speaking' : ''}" aria-hidden="true"><i></i><i></i><i></i></span>
             <span>${SQ.esc(badgeText)}</span>
           </span>
           <span class="voice-status-text" id="host-voice-status" role="status" aria-live="polite" aria-atomic="true"></span>
@@ -1282,7 +1306,7 @@
     if (speakBtn) {
       speakBtn.addEventListener('click', () => {
         const vs = voice.getState();
-        if (vs.state === 'speaking' || vs.state === 'connecting') {
+        if (vs.state === 'speaking' || vs.state === 'connecting' || vs.state === 'reconnecting' || vs.state === 'resuming') {
           voice.stop();
           return;
         }
@@ -1300,11 +1324,12 @@
   function updateVoiceUI() {
     if (!voice || !hostState) return;
     const vs = voice.getState();
-    const isSpeaking = vs.state === 'speaking' || vs.state === 'connecting';
+    const isVoiceConnecting = vs.state === 'connecting' || vs.state === 'reconnecting' || vs.state === 'resuming';
+    const isVoiceBusy = vs.state === 'speaking' || isVoiceConnecting;
 
     const statusEl = document.getElementById('host-voice-status');
     if (statusEl) {
-      const key = vs.state === 'connecting'
+      const key = isVoiceConnecting
         ? 'voice_state_connecting'
         : (vs.state === 'speaking' ? 'voice_state_speaking' : (vs.state === 'error' ? 'voice_state_error' : 'voice_state_idle'));
       const isVoiceErr = vs.enabled && vs.state === 'error';
@@ -1314,7 +1339,7 @@
     }
 
     const eq = document.querySelector('#host-voice-bar .voice-eq');
-    if (eq) eq.classList.toggle('speaking', isSpeaking);
+    if (eq) eq.classList.toggle('speaking', isVoiceBusy);
 
     const toggleBtn = document.getElementById('voice-toggle-btn');
     if (toggleBtn) {
@@ -1344,7 +1369,7 @@
     const speakBtn = document.getElementById('voice-speak-btn');
     if (speakBtn) {
       const isReveal = hostState.phase === 'QUESTION_REVEAL';
-      speakBtn.textContent = isSpeaking
+      speakBtn.textContent = isVoiceBusy
         ? t('voice_stop_btn')
         : (isReveal ? t('voice_read_answer_btn') : t('voice_read_btn'));
     }
@@ -1391,7 +1416,7 @@
   }
 
   function syncHostTopbar(s) {
-    if (!s) return;
+    if (!s || !topbarMeta) return;
     topbarMeta.innerHTML = `${wsStatusPillHTML()}<span class="pill">${SQ.esc(t('host_pill', { code: s.room_code }))}</span>`;
   }
 
@@ -1452,10 +1477,15 @@
       a.href = url;
       const safeCode = String(code).replace(/[^A-Za-z0-9_-]/g, '');
       a.download = `sheetquiz-${safeCode || 'room'}-results.csv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      try {
+        document.body.appendChild(a);
+        a.click();
+      } finally {
+        if (a.parentNode) {
+          a.parentNode.removeChild(a);
+        }
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
     } catch (_) {
       SQ.toast(t('host_export_csv_err'), true);
     }
@@ -1487,11 +1517,11 @@
     const descEl = document.getElementById('merge-dialog-desc');
     const listEl = document.getElementById('merge-target-list');
     const closeX = document.getElementById('merge-dialog-close-x');
-    if (!dlg || !listEl || !hostState || typeof dlg.showModal !== 'function') return;
+    if (!dlg || !listEl || !hostState || typeof dlg.showModal !== 'function' || dlg.open) return;
     if (closeX) closeX.setAttribute('aria-label', t('nav_close'));
     if (descEl) descEl.textContent = t('merge_dialog_desc', { name: srcName });
 
-    const candidates = (hostState.players || []).filter((p) => p.id !== srcID);
+    const candidates = (Array.isArray(hostState.players) ? hostState.players : []).filter((p) => p && typeof p === 'object' && p.id !== srcID);
     listEl.innerHTML = candidates.map((p) => `
       <button type="button" class="merge-target-btn" data-target-id="${SQ.esc(p.id)}" data-target-name="${SQ.esc(p.name)}">
         <span class="dot ${p.connected ? 'is-online' : 'is-offline'}" aria-hidden="true"></span>
@@ -1758,6 +1788,7 @@
   function renderHost() {
     cancelAnimationFrame(timerRaf);
     timerRaf = 0;
+    if (!hostView) return;
     if (!hostState) {
       hostView.innerHTML = `<div id="host-ws-banner-slot">${wsBannerHTML()}</div><div class="card"><h1 class="view-title">${SQ.esc(t('connecting'))}</h1></div>`;
       wireHostRetryBtn();
@@ -2223,7 +2254,7 @@
         e.preventDefault();
         const vs = voice.getState();
         const effectiveLang = (hostState && hostState.quiz_lang) || i18n.getLang();
-        if (vs.state === 'speaking' || vs.state === 'connecting') {
+        if (vs.state === 'speaking' || vs.state === 'connecting' || vs.state === 'reconnecting' || vs.state === 'resuming') {
           voice.stop();
         } else {
           if (!voice.isEnabled()) voice.setEnabled(true);
