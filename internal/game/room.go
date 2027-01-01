@@ -2473,7 +2473,7 @@ func (r *Room) broadcastStateSyncWithSnapshot(snap *stateSyncSnapshot) {
 }
 
 func (r *Room) buildQuestionSnapshot(idx int) (QuestionSnapshot, error) {
-	if idx < 0 || idx >= len(r.Quiz.Questions) {
+	if r == nil || r.Quiz == nil || idx < 0 || idx >= len(r.Quiz.Questions) {
 		return QuestionSnapshot{}, ErrInvalidQuestion
 	}
 	q := r.Quiz.Questions[idx]
@@ -2481,7 +2481,10 @@ func (r *Room) buildQuestionSnapshot(idx int) (QuestionSnapshot, error) {
 	if qType == "" {
 		qType = sheets.QuestionTypeMCQ
 	}
-	status := r.QuestionStatuses[idx]
+	status := QuestionUnplayed
+	if idx < len(r.QuestionStatuses) {
+		status = r.QuestionStatuses[idx]
+	}
 	revealed := status == QuestionRevealed
 
 	opts := make([]string, len(q.Options))

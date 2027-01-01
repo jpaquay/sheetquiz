@@ -123,12 +123,15 @@ func NewGoogleOAuth(cfg GoogleOAuthConfig) (*GoogleOAuth, error) {
 
 // Configured reports whether OAuth client credentials are set.
 func (g *GoogleOAuth) Configured() bool {
+	if g == nil {
+		return false
+	}
 	return strings.TrimSpace(g.cfg.ClientID) != "" && strings.TrimSpace(g.cfg.ClientSecret) != ""
 }
 
 // ReadSession decrypts and validates the user's Google OAuth cookie.
 func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
-	if r == nil {
+	if g == nil || r == nil {
 		return nil, false
 	}
 	c, err := r.Cookie(GoogleOAuthCookieName)
@@ -139,7 +142,11 @@ func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
 	if err := g.openJSONWithAAD(c.Value, &sess, oauthAADSession); err != nil {
 		return nil, false
 	}
-	unixNow := g.now().UTC().Unix()
+	nowFn := g.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	unixNow := nowFn().UTC().Unix()
 	if strings.TrimSpace(sess.AccessToken) == "" || len(sess.AccessToken) > maxOAuthAccessTokenLen || hasUnsafeOAuthTokenChar(sess.AccessToken) ||
 		strings.TrimSpace(sess.Email) == "" || len(sess.Email) > maxOAuthEmailLen || hasUnsafeOAuthTokenChar(sess.Email) ||
 		unixNow > math.MaxInt64-30 || sess.ExpiresAt <= unixNow+30 {
@@ -150,6 +157,9 @@ func (g *GoogleOAuth) ReadSession(r *http.Request) (*GoogleOAuthSession, bool) {
 
 // ClearSession removes the Google OAuth cookie.
 func (g *GoogleOAuth) ClearSession(w http.ResponseWriter, r *http.Request) {
+	if w == nil {
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     GoogleOAuthCookieName,
 		Value:    "",
@@ -443,7 +453,7 @@ func (g *GoogleOAuth) revokeToken(ctx context.Context, token string) error {
 }
 
 func (g *GoogleOAuth) revokeTokenBestEffort(ctx context.Context, token string) {
-	if strings.TrimSpace(token) == "" || len(token) > maxOAuthAccessTokenLen || hasUnsafeOAuthTokenChar(token) {
+	if g == nil || strings.TrimSpace(token) == "" || len(token) > maxOAuthAccessTokenLen || hasUnsafeOAuthTokenChar(token) {
 		return
 	}
 	if ctx == nil {
@@ -665,6 +675,9 @@ func sanitizeReturnTo(raw string) string {
 }
 
 func randomURLToken(n int) (string, error) {
+	if n <= 0 {
+		return "", fmt.Errorf("invalid token length %d", n)
+	}
 	buf := make([]byte, n)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
@@ -677,6 +690,9 @@ func (g *GoogleOAuth) sealJSON(v any) (string, error) {
 }
 
 func (g *GoogleOAuth) sealJSONWithAAD(v any, aad string) (string, error) {
+	if g == nil || g.aead == nil {
+		return "", errors.New("oauth cipher unavailable")
+	}
 	plain, err := json.Marshal(v)
 	if err != nil {
 		return "", err
@@ -698,6 +714,9 @@ func (g *GoogleOAuth) openJSON(encoded string, dst any) error {
 }
 
 func (g *GoogleOAuth) openJSONWithAAD(encoded string, dst any, aad string) error {
+	if g == nil || g.aead == nil {
+		return errors.New("oauth cipher unavailable")
+	}
 	if len(encoded) == 0 || len(encoded) > maxOAuthCookieLen || strings.ContainsAny(encoded, " \t\r\n") {
 		return errors.New("invalid ciphertext")
 	}
