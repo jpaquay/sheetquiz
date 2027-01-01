@@ -2714,6 +2714,10 @@ func buildWebhookPayload(roomCode, title string, standings []PlayerState) ([]byt
 }
 
 func (r *Room) postWebhookSummary(webhookURL, roomCode, title string, standings []PlayerState) {
+	webhookURL = strings.TrimSpace(webhookURL)
+	if webhookURL == "" {
+		return
+	}
 	client := sheets.NewSafeHTTPClient(10 * time.Second)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -2723,6 +2727,11 @@ func (r *Room) postWebhookSummary(webhookURL, roomCode, title string, standings 
 }
 
 func (r *Room) postWebhookSummaryWithClient(client *http.Client, webhookURL, roomCode, title string, standings []PlayerState) {
+	webhookURL = strings.TrimSpace(webhookURL)
+	if webhookURL == "" {
+		log.Printf("webhook url error (room=%s): empty webhook url", roomCode)
+		return
+	}
 	if client == nil {
 		log.Printf("webhook client error (room=%s): nil http client", roomCode)
 		return
@@ -2746,8 +2755,14 @@ func (r *Room) postWebhookSummaryWithClient(client *http.Client, webhookURL, roo
 		log.Printf("webhook delivery error (room=%s): %v", roomCode, err)
 		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	_ = resp.Body.Close()
+	if resp == nil {
+		log.Printf("webhook delivery error (room=%s): nil http response", roomCode)
+		return
+	}
+	if resp.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		log.Printf("webhook non-2xx status (room=%s): %d", roomCode, resp.StatusCode)
 	}
