@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jpaquay/sheetquiz/internal/auth"
@@ -16,18 +17,26 @@ import (
 	"github.com/skip2/go-qrcode"
 )
 
+func hasUnsafeRuneExceptInvalidUTF8(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsafeURLControl(s string) bool {
+	return !utf8.ValidString(s) || hasUnsafeRuneExceptInvalidUTF8(s)
+}
+
 func sanitizeHost(raw string) string {
 	clean := strings.TrimSpace(raw)
 	if idx := strings.Index(clean, ","); idx != -1 {
 		clean = strings.TrimSpace(clean[:idx])
 	}
-	if clean == "" || len(clean) > 253 || !utf8.ValidString(clean) || strings.HasSuffix(clean, ":") || strings.ContainsAny(clean, " \t\r\n/@\\?#%;") {
+	if clean == "" || len(clean) > 253 || hasUnsafeURLControl(clean) || strings.HasSuffix(clean, ":") || strings.ContainsAny(clean, " \t\r\n/@\\?#%;") {
 		return ""
-	}
-	for i := 0; i < len(clean); i++ {
-		if clean[i] < 0x20 || clean[i] == 0x7f {
-			return ""
-		}
 	}
 	u, err := url.Parse("https://" + clean)
 	if err != nil || u.Host != clean || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
@@ -48,13 +57,10 @@ func sanitizePrefix(raw string) string {
 		clean = strings.TrimSpace(clean[:idx])
 	}
 	clean = strings.TrimRight(clean, "/")
-	if clean == "" || len(clean) > 128 {
+	// Leave invalid UTF-8 to Handler's !utf8.ValidString(joinURL) check so malformed
+	// X-Forwarded-Prefix values fail closed with 400 rather than silently dropping the prefix.
+	if clean == "" || len(clean) > 128 || hasUnsafeRuneExceptInvalidUTF8(clean) {
 		return ""
-	}
-	for i := 0; i < len(clean); i++ {
-		if clean[i] < 0x20 || clean[i] == 0x7f {
-			return ""
-		}
 	}
 	lower := strings.ToLower(clean)
 	if !strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "//") ||
@@ -81,26 +87,19 @@ const (
 
 func sanitizePublicBaseURL(raw string) string {
 	clean := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if clean == "" || len(clean) > maxPublicBaseURLLen || !utf8.ValidString(clean) || strings.Contains(clean, "\\") {
+	if clean == "" || len(clean) > maxPublicBaseURLLen || hasUnsafeURLControl(clean) || strings.ContainsAny(clean, "\\?#") {
 		return ""
 	}
-	for i := 0; i < len(clean); i++ {
-		if clean[i] < 0x20 || clean[i] == 0x7f {
-			return ""
-		}
-	}
 	u, err := url.Parse(clean)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return ""
 	}
 	if sanitizeHost(u.Host) != u.Host {
 		return ""
 	}
 	if u.Path != "" {
-		for i := 0; i < len(u.Path); i++ {
-			if u.Path[i] < 0x20 || u.Path[i] == 0x7f {
-				return ""
-			}
+		if hasUnsafeURLControl(u.Path) {
+			return ""
 		}
 		lowerRaw := strings.ToLower(clean)
 		if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "/./") || strings.HasSuffix(u.Path, "/.") ||

@@ -129,7 +129,7 @@ func ExtractSheetID(raw string) (string, error) {
 		return "", errors.New("invalid Google Sheet URL or ID")
 	}
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw == "" || !utf8.ValidString(raw) {
 		return "", errors.New("invalid Google Sheet URL or ID")
 	}
 	for _, r := range raw {
@@ -506,7 +506,7 @@ func isValidBearerToken(tok string) bool {
 	}
 	for i := 0; i < len(tok); i++ {
 		c := tok[i]
-		if c < 0x21 || c == 0x7f {
+		if c < 0x21 || c > 0x7e {
 			return false
 		}
 	}
@@ -546,8 +546,8 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	if r == nil {
 		return nil, errors.New("nil reader")
 	}
-	if limit < 0 {
-		return nil, errors.New("negative read limit")
+	if limit < 0 || limit >= math.MaxInt64 {
+		return nil, errors.New("invalid read limit")
 	}
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
@@ -1623,6 +1623,9 @@ func NormalizeImageURL(raw string) string {
 }
 
 func hasUnsafeURLRune(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	for _, r := range s {
 		if unicode.IsControl(r) || isUnsafeFormatRune(r) {
 			return true
