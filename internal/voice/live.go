@@ -128,6 +128,7 @@ type Service struct {
 	wg     sync.WaitGroup
 
 	roomMu     sync.Mutex
+	closed     bool
 	roomConns  map[string]int
 	totalConns int
 	roomTurns  map[string]*turnBucket
@@ -204,8 +205,12 @@ func (s *Service) Close() {
 	if s == nil {
 		return
 	}
-	if s.cancel != nil {
-		s.cancel()
+	s.roomMu.Lock()
+	s.closed = true
+	cancel := s.cancel
+	s.roomMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	s.wg.Wait()
 }
@@ -213,6 +218,7 @@ func (s *Service) Close() {
 var (
 	errRoomVoiceCapReached   = errors.New("too many active voice connections for room")
 	errGlobalVoiceCapReached = errors.New("voice service at global session capacity")
+	errVoiceServiceClosed    = errors.New("voice service shutting down")
 )
 
 func (s *Service) acquireSlot(roomCode string) error {
@@ -224,6 +230,9 @@ func (s *Service) acquireSlot(roomCode string) error {
 	if s.totalConns >= s.cfg.MaxGlobalConns {
 		return errGlobalVoiceCapReached
 	}
+	if s.closed || (s.ctx != nil && s.ctx.Err() != nil) {
+		return errVoiceServiceClosed
+	}
 	if s.roomConns == nil {
 		s.roomConns = make(map[string]int)
 	}
@@ -233,6 +242,21 @@ func (s *Service) acquireSlot(roomCode string) error {
 	s.roomConns[roomCode]++
 	s.totalConns++
 	return nil
+}
+
+// beginSession registers an active HandleWS goroutine with s.wg atomically
+// against Service.Close so wg.Add never races with wg.Wait.
+func (s *Service) beginSession() bool {
+	if s == nil {
+		return false
+	}
+	s.roomMu.Lock()
+	defer s.roomMu.Unlock()
+	if s.closed || (s.ctx != nil && s.ctx.Err() != nil) {
+		return false
+	}
+	s.wg.Add(1)
+	return true
 }
 
 func (s *Service) releaseSlot(roomCode string) {
@@ -301,8 +325,8 @@ func (s *Service) allowTurn(roomCode string) bool {
 		if b.tokens > burst {
 			b.tokens = burst
 		}
+		b.lastSeen = now
 	}
-	b.lastSeen = now
 	if b.tokens < 1 {
 		return false
 	}
@@ -518,13 +542,16 @@ func isAllowedWSOrigin(r *http.Request, allowedPatterns []string) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
+	if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
 	originHost := strings.ToLower(u.Host)
 	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
 		return true
 	}
 	for _, p := range allowedPatterns {
 		pattern := strings.ToLower(strings.TrimSpace(p))
-		if pattern == "" {
+		if pattern == "" || pattern == "*" {
 			continue
 		}
 		if originHost == pattern {
@@ -559,6 +586,15 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			writeJSONError(w, http.StatusNotFound, "room not found")
 			return
 		}
+		roomDone := room.Done()
+		if roomDone != nil {
+			select {
+			case <-roomDone:
+				writeJSONError(w, http.StatusGone, "room closed")
+				return
+			default:
+			}
+		}
 
 		role, _, ok := authenticateHost(r, signer, code)
 		if !ok {
@@ -581,7 +617,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 
 		if err := s.acquireSlot(code); err != nil {
 			status := http.StatusTooManyRequests
-			if errors.Is(err, errGlobalVoiceCapReached) {
+			if errors.Is(err, errGlobalVoiceCapReached) || errors.Is(err, errVoiceServiceClosed) {
 				status = http.StatusServiceUnavailable
 			}
 			writeJSONError(w, status, err.Error())
@@ -599,7 +635,10 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		clientConn.SetReadLimit(DefaultClientWSReadLimit)
 		defer clientConn.Close(websocket.StatusNormalClosure, "")
 
-		s.wg.Add(1)
+		if !s.beginSession() {
+			_ = clientConn.Close(websocket.StatusGoingAway, "voice service shutting down")
+			return
+		}
 		defer s.wg.Done()
 
 		baseCtx := s.ctx
@@ -610,6 +649,22 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 		defer wsCancel()
 		stopAfter := context.AfterFunc(r.Context(), wsCancel)
 		defer stopAfter()
+
+		if roomDone != nil {
+			roomWatchDone := make(chan struct{})
+			go func() {
+				defer close(roomWatchDone)
+				select {
+				case <-roomDone:
+					wsCancel()
+				case <-wsCtx.Done():
+				}
+			}()
+			defer func() {
+				wsCancel()
+				<-roomWatchDone
+			}()
+		}
 
 		ctrlCh := make(chan outFrame, DefaultCtrlQueueCapacity)
 		audioCh := make(chan outFrame, DefaultAudioQueueCapacity)
@@ -1070,6 +1125,13 @@ func (b *upstreamBridge) bumpEpochLocked() {
 // the slow path cancels on epoch advancement via epochCh so superseded epochs cannot emit stale
 // control frames after Stop()/Speak() returns.
 func (b *upstreamBridge) sendControlFrameForEpoch(frame outFrame, frameEpoch uint64) bool {
+	return b.sendControlFrameForEpochCtx(nil, frame, frameEpoch)
+}
+
+func (b *upstreamBridge) sendControlFrameForEpochCtx(ctx context.Context, frame outFrame, frameEpoch uint64) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -1095,6 +1157,9 @@ func (b *upstreamBridge) sendControlFrameForEpoch(frame outFrame, frameEpoch uin
 		epochCh = b.epochCh
 	}
 	b.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
 	if epochCh != nil {
 		select {
 		case <-epochCh:
@@ -1110,16 +1175,22 @@ func (b *upstreamBridge) sendControlFrameForEpoch(frame outFrame, frameEpoch uin
 		return false
 	default:
 	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	select {
 	case <-epochCh:
 		b.staleFramesDropped.Add(1)
 		return false
-	case b.ctrlCh <- frame:
-		return true
+	case <-ctxDone:
+		return false
 	case <-b.doneCh:
 		return false
 	case <-b.writerDone:
 		return false
+	case b.ctrlCh <- frame:
+		return true
 	}
 }
 
@@ -1140,11 +1211,15 @@ func (b *upstreamBridge) sendControlJSON(v any) {
 }
 
 func (b *upstreamBridge) sendControlJSONForEpoch(v any, frameEpoch uint64) bool {
+	return b.sendControlJSONForEpochCtx(nil, v, frameEpoch)
+}
+
+func (b *upstreamBridge) sendControlJSONForEpochCtx(ctx context.Context, v any, frameEpoch uint64) bool {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return false
 	}
-	return b.sendControlFrameForEpoch(outFrame{msgType: websocket.MessageText, data: data}, frameEpoch)
+	return b.sendControlFrameForEpochCtx(ctx, outFrame{msgType: websocket.MessageText, data: data}, frameEpoch)
 }
 
 func (b *upstreamBridge) sendBinary(pcm []byte) {
@@ -1188,7 +1263,11 @@ func (b *upstreamBridge) sendStatus(state, detail string) {
 }
 
 func (b *upstreamBridge) sendStatusForEpoch(state, detail string, frameEpoch uint64) bool {
-	return b.sendControlJSONForEpoch(map[string]string{
+	return b.sendStatusForEpochCtx(nil, state, detail, frameEpoch)
+}
+
+func (b *upstreamBridge) sendStatusForEpochCtx(ctx context.Context, state, detail string, frameEpoch uint64) bool {
+	return b.sendControlJSONForEpochCtx(ctx, map[string]string{
 		"type":   "STATUS",
 		"state":  state,
 		"detail": detail,
@@ -1311,7 +1390,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 
 		// Emit SPEAKING_START before writing the turn so the client accepts incoming
 		// audio/transcript/turnComplete frames even if Gemini responds immediately.
-		b.emitSpeakingStartForEpoch(qIndex, voice, lang, requestID, reuseEpoch)
+		b.emitSpeakingStartForEpochCtx(ctx, qIndex, voice, lang, requestID, reuseEpoch)
 
 		wCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err := conn.Write(wCtx, websocket.MessageText, raw)
@@ -1412,9 +1491,9 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	}
 
 	if resumeHandle != "" {
-		b.sendStatusForEpoch("resuming", "", startEpoch)
+		b.sendStatusForEpochCtx(dialCtx, "resuming", "", startEpoch)
 	} else {
-		b.sendStatusForEpoch("connecting", "", startEpoch)
+		b.sendStatusForEpochCtx(dialCtx, "connecting", "", startEpoch)
 	}
 	newConn, err := b.dialAndSetupWithRetry(dialCtx, lang, voice, resumeHandle, startEpoch)
 	if err != nil {
@@ -1444,7 +1523,7 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	b.wg.Add(1)
 	b.mu.Unlock()
 
-	b.emitSpeakingStartForEpoch(qIndex, voice, lang, requestID, epoch)
+	b.emitSpeakingStartForEpochCtx(dialCtx, qIndex, voice, lang, requestID, epoch)
 
 	b.mu.Lock()
 	closed := b.closed
@@ -1471,6 +1550,9 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 		b.mu.Lock()
 		closed := b.closed
 		superseded := b.epoch != epoch
+		if !superseded && !closed {
+			b.resumeHandle = ""
+		}
 		if b.conn == newConn && !superseded && !closed {
 			b.conn = nil
 			b.bumpEpochLocked()
@@ -1536,6 +1618,9 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 	if isNonRetryableGeminiError(err) {
 		b.mu.Lock()
 		if b.epoch == startEpoch && !b.closed {
+			if resumeHandle != "" {
+				b.resumeHandle = ""
+			}
 			b.lastError = err.Error()
 			b.transitionLocked(StateError)
 		}
@@ -1565,7 +1650,7 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 		}
 
 		b.reconnectAttempts.Add(1)
-		b.sendStatusForEpoch("reconnecting", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries), startEpoch)
+		b.sendStatusForEpochCtx(ctx, "reconnecting", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries), startEpoch)
 
 		delay := b.reconnectBackoff(retry)
 		if sleepErr := b.sleepFn(ctx, delay); sleepErr != nil {
@@ -1590,7 +1675,7 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 			return nil, context.Canceled
 		}
 		if resumeHandle != "" {
-			b.sendStatusForEpoch("resuming", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries), startEpoch)
+			b.sendStatusForEpochCtx(ctx, "resuming", fmt.Sprintf("attempt %d/%d", retry+1, maxRetries), startEpoch)
 		}
 
 		conn, err = b.dialAndSetupForEpoch(ctx, lang, voice, resumeHandle, startEpoch)
@@ -1610,6 +1695,13 @@ func (b *upstreamBridge) dialAndSetupWithRetry(ctx context.Context, lang, voice,
 			return nil, context.Canceled
 		}
 		if isNonRetryableGeminiError(err) {
+			if resumeHandle != "" {
+				b.mu.Lock()
+				if b.epoch == startEpoch && !b.closed {
+					b.resumeHandle = ""
+				}
+				b.mu.Unlock()
+			}
 			break
 		}
 	}
@@ -1629,6 +1721,10 @@ func (b *upstreamBridge) emitSpeakingStart(qIndex int, voice, lang string, reque
 }
 
 func (b *upstreamBridge) emitSpeakingStartForEpoch(qIndex int, voice, lang string, requestID int64, frameEpoch uint64) {
+	b.emitSpeakingStartForEpochCtx(nil, qIndex, voice, lang, requestID, frameEpoch)
+}
+
+func (b *upstreamBridge) emitSpeakingStartForEpochCtx(ctx context.Context, qIndex int, voice, lang string, requestID int64, frameEpoch uint64) {
 	ev := map[string]any{
 		"type":           "SPEAKING_START",
 		"question_index": qIndex,
@@ -1638,7 +1734,7 @@ func (b *upstreamBridge) emitSpeakingStartForEpoch(qIndex int, voice, lang strin
 	if requestID != 0 {
 		ev["request_id"] = requestID
 	}
-	b.sendControlJSONForEpoch(ev, frameEpoch)
+	b.sendControlJSONForEpochCtx(ctx, ev, frameEpoch)
 }
 
 func (b *upstreamBridge) dialAndSetup(ctx context.Context, lang, voice, resumeHandle string) (*websocket.Conn, error) {
@@ -1748,7 +1844,7 @@ func (b *upstreamBridge) dialAndSetupForEpoch(ctx context.Context, lang, voice, 
 		}
 	}
 
-	b.sendStatusForEpoch("connected", "", frameEpoch)
+	b.sendStatusForEpochCtx(ctx, "connected", "", frameEpoch)
 	return conn, nil
 }
 

@@ -1546,8 +1546,8 @@ func (l *wsMsgRateLimiter) allow() bool {
 		if l.tokens > l.burst {
 			l.tokens = l.burst
 		}
+		l.lastSeen = now
 	}
-	l.lastSeen = now
 	if l.tokens < 1 {
 		return false
 	}
