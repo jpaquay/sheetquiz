@@ -1391,7 +1391,9 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	cancel()
 	if err != nil {
 		b.mu.Lock()
-		if b.conn == newConn && b.epoch == epoch {
+		closed := b.closed
+		superseded := b.epoch != epoch
+		if b.conn == newConn && !superseded && !closed {
 			b.conn = nil
 			b.bumpEpochLocked()
 			b.turnActive = false
@@ -1400,6 +1402,17 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 			b.transitionLocked(StateError)
 		}
 		b.mu.Unlock()
+		if closed {
+			_ = newConn.CloseNow()
+			return errors.New("voice bridge closed")
+		}
+		if superseded {
+			_ = newConn.CloseNow()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return context.Canceled
+		}
 		_ = newConn.Close(websocket.StatusGoingAway, "gemini live write")
 		return fmt.Errorf("gemini live write: %w", err)
 	}
