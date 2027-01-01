@@ -794,7 +794,7 @@ const (
 
 func hasUnsafeHeaderValueChar(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] <= 0x20 || s[i] == 0x7f {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
 			return true
 		}
 	}
@@ -1438,16 +1438,26 @@ func (t *wsConnTracker) release() {
 	t.active.Add(-1)
 }
 
+func parseOriginHost(origin string) (string, bool) {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", false
+	}
+	if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return strings.ToLower(u.Host), true
+}
+
 func isAllowedWSOrigin(r *http.Request, originPatterns []string) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
 	}
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	originHost, ok := parseOriginHost(origin)
+	if !ok {
 		return false
 	}
-	originHost := strings.ToLower(u.Host)
 	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
 		return true
 	}
@@ -1793,11 +1803,10 @@ func csrfOriginGuard(allowedHosts []string, next http.Handler) http.Handler {
 }
 
 func isTrustedOriginHost(r *http.Request, origin string, allowedHosts []string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	originHost, ok := parseOriginHost(origin)
+	if !ok {
 		return false
 	}
-	originHost := strings.ToLower(u.Host)
 	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
 		return true
 	}
