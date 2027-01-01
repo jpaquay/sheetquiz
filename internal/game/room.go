@@ -1035,9 +1035,18 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 func sanitizeNickname(raw string) string {
 	var cleaned strings.Builder
 	cleaned.Grow(len(raw))
-	for _, r := range raw {
+	for len(raw) > 0 {
+		r, size := utf8.DecodeRuneInString(raw)
+		raw = raw[size:]
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
 		// Strip Unicode bidi overrides, zero-width/format characters (Cf), and non-whitespace controls.
 		if unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			cleaned.WriteByte(' ')
 			continue
 		}
 		if unicode.IsControl(r) && !unicode.IsSpace(r) {
@@ -1215,27 +1224,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 			}
 		}
 		r.recomputePlayerCompletedPoints(dst)
-		if r.Phase == PhaseQuestionActive && r.QIndex >= 0 && r.QIndex < len(r.Quiz.Questions) && r.QIndex < len(r.QuestionStatuses) && r.QuestionStatuses[r.QIndex] != QuestionRevealed {
-			if activeAns, ok := dst.Answers[r.QIndex]; ok {
-				if activeAns.Correct && !r.isQuestionPractice(r.QIndex) {
-					q := r.Quiz.Questions[r.QIndex]
-					elapsed := time.Duration(activeAns.ResponseMs) * time.Millisecond
-					if elapsed < 0 {
-						elapsed = 0
-					}
-					pts := CalculateScore(
-						r.Quiz.ScoringMode,
-						elapsed,
-						questionDuration(q.TimeSec),
-						r.currentStreak(dst)+1,
-					)
-					activeAns.Points = applyPointsMultiplier(pts, q.PointsMultiplier)
-				} else {
-					activeAns.Points = 0
-				}
-				dst.Answers[r.QIndex] = activeAns
-			}
-		}
+		r.recomputeActiveQuestionPoints(dst)
 		r.recomputeAllStats()
 		if r.Phase == PhaseQuestionActive && !r.Reading {
 			r.broadcastAnswerCount()
@@ -1261,6 +1250,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		}
 		r.QIndex = msg.QuestionIndex
 		if r.QuestionStatuses[r.QIndex] == QuestionRevealed {
+			r.clearReading()
 			r.Phase = PhaseQuestionReveal
 			r.recomputeAllStats()
 			r.broadcastStateSync()
@@ -1291,6 +1281,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		case PhaseLobby, PhaseLeaderboard:
 			stopTimer(timer)
 			r.clearPause()
+			r.clearReading()
 			r.releaseIdleActiveQuestion()
 			r.Phase = msg.Phase
 			r.recomputeAllStats()
@@ -1298,6 +1289,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		case PhasePodium:
 			stopTimer(timer)
 			r.clearPause()
+			r.clearReading()
 			r.releaseIdleActiveQuestion()
 			r.enterPodium()
 		}
@@ -1390,14 +1382,16 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		}
 		delta := time.Duration(msg.Seconds) * time.Second
 		if r.Reading {
-			r.readingDuration += delta
-			if r.readingDuration > maxQuestionRemaining {
+			if r.readingDuration < 0 || delta > maxQuestionRemaining-r.readingDuration {
 				r.readingDuration = maxQuestionRemaining
+			} else {
+				r.readingDuration += delta
 			}
 		} else if r.Paused {
-			r.pausedRemaining += delta
-			if r.pausedRemaining > maxQuestionRemaining {
+			if r.pausedRemaining < 0 || delta > maxQuestionRemaining-r.pausedRemaining {
 				r.pausedRemaining = maxQuestionRemaining
+			} else {
+				r.pausedRemaining += delta
 			}
 		} else {
 			now := time.Now().UTC()
@@ -1438,6 +1432,7 @@ func (r *Room) handleInbound(msg InboundMsg, timer *time.Timer) {
 		ans.Correct = *msg.Correct
 		p.Answers[qIdx] = ans
 		r.recomputePlayerCompletedPoints(p)
+		r.recomputeActiveQuestionPoints(p)
 		r.recomputeAllStats()
 		r.broadcastStateSync()
 
@@ -1591,6 +1586,11 @@ func (r *Room) clearPause() {
 	r.pausedAt = time.Time{}
 }
 
+func (r *Room) clearReading() {
+	r.Reading = false
+	r.readingDuration = 0
+}
+
 func (r *Room) resolvePlayer(targetID string) *PlayerState {
 	targetID = strings.TrimSpace(targetID)
 	if targetID == "" {
@@ -1669,6 +1669,8 @@ func (r *Room) releaseIdleActiveQuestion() {
 }
 
 func (r *Room) enterPodium() {
+	r.clearPause()
+	r.clearReading()
 	r.Phase = PhasePodium
 	r.recomputeAllStats()
 	r.broadcastStateSync()
@@ -1733,6 +1735,35 @@ func (r *Room) recomputePlayerCompletedPoints(p *PlayerState) {
 		ans.Points = applyPointsMultiplier(pts, q.PointsMultiplier)
 		p.Answers[qIdx] = ans
 	}
+}
+
+// recomputeActiveQuestionPoints keeps an already-submitted answer for the active
+// unrevealed question synchronized with changes to completed streak history.
+func (r *Room) recomputeActiveQuestionPoints(p *PlayerState) {
+	if r.Phase != PhaseQuestionActive || r.QIndex < 0 || r.QIndex >= len(r.Quiz.Questions) || r.QIndex >= len(r.QuestionStatuses) || r.QuestionStatuses[r.QIndex] == QuestionRevealed {
+		return
+	}
+	activeAns, ok := p.Answers[r.QIndex]
+	if !ok {
+		return
+	}
+	if activeAns.Correct && !r.isQuestionPractice(r.QIndex) {
+		q := r.Quiz.Questions[r.QIndex]
+		elapsed := time.Duration(activeAns.ResponseMs) * time.Millisecond
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		pts := CalculateScore(
+			r.Quiz.ScoringMode,
+			elapsed,
+			questionDuration(q.TimeSec),
+			r.currentStreak(p)+1,
+		)
+		activeAns.Points = applyPointsMultiplier(pts, q.PointsMultiplier)
+	} else {
+		activeAns.Points = 0
+	}
+	p.Answers[r.QIndex] = activeAns
 }
 
 func (r *Room) recomputeAllStats() {
@@ -2257,7 +2288,7 @@ func clampAnswerText(raw string) string {
 		if r == utf8.RuneError && size == 1 {
 			continue
 		}
-		if r == '\t' || r == '\n' || r == '\r' {
+		if r == '\t' || r == '\n' || r == '\r' || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			if count == 0 {
 				continue
 			}
