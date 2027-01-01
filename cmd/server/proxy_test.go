@@ -16,6 +16,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -540,6 +542,7 @@ func TestSecurityHeadersCacheControlGzipAndRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /i18n.js: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, jsResp.Body)
 	_ = jsResp.Body.Close()
 	if jsResp.Header.Get("Cache-Control") != "public, max-age=300, stale-while-revalidate=600" {
 		t.Fatalf("/i18n.js Cache-Control = %q", jsResp.Header.Get("Cache-Control"))
@@ -555,6 +558,7 @@ func TestSecurityHeadersCacheControlGzipAndRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /qr: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, qrResp.Body)
 	_ = qrResp.Body.Close()
 	if qrResp.Header.Get("Cache-Control") != "public, max-age=3600" {
 		t.Fatalf("/qr Cache-Control = %q", qrResp.Header.Get("Cache-Control"))
@@ -564,24 +568,68 @@ func TestSecurityHeadersCacheControlGzipAndRateLimit(t *testing.T) {
 	}
 
 	// Rate limit on POST /api/rooms/{code}/join resists X-Forwarded-For spoofing.
-	var got429 bool
-	for i := 0; i < 125; i++ {
-		joinReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/rooms/"+room.Code+"/join", strings.NewReader(`{"name":"Player"}`))
-		joinReq.Header.Set("Content-Type", "application/json")
-		// Spoofed prefix changes every request; rightmost real IP stays constant.
-		joinReq.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d, 203.0.113.77", i+1))
-		jResp, err := http.DefaultClient.Do(joinReq)
-		if err != nil {
-			t.Fatalf("join %d: %v", i, err)
-		}
-		_ = jResp.Body.Close()
-		if jResp.StatusCode == http.StatusTooManyRequests {
-			got429 = true
-			break
-		}
+	// Drain bodies for keep-alive reuse and send a bounded concurrent burst so
+	// heavy -race CPU contention cannot refill tokens faster than sequential I/O.
+	burstClient := &http.Client{
+		Transport: &http.Transport{
+			MaxIdleConnsPerHost: 16,
+		},
 	}
-	if !got429 {
+	defer burstClient.CloseIdleConnections()
+
+	const (
+		joinAttempts = 160
+		joinWorkers  = 8
+	)
+	var (
+		got429     atomic.Bool
+		retryAfter atomic.Value
+		nextIdx    atomic.Int64
+		errMu      sync.Mutex
+		firstErr   error
+		wg         sync.WaitGroup
+	)
+	for w := 0; w < joinWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !got429.Load() {
+				i := nextIdx.Add(1) - 1
+				if i >= joinAttempts {
+					return
+				}
+				joinReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/rooms/"+room.Code+"/join", strings.NewReader(`{"name":"Player"}`))
+				joinReq.Header.Set("Content-Type", "application/json")
+				// Spoofed prefix changes every request; rightmost real IP stays constant.
+				joinReq.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d, 203.0.113.77", (i%250)+1))
+				jResp, err := burstClient.Do(joinReq)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("join %d: %w", i, err)
+					}
+					errMu.Unlock()
+					return
+				}
+				_, _ = io.Copy(io.Discard, jResp.Body)
+				_ = jResp.Body.Close()
+				if jResp.StatusCode == http.StatusTooManyRequests {
+					retryAfter.Store(jResp.Header.Get("Retry-After"))
+					got429.Store(true)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		t.Fatal(firstErr)
+	}
+	if !got429.Load() {
 		t.Fatal("expected 429 Too Many Requests after exceeding join burst from same client IP")
+	}
+	if got, _ := retryAfter.Load().(string); got != "5" {
+		t.Fatalf("429 Retry-After = %q, want 5", got)
 	}
 }
 
