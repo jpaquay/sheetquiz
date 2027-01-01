@@ -165,16 +165,37 @@ func TestVoiceHardenR65SpeakNilCtxAndStaleResumeCleared(t *testing.T) {
 		t.Fatalf("Speak(nilCtx) error = %v", err)
 	}
 
-	// Simulate an active reused connection that already carries a resumeHandle and
-	// hits write failure on the turn write path; stale resumeHandle must be cleared.
-	b.mu.Lock()
-	if b.conn != nil {
-		_ = b.conn.CloseNow()
+	// Deterministically stage a dead reused connection with a stale resumeHandle and
+	// no attached readUpstreamLoop (bump epoch so conn 1's reader sees itself superseded).
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		_ = c.Close(websocket.StatusGoingAway, "dead-reused")
+	}))
+	defer deadSrv.Close()
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	deadConn, _, err := websocket.Dial(dialCtx, wsURLFromHTTP(deadSrv.URL), nil)
+	dialCancel()
+	if err != nil {
+		t.Fatalf("dial deadConn: %v", err)
 	}
+	_ = deadConn.CloseNow()
+
+	b.mu.Lock()
+	prevConn := b.conn
+	b.bumpEpochLocked()
+	b.conn = deadConn
+	b.activeLang = "en"
+	b.activeVoice = DefaultVoice
 	b.resumeHandle = "stale-handle-r65"
 	b.turnActive = false
 	b.turnsOnConn = maxTurnsPerUpstreamConn - 1
 	b.mu.Unlock()
+	if prevConn != nil {
+		_ = prevConn.CloseNow()
+	}
 
 	if err := b.Speak(context.Background(), "en", DefaultVoice, "second turn", 1, 2); err != nil {
 		t.Fatalf("Speak after stale conn close error = %v", err)

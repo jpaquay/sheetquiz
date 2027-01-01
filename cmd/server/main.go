@@ -262,7 +262,10 @@ func main() {
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("WARN: graceful shutdown timed out: %v", err)
+		_ = srv.Close()
+	}
 }
 
 func isLocalHTTPMode(publicBaseURL, hostBaseURL string) bool {
@@ -1841,6 +1844,9 @@ func csrfOriginGuard(allowedHosts []string, next http.Handler) http.Handler {
 }
 
 func isTrustedOriginHost(r *http.Request, origin string, allowedHosts []string) bool {
+	if r == nil {
+		return false
+	}
 	originHost, ok := parseOriginHost(origin)
 	if !ok {
 		return false
@@ -1849,9 +1855,11 @@ func isTrustedOriginHost(r *http.Request, origin string, allowedHosts []string) 
 		return true
 	}
 	if isTrustedProxyAddr(r.RemoteAddr) {
-		if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" && !strings.Contains(fwdHost, ",") {
-			if originHost == strings.ToLower(fwdHost) {
-				return true
+		if vals := r.Header.Values("X-Forwarded-Host"); len(vals) == 1 {
+			if fwdHost := strings.TrimSpace(vals[0]); fwdHost != "" && !strings.Contains(fwdHost, ",") {
+				if originHost == strings.ToLower(fwdHost) {
+					return true
+				}
 			}
 		}
 	}
@@ -2328,9 +2336,9 @@ func (l *ipRateLimiter) evictLocked(now time.Time) {
 }
 
 func (l *ipRateLimiter) Allow(ip string) bool {
-	now := l.nowFn()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.nowFn()
 
 	b, ok := l.buckets[ip]
 	if !ok {
@@ -2351,8 +2359,8 @@ func (l *ipRateLimiter) Allow(ip string) bool {
 		if b.tokens > l.burst {
 			b.tokens = l.burst
 		}
+		b.lastSeen = now
 	}
-	b.lastSeen = now
 	l.lru.MoveToFront(b.elem)
 	if b.tokens < 1 {
 		return false
@@ -2412,8 +2420,16 @@ func isInternalProxyIP(ip net.IP) bool {
 }
 
 func clientIP(r *http.Request) string {
+	if r == nil {
+		return "unknown"
+	}
 	if isTrustedProxyAddr(r.RemoteAddr) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		vals := r.Header.Values("X-Forwarded-For")
+		for v := len(vals) - 1; v >= 0; v-- {
+			xff := strings.TrimSpace(vals[v])
+			if xff == "" {
+				continue
+			}
 			parts := strings.Split(xff, ",")
 			for i := len(parts) - 1; i >= 0; i-- {
 				raw := strings.TrimSpace(parts[i])
@@ -2434,8 +2450,7 @@ func clientIP(r *http.Request) string {
 		}
 		return host
 	}
-	if r.RemoteAddr != "" {
-		trimmed := strings.TrimSpace(r.RemoteAddr)
+	if trimmed := strings.TrimSpace(r.RemoteAddr); trimmed != "" {
 		if ip := net.ParseIP(trimmed); ip != nil {
 			return normalizeRateLimitIP(ip)
 		}

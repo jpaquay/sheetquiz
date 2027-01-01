@@ -1348,8 +1348,10 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 			_ = staleConn.CloseNow()
 			return ctx.Err()
 		}
+		// Always clear resumeHandle when a reused-connection write fails mid-flight,
+		// even if readUpstreamLoop raced and already cleared b.conn/b.turnActive.
+		staleClearResume = true
 		if b.conn == conn {
-			staleClearResume = b.turnActive || b.turnsOnConn >= maxTurnsPerUpstreamConn
 			b.conn = nil
 			b.bumpEpochLocked()
 			b.turnActive = false
