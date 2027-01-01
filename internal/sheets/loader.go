@@ -195,6 +195,12 @@ func LoadFromURLWithOAuthAndBase(ctx context.Context, rawURL, accessToken, apiBa
 }
 
 func loadFromURLWithOAuthClient(ctx context.Context, rawURL, accessToken, apiBaseURL string, client *http.Client) (*QuizSpec, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if client == nil {
+		client = defaultSafeOAuthClient
+	}
 	sheetID, err := ExtractSheetID(rawURL)
 	if err != nil {
 		return nil, err
@@ -280,6 +286,12 @@ func quoteSheetRange(tabName string) string {
 }
 
 func resolveOAuthTabsAndFetch(ctx context.Context, client *http.Client, apiBaseURL, sheetID, accessToken string) (*QuizSpec, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if client == nil {
+		client = defaultSafeOAuthClient
+	}
 	base := strings.TrimRight(apiBaseURL, "/")
 	metaEndpoint := fmt.Sprintf(
 		"%s/v4/spreadsheets/%s?fields=properties.title,sheets.properties.title",
@@ -1243,6 +1255,12 @@ func DemoQuizForLang(lang string) *QuizSpec {
 }
 
 func fetchTabCSVBytes(ctx context.Context, client *http.Client, baseURL, sheetID, tab string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if client == nil {
+		client = defaultSafePublicClient
+	}
 	endpoint := fmt.Sprintf(
 		"%s/spreadsheets/d/%s/gviz/tq?tqx=out:csv&sheet=%s",
 		strings.TrimRight(baseURL, "/"),
