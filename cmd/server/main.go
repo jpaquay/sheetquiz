@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"container/list"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -601,6 +603,18 @@ func ifNoneMatchMatches(headerVal, etag string) bool {
 	return false
 }
 
+func ifNoneMatchHeaderMatches(vals []string, etag string) bool {
+	if etag == "" {
+		return false
+	}
+	for _, v := range vals {
+		if ifNoneMatchMatches(v, etag) {
+			return true
+		}
+	}
+	return false
+}
+
 func serveStaticEntry(w http.ResponseWriter, r *http.Request, name string, entry *staticAssetEntry) {
 	if entry == nil {
 		http.NotFound(w, r)
@@ -609,19 +623,19 @@ func serveStaticEntry(w http.ResponseWriter, r *http.Request, name string, entry
 	h := w.Header()
 	h.Set("Content-Type", entry.contentType)
 	h.Set("ETag", entry.etag)
+	if len(entry.gz) > 0 {
+		addVaryToken(h, "Accept-Encoding")
+	}
+	if ifNoneMatchHeaderMatches(r.Header.Values("If-None-Match"), entry.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	if r.Header.Get("Range") != "" {
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(entry.raw))
 		return
 	}
-	if len(entry.gz) > 0 {
-		addVaryToken(h, "Accept-Encoding")
-	}
-	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), entry.etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
 	payload := entry.raw
-	if len(entry.gz) > 0 && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+	if len(entry.gz) > 0 && acceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ",")) {
 		h.Set("Content-Encoding", "gzip")
 		payload = entry.gz
 	}
@@ -707,9 +721,11 @@ func newHostProxyHandlerWithTransport(target *url.URL, iap *auth.IAPVerifier, pr
 					delete(pr.Out.Header, k)
 				}
 			}
-			if rawJWT := strings.TrimSpace(pr.In.Header.Get(auth.IAPAssertionHeader)); rawJWT != "" && len(proxySecret) > 0 {
-				pr.Out.Header.Set(auth.ProxyIAPAssertionHeader, rawJWT)
-				pr.Out.Header.Set(auth.ProxyAuthHeader, auth.SignProxyAssertion(proxySecret, rawJWT, time.Now().UTC()))
+			if iapVals := pr.In.Header.Values(auth.IAPAssertionHeader); len(iapVals) == 1 && len(proxySecret) > 0 {
+				if rawJWT := strings.TrimSpace(iapVals[0]); rawJWT != "" {
+					pr.Out.Header.Set(auth.ProxyIAPAssertionHeader, rawJWT)
+					pr.Out.Header.Set(auth.ProxyAuthHeader, auth.SignProxyAssertion(proxySecret, rawJWT, time.Now().UTC()))
+				}
 			}
 		},
 	}
@@ -1476,27 +1492,42 @@ func (t *wsConnTracker) release() {
 	}
 }
 
-func parseOriginHost(origin string) (string, bool) {
+func parseOrigin(origin string) (scheme, host string, ok bool) {
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", false
+		return "", "", false
 	}
 	if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return "", false
+		return "", "", false
 	}
-	return strings.ToLower(u.Host), true
+	return strings.ToLower(u.Scheme), strings.ToLower(u.Host), true
+}
+
+func parseOriginHost(origin string) (string, bool) {
+	_, host, ok := parseOrigin(origin)
+	return host, ok
 }
 
 func isAllowedWSOrigin(r *http.Request, originPatterns []string) bool {
 	if r == nil {
 		return false
 	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	originVals := r.Header.Values("Origin")
+	if len(originVals) > 1 {
+		return false
+	}
+	var origin string
+	if len(originVals) == 1 {
+		origin = strings.TrimSpace(originVals[0])
+	}
 	if origin == "" {
 		return true
 	}
-	originHost, ok := parseOriginHost(origin)
+	originScheme, originHost, ok := parseOrigin(origin)
 	if !ok {
+		return false
+	}
+	if auth.IsHTTPS(r) && originScheme != "https" {
 		return false
 	}
 	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
@@ -1522,6 +1553,7 @@ type wsMsgRateLimiter struct {
 	ratePerS float64
 	tokens   float64
 	lastSeen time.Time
+	nowFn    func() time.Time
 }
 
 func newWSMsgRateLimiter(isHost bool) *wsMsgRateLimiter {
@@ -1536,18 +1568,23 @@ func newWSMsgRateLimiter(isHost bool) *wsMsgRateLimiter {
 		ratePerS: rate,
 		tokens:   burst,
 		lastSeen: time.Now(),
+		nowFn:    time.Now,
 	}
 }
 
 func (l *wsMsgRateLimiter) allow() bool {
-	now := time.Now()
+	nowFn := l.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
 	if elapsed := now.Sub(l.lastSeen).Seconds(); elapsed > 0 {
 		l.tokens += elapsed * l.ratePerS
 		if l.tokens > l.burst {
 			l.tokens = l.burst
 		}
+		l.lastSeen = now
 	}
-	l.lastSeen = now
 	if l.tokens < 1 {
 		return false
 	}
@@ -1827,15 +1864,22 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 
 func csrfOriginGuard(allowedHosts []string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+		originVals := r.Header.Values("Origin")
+		if len(originVals) > 1 {
+			writeError(w, http.StatusForbidden, "cross-origin request blocked")
+			return
+		}
+		var origin string
+		if len(originVals) == 1 {
+			origin = strings.TrimSpace(originVals[0])
+		}
 
 		if origin != "" {
 			if !isTrustedOriginHost(r, origin, allowedHosts) {
 				writeError(w, http.StatusForbidden, "cross-origin request blocked")
 				return
 			}
-		} else if secFetchSite == "cross-site" {
+		} else if headerContainsToken(r.Header.Values("Sec-Fetch-Site"), "cross-site") {
 			writeError(w, http.StatusForbidden, "cross-site request blocked")
 			return
 		}
@@ -1847,8 +1891,11 @@ func isTrustedOriginHost(r *http.Request, origin string, allowedHosts []string) 
 	if r == nil {
 		return false
 	}
-	originHost, ok := parseOriginHost(origin)
+	originScheme, originHost, ok := parseOrigin(origin)
 	if !ok {
+		return false
+	}
+	if auth.IsHTTPS(r) && originScheme != "https" {
 		return false
 	}
 	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
@@ -1998,16 +2045,55 @@ func (sw *securityHeadersResponseWriter) Unwrap() http.ResponseWriter {
 	return sw.ResponseWriter
 }
 
+type wsSecurityHeadersWriter struct {
+	*securityHeadersResponseWriter
+}
+
+func (ws *wsSecurityHeadersWriter) applyRejectedWSHeaders() {
+	if !ws.applied {
+		setHeaderOnce(ws.ResponseWriter.Header(), "Cache-Control", "no-store")
+	}
+	ws.applyHeaders()
+}
+
+func (ws *wsSecurityHeadersWriter) WriteHeader(status int) {
+	if (status >= 100 && status < 200) || status == http.StatusSwitchingProtocols {
+		ws.ResponseWriter.WriteHeader(status)
+		return
+	}
+	ws.applyRejectedWSHeaders()
+	ws.ResponseWriter.WriteHeader(status)
+}
+
+func (ws *wsSecurityHeadersWriter) Write(p []byte) (int, error) {
+	ws.applyRejectedWSHeaders()
+	return ws.ResponseWriter.Write(p)
+}
+
+type wsHijackSecurityHeadersWriter struct {
+	*wsSecurityHeadersWriter
+	hijacker http.Hijacker
+}
+
+func (ws *wsHijackSecurityHeadersWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return ws.hijacker.Hijack()
+}
+
 func securityHeadersMiddleware(csp string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isWebSocketRequest(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
 		sw := &securityHeadersResponseWriter{
 			ResponseWriter: w,
 			csp:            csp,
 			isHTTPS:        auth.IsHTTPS(r),
+		}
+		if isWebSocketRequest(r) {
+			ws := &wsSecurityHeadersWriter{securityHeadersResponseWriter: sw}
+			if hj, ok := w.(http.Hijacker); ok {
+				next.ServeHTTP(&wsHijackSecurityHeadersWriter{wsSecurityHeadersWriter: ws, hijacker: hj}, r)
+				return
+			}
+			next.ServeHTTP(ws, r)
+			return
 		}
 		defer sw.applyHeaders()
 		next.ServeHTTP(sw, r)
@@ -2058,7 +2144,7 @@ func (cw *cacheStatusWriter) WriteHeader(status int) {
 	}
 	if !cw.applied {
 		cw.applied = true
-		if status >= 400 {
+		if status >= 400 || (status >= 300 && status < 400 && status != http.StatusNotModified) {
 			cw.ResponseWriter.Header().Set("Cache-Control", "no-store")
 		} else if cw.ResponseWriter.Header().Get("Cache-Control") == "" {
 			cw.ResponseWriter.Header().Set("Cache-Control", cw.publicVal)
@@ -2093,8 +2179,11 @@ func cacheControlMiddlewareWithHashes(hashes map[string]string, next http.Handle
 		p := r.URL.Path
 		cleaned := path.Clean(p)
 		switch {
-		case p == "/" || p == "/index.html" || p == "/host" || p == "/host/" || strings.HasPrefix(p, "/api/") ||
-			cleaned == "/" || cleaned == "/index.html" || cleaned == "/host" || cleaned == "/api" || strings.HasPrefix(cleaned, "/api/"):
+		case p == "/" || p == "/index.html" || p == "/host" || p == "/host/" || strings.HasPrefix(p, "/host/") ||
+			strings.HasPrefix(p, "/api/") || cleaned == "/" || cleaned == "/index.html" ||
+			cleaned == "/host" || strings.HasPrefix(cleaned, "/host/") ||
+			cleaned == "/api" || strings.HasPrefix(cleaned, "/api/") ||
+			cleaned == "/ws" || cleaned == "/ws/voice":
 			w.Header().Set("Cache-Control", "no-store")
 		default:
 			switch strings.ToLower(path.Ext(cleaned)) {
@@ -2129,16 +2218,18 @@ func acceptsGzip(headerVal string) bool {
 		if enc != "gzip" {
 			continue
 		}
-		zeroQ := false
+		acceptable := true
 		for _, p := range parts[1:] {
 			kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
 			if len(kv) == 2 && strings.TrimSpace(kv[0]) == "q" {
-				if q, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil && q == 0 {
-					zeroQ = true
+				q, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64)
+				if err != nil || math.IsNaN(q) || q <= 0 || q > 1 {
+					acceptable = false
+					break
 				}
 			}
 		}
-		if !zeroQ {
+		if acceptable {
 			return true
 		}
 	}
