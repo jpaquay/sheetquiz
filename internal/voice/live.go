@@ -241,11 +241,12 @@ func (s *Service) acquireSlot(roomCode string) error {
 	}
 	s.roomConns[roomCode]++
 	s.totalConns++
+	s.wg.Add(1)
 	return nil
 }
 
-// beginSession registers an active HandleWS goroutine with s.wg atomically
-// against Service.Close so wg.Add never races with wg.Wait.
+// beginSession checks whether the service is closed or shutting down
+// and returns true if new sessions are allowed to start.
 func (s *Service) beginSession() bool {
 	if s == nil {
 		return false
@@ -255,7 +256,6 @@ func (s *Service) beginSession() bool {
 	if s.closed || (s.ctx != nil && s.ctx.Err() != nil) {
 		return false
 	}
-	s.wg.Add(1)
 	return true
 }
 
@@ -624,6 +624,7 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			return
 		}
 		defer s.releaseSlot(code)
+		defer s.wg.Done()
 
 		clientConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			CompressionMode: websocket.CompressionDisabled,
@@ -639,7 +640,6 @@ func (s *Service) HandleWS(hub *game.Hub, signer *auth.Signer) http.HandlerFunc 
 			_ = clientConn.Close(websocket.StatusGoingAway, "voice service shutting down")
 			return
 		}
-		defer s.wg.Done()
 
 		baseCtx := s.ctx
 		if baseCtx == nil {
