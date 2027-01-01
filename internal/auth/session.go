@@ -1,18 +1,23 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -87,7 +92,7 @@ func (s *Signer) SignHostWithTTL(roomCode string, ttl time.Duration) string {
 	if s == nil || len(s.sessionKey) == 0 {
 		return ""
 	}
-	cleanRoom := strings.ToUpper(strings.TrimSpace(roomCode))
+	cleanRoom := asciiToUpper(strings.TrimSpace(roomCode))
 	if cleanRoom == "" || hasInvalidTokenChars(cleanRoom) {
 		return ""
 	}
@@ -123,7 +128,7 @@ func (s *Signer) SignPlayerWithTTL(roomCode, playerID string, ttl time.Duration)
 	if s == nil || len(s.sessionKey) == 0 {
 		return ""
 	}
-	cleanRoom := strings.ToUpper(strings.TrimSpace(roomCode))
+	cleanRoom := asciiToUpper(strings.TrimSpace(roomCode))
 	if cleanRoom == "" || hasInvalidTokenChars(cleanRoom) || playerID == "" || hasInvalidTokenChars(playerID) {
 		return ""
 	}
@@ -167,7 +172,7 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 		return "", "", false
 	}
 	token = strings.TrimSpace(token)
-	expectedRoom = strings.ToUpper(strings.TrimSpace(expectedRoom))
+	expectedRoom = asciiToUpper(strings.TrimSpace(expectedRoom))
 	if token == "" || expectedRoom == "" || hasInvalidTokenChars(expectedRoom) {
 		return "", "", false
 	}
@@ -215,12 +220,110 @@ func (s *Signer) VerifyAt(token, expectedRoom string, now time.Time) (Role, stri
 }
 
 func hasInvalidTokenChars(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	for _, r := range s {
-		if r <= 0x20 || r == 0x7f || r == '|' || unicode.IsControl(r) || unicode.IsSpace(r) {
+		if r <= 0x20 || r == 0x7f || r == '|' || unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}
 	return false
+}
+
+// asciiToUpper uppercases ASCII letters only so non-ASCII Unicode foldings
+// (such as U+0131 -> 'I', U+017F -> 'S', U+00DF -> "SS") cannot alias ASCII rooms.
+func asciiToUpper(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c - ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+// asciiToLower lowercases ASCII letters only so non-ASCII Unicode foldings
+// (such as U+212A Kelvin sign -> 'k') cannot alias ASCII email allowlists.
+func asciiToLower(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+// decodeStrictJSONObject unmarshals a single UTF-8 JSON object into dst while rejecting
+// duplicate top-level keys, trailing data, and non-canonical casing for canonicalKeys.
+func decodeStrictJSONObject(data []byte, canonicalKeys []string, dst any) error {
+	if !utf8.Valid(data) {
+		return errors.New("invalid UTF-8 JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return errors.New("expected JSON object")
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key")
+		}
+		if _, dup := seen[key]; dup {
+			return errors.New("duplicate JSON key")
+		}
+		for _, canon := range canonicalKeys {
+			if key != canon && strings.EqualFold(key, canon) {
+				return errors.New("non-canonical JSON key casing")
+			}
+		}
+		seen[key] = struct{}{}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return errors.New("expected closing JSON brace")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return json.Unmarshal(data, dst)
 }
 
 func isASCIIDigits(s string) bool {
