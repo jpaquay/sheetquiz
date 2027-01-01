@@ -44,6 +44,22 @@
     }
   }
 
+  function safeNumber(val) {
+    if (val === undefined || val === null || typeof val === 'boolean' || typeof val === 'symbol') {
+      return NaN;
+    }
+    if (typeof val === 'number') {
+      return Number.isFinite(val) ? val : NaN;
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed) return NaN;
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : NaN;
+    }
+    return NaN;
+  }
+
   function readMeta(name) {
     if (typeof document.querySelector !== 'function') return '';
     const el = document.querySelector(`meta[name="${name}"]`);
@@ -76,7 +92,9 @@
   const isLoopback =
     !host ||
     host === 'localhost' ||
+    host.endsWith('.localhost') ||
     host === '127.0.0.1' ||
+    /^127(?:\.\d{1,3}){3}$/.test(host) ||
     host === '::1' ||
     host === '[::1]' ||
     host === '0.0.0.0' ||
@@ -101,15 +119,22 @@
 
   function getCookie(name) {
     const rawCookie = readCookieHeader();
-    if (!rawCookie) return null;
-    const escaped = name.replace(/[.$?*|{}()[\]\\/+^]/g, '\\$&');
-    const match = rawCookie.match(new RegExp(`(?:^|; )${escaped}=([^;]*)`));
-    if (!match) return null;
-    try {
-      return decodeURIComponent(match[1]);
-    } catch (_) {
-      return null;
+    if (!rawCookie || !name) return null;
+    const parts = rawCookie.split(';');
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const eq = part.indexOf('=');
+      if (eq === -1) continue;
+      const cname = part.slice(0, eq).trim();
+      if (cname === name) {
+        try {
+          return decodeURIComponent(part.slice(eq + 1).trim());
+        } catch (_) {
+          return null;
+        }
+      }
     }
+    return null;
   }
 
   function clearHostCookie(name) {
@@ -130,6 +155,8 @@
     writeCookieHeader(str);
   }
 
+  const GA_COOKIE_RE = /^(?:_ga(?:_[A-Za-z0-9_-]+)?|_gid|_gat(?:_[A-Za-z0-9_-]+)?)$/;
+
   function purgeGaCookies() {
     const rawCookie = readCookieHeader();
     const parts = rawCookie ? rawCookie.split(';') : [];
@@ -137,7 +164,7 @@
     for (let i = 0; i < parts.length; i++) {
       const eq = parts[i].indexOf('=');
       const cname = (eq > -1 ? parts[i].slice(0, eq) : parts[i]).trim();
-      if (cname === '_ga' || cname.indexOf('_ga_') === 0 || cname === '_gid' || cname === '_gat' || cname.indexOf('_gat_') === 0) {
+      if (GA_COOKIE_RE.test(cname)) {
         writeCookieHeader(`${cname}=; Path=/; Max-Age=0; SameSite=Lax${sec}`);
         if (cookieDomain) {
           writeCookieHeader(`${cname}=; Domain=${cookieDomain}; Path=/; Max-Age=0; SameSite=Lax${sec}`);
@@ -151,20 +178,18 @@
   let hasRoomParam = false;
   try {
     const urlObj = new URL(window.location.href);
-    let changed = false;
     hasRoomParam = urlObj.searchParams.has('room');
-    if (urlObj.searchParams.has('nd_internal')) {
+    if (urlObj.searchParams.get('nd_debug') === '1') {
+      debugMode = true;
+    }
+    if ((!isLoopback || debugMode) && urlObj.searchParams.has('nd_internal')) {
       const iv = urlObj.searchParams.get('nd_internal');
       if (iv === '1') setCookie(INTERNAL_COOKIE, '1', INTERNAL_DAYS);
       else if (iv === '0') setCookie(INTERNAL_COOKIE, '', -1);
       urlObj.searchParams.delete('nd_internal');
-      changed = true;
-    }
-    if (urlObj.searchParams.get('nd_debug') === '1') {
-      debugMode = true;
-    }
-    if (changed && window.history && window.history.replaceState) {
-      window.history.replaceState(null, '', urlObj.pathname + (urlObj.search || '') + (urlObj.hash || ''));
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', urlObj.pathname + (urlObj.search || '') + (urlObj.hash || ''));
+      }
     }
   } catch (_) {}
 
@@ -285,7 +310,7 @@
         if (!Object.prototype.hasOwnProperty.call(ALLOWED_PARAMS, k)) continue;
         const kind = ALLOWED_PARAMS[k];
         if (kind === 'num') {
-          const n = Number(rawParams[k]);
+          const n = safeNumber(rawParams[k]);
           if (Number.isFinite(n) && n >= 0) {
             clean[k] = Math.min(100000, Math.floor(n));
           }
@@ -301,10 +326,12 @@
   function t(key, fallback, vars) {
     const i18n = window.SheetQuizI18n;
     if (i18n && typeof i18n.t === 'function') {
-      const translated = i18n.t(key, vars);
-      if (typeof translated === 'string' && translated && translated !== key) return translated;
+      try {
+        const translated = i18n.t(key, vars);
+        if (typeof translated === 'string' && translated && translated !== key) return translated;
+      } catch (_) {}
     }
-    let out = fallback || key;
+    let out = safeString(fallback || key);
     if (vars && typeof vars === 'object') {
       out = out.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, k) =>
         Object.prototype.hasOwnProperty.call(vars, k) ? safeString(vars[k]) : match
@@ -395,6 +422,11 @@
 
     acceptBtn.addEventListener('click', () => {
       setCookie(CONSENT_COOKIE, 'granted', CONSENT_DAYS);
+      if (getConsentState() !== 'granted') {
+        window[`ga-disable-${gaId}`] = true;
+        hideBanner(true);
+        return;
+      }
       window[`ga-disable-${gaId}`] = false;
       if (gtagLoaded) {
         ensureGtag()('consent', 'update', { analytics_storage: 'granted' });
@@ -474,7 +506,9 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && bannerEl) {
-      hideBanner(true);
+      if (!e.defaultPrevented && isBannerMounted()) {
+        hideBanner(true);
+      }
     }
   });
 
@@ -482,14 +516,28 @@
     const open = isBannerMounted();
     syncTriggerAria(open);
     if (open) {
+      const active = document.activeElement;
+      const focusedAction =
+        active &&
+        typeof bannerEl.contains === 'function' &&
+        bannerEl.contains(active) &&
+        typeof active.getAttribute === 'function'
+          ? active.getAttribute('data-nd-action')
+          : null;
       renderBannerContent(bannerEl);
+      if (focusedAction && typeof bannerEl.querySelector === 'function') {
+        const nextBtn = bannerEl.querySelector(`[data-nd-action="${focusedAction}"]`);
+        if (nextBtn && typeof nextBtn.focus === 'function') {
+          try { nextBtn.focus(); } catch (_) {}
+        }
+      }
     }
   });
 
   window.SheetQuizAnalytics = {
     track: safeTrack,
     openConsent: () => {
-      if (!isBannerMounted()) {
+      if (!isBannerMounted() && document.body) {
         lastTriggerEl = document.activeElement;
         showBanner();
       }

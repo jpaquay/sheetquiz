@@ -10,6 +10,7 @@
   const ALLOWED_TYPES = { sine: 1, square: 1, sawtooth: 1, triangle: 1 };
 
   let ctx = null;
+  let resumePending = false;
   let enabled = true;
   const activeNodes = new Set();
 
@@ -21,15 +22,15 @@
   function disconnectNode(entry) {
     if (!entry) return;
     activeNodes.delete(entry);
-    try { entry.osc.onended = null; } catch (_) {}
-    try { if (typeof entry.osc.disconnect === 'function') entry.osc.disconnect(); } catch (_) {}
-    try { if (typeof entry.gain.disconnect === 'function') entry.gain.disconnect(); } catch (_) {}
+    try { if (entry.osc) entry.osc.onended = null; } catch (_) {}
+    try { if (entry.osc && typeof entry.osc.disconnect === 'function') entry.osc.disconnect(); } catch (_) {}
+    try { if (entry.gain && typeof entry.gain.disconnect === 'function') entry.gain.disconnect(); } catch (_) {}
   }
 
   function stopEntry(entry) {
     if (!entry) return;
-    try { entry.osc.onended = null; } catch (_) {}
-    try { if (typeof entry.osc.stop === 'function') entry.osc.stop(); } catch (_) {}
+    try { if (entry.osc) entry.osc.onended = null; } catch (_) {}
+    try { if (entry.osc && typeof entry.osc.stop === 'function') entry.osc.stop(); } catch (_) {}
     disconnectNode(entry);
   }
 
@@ -47,20 +48,32 @@
     if (ctx && ctx.state === 'closed') {
       stopAll();
       ctx = null;
+      resumePending = false;
     }
     if (!ctx) {
       try {
         ctx = new AudioCtx();
+        resumePending = false;
       } catch (_) {
         ctx = null;
+        resumePending = false;
         return null;
       }
     }
-    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+    if ((ctx.state === 'suspended' || ctx.state === 'interrupted') && !resumePending) {
       try {
         const res = ctx.resume && ctx.resume();
-        if (res && typeof res.catch === 'function') res.catch(() => {});
-      } catch (_) {}
+        if (res && typeof res.then === 'function') {
+          const targetCtx = ctx;
+          resumePending = true;
+          res.then(
+            () => { if (ctx === targetCtx) resumePending = false; },
+            () => { if (ctx === targetCtx) resumePending = false; }
+          );
+        }
+      } catch (_) {
+        resumePending = false;
+      }
     }
     return ctx;
   }
@@ -90,13 +103,15 @@
     }
 
     let entry = null;
+    let started = false;
     try {
-      const baseTime = Number.isFinite(c.currentTime) ? c.currentTime : 0;
+      const baseTime = Number.isFinite(c.currentTime) && c.currentTime >= 0 ? c.currentTime : 0;
       const now = baseTime + safeOffset;
       const attack = Math.min(0.015, safeDuration * 0.5);
       const osc = c.createOscillator();
+      entry = { osc, gain: null };
       const gain = c.createGain();
-      entry = { osc, gain };
+      entry.gain = gain;
       osc.type = safeType;
       osc.frequency.setValueAtTime(safeFreq, now);
 
@@ -109,9 +124,14 @@
       activeNodes.add(entry);
       osc.onended = () => disconnectNode(entry);
       osc.start(now);
+      started = true;
       osc.stop(now + safeDuration + 0.02);
     } catch (_) {
-      disconnectNode(entry);
+      if (started) {
+        stopEntry(entry);
+      } else {
+        disconnectNode(entry);
+      }
     }
   }
 
@@ -209,6 +229,7 @@
     if (ctx) {
       const closing = ctx;
       ctx = null;
+      resumePending = false;
       if (closing.state !== 'closed' && typeof closing.close === 'function') {
         try {
           const res = closing.close();
@@ -219,8 +240,10 @@
   }
 
   // Unlock AudioContext on first user gesture so projector cues play smoothly.
-  window.addEventListener('pointerdown', ensureCtx, { once: true, passive: true });
-  window.addEventListener('keydown', ensureCtx, { once: true, passive: true });
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pointerdown', ensureCtx, { once: true, passive: true });
+    window.addEventListener('keydown', ensureCtx, { once: true, passive: true });
+  }
 
   window.SheetQuizAudio = {
     isEnabled,
