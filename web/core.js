@@ -37,7 +37,7 @@ window.SheetQuiz = (() => {
 
   function esc(str) {
     return safeString(str)
-      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
@@ -166,14 +166,16 @@ window.SheetQuiz = (() => {
   function wireQuestionImage(imgEl, fallbackEl) {
     if (!imgEl) return;
     const triggerEl = (typeof imgEl.closest === 'function' && imgEl.closest('.question-img-btn')) || imgEl;
+    let fallbackTried = false;
     const showFallback = () => {
       triggerEl.classList.add('hidden');
       if (fallbackEl) fallbackEl.classList.remove('hidden');
     };
     const handleError = () => {
-      if (!imgEl.dataset || imgEl.dataset.fallbackTried !== '1') {
+      if (!fallbackTried && (!imgEl.dataset || imgEl.dataset.fallbackTried !== '1')) {
         const nextSrc = safeImageUrl(imageFallbackUrl(imgEl.currentSrc || imgEl.src));
         if (nextSrc && nextSrc !== imgEl.src && nextSrc !== imgEl.currentSrc) {
+          fallbackTried = true;
           if (imgEl.dataset) imgEl.dataset.fallbackTried = '1';
           imgEl.src = nextSrc;
           return;
@@ -345,7 +347,9 @@ window.SheetQuiz = (() => {
     clearTimeout(announceTimer);
     liveAnnouncer.textContent = '';
     announceTimer = setTimeout(() => {
-      liveAnnouncer.textContent = text;
+      if (liveAnnouncer.isConnected !== false) {
+        liveAnnouncer.textContent = text;
+      }
     }, 30);
   }
 
@@ -417,6 +421,10 @@ window.SheetQuiz = (() => {
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
     dialogEl.addEventListener('pointerdown', (e) => {
+      if (e && e.pointerType === 'mouse' && typeof e.button === 'number' && e.button !== 0) {
+        pressedOutside = false;
+        return;
+      }
       pressedOutside = isOutside(e);
     });
     dialogEl.addEventListener('pointercancel', () => {
@@ -433,7 +441,7 @@ window.SheetQuiz = (() => {
     if (!e || e.key !== 'Tab' || !containerEl) return;
     const focusables = Array.from(
       containerEl.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')
-    ).filter((el) => !el.classList.contains('hidden') && el.offsetParent !== null);
+    ).filter((el) => !el.classList.contains('hidden') && el.offsetParent !== null && !(typeof el.closest === 'function' && el.closest('[hidden], [inert]')));
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
@@ -506,7 +514,7 @@ window.SheetQuiz = (() => {
     let season = '';
     try {
       const params = new URLSearchParams(window.location.search);
-      const qSeason = (params.get('season') || params.get('theme') || '').toLowerCase();
+      const qSeason = (params.get('season') || params.get('theme') || '').trim().toLowerCase();
       if (qSeason === 'christmas' || qSeason === 'xmas') {
         season = 'christmas';
       } else if (qSeason === 'default' || qSeason === 'none' || qSeason === 'standard') {
@@ -668,7 +676,7 @@ window.SheetQuiz = (() => {
     if (!imageLightbox.open) {
       lastLightboxTrigger = triggerEl || document.activeElement;
     }
-    const cleanAlt = String(altText || '').trim();
+    const cleanAlt = safeString(altText).trim();
     imageLightboxImg.src = safe;
     imageLightboxImg.alt = cleanAlt;
     if (imageLightboxCaption) {

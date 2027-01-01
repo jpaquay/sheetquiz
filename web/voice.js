@@ -652,6 +652,9 @@
           cleanupWsListeners();
           ws = null;
           connectPromise = null;
+          liveState = 'error';
+          lastError = 'Voice connection timeout';
+          emitState();
         }
         try { socket.close(); } catch (_) {}
         reject(new Error('Voice WebSocket timeout'));
@@ -678,6 +681,7 @@
         if (ws !== socket || settled) return;
         settled = true;
         clearConnectTimeout();
+        clearTurnStartTimer();
         clearPingTimer();
         cleanupWsListeners();
         ws = null;
@@ -877,8 +881,11 @@
 
     let result = '';
     if (isReveal) {
+      const rawAns = typeof question.correct_answer === 'number' && Number.isFinite(question.correct_answer)
+        ? String(question.correct_answer)
+        : question.correct_answer;
       if (question.type === 'text' || question.type === 'number' || question.correct_index == null) {
-        const ans = sanitizeText(question.correct_answer, MAX_TRANSCRIPT_CHARS);
+        const ans = sanitizeText(rawAns, MAX_TRANSCRIPT_CHARS);
         result = isFR ? `La bonne réponse est : ${ans}.` : `The correct answer is: ${ans}.`;
       } else {
         const idx = Number.isInteger(question.correct_index) && question.correct_index >= 0 && question.correct_index < options.length
@@ -891,7 +898,7 @@
             ? `Bonne réponse : option ${letter}, ${opt}.`
             : `Correct answer: option ${letter}, ${opt}.`;
         } else {
-          const ans = sanitizeText(question.correct_answer, MAX_TRANSCRIPT_CHARS);
+          const ans = sanitizeText(rawAns, MAX_TRANSCRIPT_CHARS);
           result = ans
             ? (isFR ? `La bonne réponse est : ${ans}.` : `The correct answer is: ${ans}.`)
             : (isFR ? 'Bonne réponse indisponible.' : 'Correct answer unavailable.');
@@ -961,8 +968,11 @@
       liveState = 'speaking';
       lastError = '';
       emitState();
+      if (epoch !== utteranceEpoch || !enabled) return;
 
       utt.onend = () => {
+        utt.onend = null;
+        utt.onerror = null;
         if (epoch !== utteranceEpoch) return;
         turnDone = true;
         liveState = 'idle';
@@ -970,6 +980,8 @@
         emitVoiceFinished('completed', epoch);
       };
       utt.onerror = () => {
+        utt.onend = null;
+        utt.onerror = null;
         if (epoch !== utteranceEpoch) return;
         turnDone = true;
         liveState = 'idle';
