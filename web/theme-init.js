@@ -8,24 +8,45 @@
   }
 
   try {
-    const stored = readStorage('sheetquiz_theme');
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-    const resolved = stored === 'light' || stored === 'dark' ? stored : (prefersLight ? 'light' : 'dark');
-    if (meta) meta.content = stored === 'light' || stored === 'dark' ? stored : 'light dark';
-    document.documentElement.setAttribute('data-theme', resolved);
+    const rawTheme = readStorage('sheetquiz_theme');
+    const stored = typeof rawTheme === 'string' ? rawTheme.trim().toLowerCase() : '';
+    const hasExplicit = stored === 'light' || stored === 'dark';
+    let prefersLight = false;
+    if (!hasExplicit && typeof window.matchMedia === 'function') {
+      try {
+        const mq = window.matchMedia('(prefers-color-scheme: light)');
+        prefersLight = Boolean(mq && mq.matches);
+      } catch (_) {}
+    }
+    const resolved = hasExplicit ? stored : (prefersLight ? 'light' : 'dark');
+    try {
+      const meta = typeof document.querySelector === 'function'
+        ? document.querySelector('meta[name="color-scheme"]')
+        : null;
+      if (meta) meta.content = hasExplicit ? stored : 'light dark';
+    } catch (_) {}
+    if (document.documentElement) {
+      document.documentElement.setAttribute('data-theme', resolved);
+    }
   } catch (_) {}
 
   try {
     const params = new URLSearchParams(window.location.search);
-    const qSeason = (params.get('season') || params.get('theme') || '').toLowerCase();
+    const rawSeason = params.get('season');
+    const rawThemeParam = params.get('theme');
+    const qSeason = (
+      (typeof rawSeason === 'string' && rawSeason.trim()) ||
+      (typeof rawThemeParam === 'string' && rawThemeParam.trim()) ||
+      ''
+    ).toLowerCase();
     let season = '';
     if (qSeason === 'christmas' || qSeason === 'xmas') {
       season = 'christmas';
     } else if (qSeason === 'default' || qSeason === 'none' || qSeason === 'standard') {
       season = 'none';
     } else {
-      const savedSeason = readStorage('sheetquiz_season');
+      const rawSavedSeason = readStorage('sheetquiz_season');
+      const savedSeason = typeof rawSavedSeason === 'string' ? rawSavedSeason.trim().toLowerCase() : '';
       if (savedSeason === 'christmas' || savedSeason === 'none') {
         season = savedSeason;
       } else {
@@ -35,8 +56,12 @@
         }
       }
     }
-    if (season === 'christmas') {
-      document.documentElement.setAttribute('data-season', 'christmas');
+    if (document.documentElement) {
+      if (season === 'christmas') {
+        document.documentElement.setAttribute('data-season', 'christmas');
+      } else {
+        document.documentElement.removeAttribute('data-season');
+      }
     }
   } catch (_) {}
 })();

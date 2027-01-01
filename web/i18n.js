@@ -580,12 +580,18 @@
   function detectLang() {
     try {
       const saved = localStorage.getItem('sheetquiz_lang');
-      if (saved === 'fr' || saved === 'en') return saved;
+      const norm = typeof saved === 'string' ? saved.trim().toLowerCase() : '';
+      if (norm === 'fr' || norm === 'en') return norm;
     } catch (_) {}
-    const nav = (typeof navigator !== 'undefined' && typeof navigator.language === 'string')
-      ? navigator.language.toLowerCase()
-      : 'en';
-    return nav.startsWith('fr') ? 'fr' : 'en';
+    let rawNav = '';
+    if (typeof navigator !== 'undefined') {
+      if (typeof navigator.language === 'string' && navigator.language.trim()) {
+        rawNav = navigator.language;
+      } else if (Array.isArray(navigator.languages) && typeof navigator.languages[0] === 'string') {
+        rawNav = navigator.languages[0];
+      }
+    }
+    return rawNav.trim().toLowerCase().startsWith('fr') ? 'fr' : 'en';
   }
 
   let currentLang = detectLang();
@@ -597,7 +603,7 @@
   function setLang(lang) {
     if (lang !== 'fr' && lang !== 'en') return;
     currentLang = lang;
-    if (document.documentElement) {
+    if (typeof document !== 'undefined' && document.documentElement) {
       document.documentElement.lang = lang;
     }
     try {
@@ -644,21 +650,28 @@
     el.replaceChildren();
     const parts = safeString(raw).split(/(<\/?(?:strong|code)>)/gi);
     const stack = [el];
+    let skippedDepth = 0;
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
       if (!part) continue;
       const lower = part.toLowerCase();
       if (lower === '<strong>' || lower === '<code>') {
-        if (stack.length - 1 < MAX_INLINE_DEPTH) {
+        if (skippedDepth === 0 && stack.length - 1 < MAX_INLINE_DEPTH) {
           const tag = lower === '<strong>' ? 'strong' : 'code';
           const node = document.createElement(tag);
           stack[stack.length - 1].appendChild(node);
           stack.push(node);
+        } else {
+          skippedDepth++;
         }
       } else if (lower === '</strong>' || lower === '</code>') {
-        const expected = lower === '</strong>' ? 'strong' : 'code';
-        if (stack.length > 1 && String(stack[stack.length - 1].tagName || '').toLowerCase() === expected) {
-          stack.pop();
+        if (skippedDepth > 0) {
+          skippedDepth--;
+        } else {
+          const expected = lower === '</strong>' ? 'strong' : 'code';
+          if (stack.length > 1 && String(stack[stack.length - 1].tagName || '').toLowerCase() === expected) {
+            stack.pop();
+          }
         }
       } else {
         stack[stack.length - 1].appendChild(document.createTextNode(decodeEntities(part)));
@@ -669,7 +682,7 @@
   function t(key, vars) {
     const safeKey = safeString(key);
     if (!safeKey) return '';
-    const table = DICT[currentLang] || DICT.en;
+    const table = hasOwn(DICT, currentLang) ? DICT[currentLang] : DICT.en;
     let str = lookupDict(table, safeKey);
     if (str === null) str = lookupDict(DICT.en, safeKey);
     if (str === null) str = safeKey;
@@ -682,6 +695,7 @@
   }
 
   function applyStaticTranslations() {
+    if (typeof document === 'undefined') return;
     if (document.documentElement) {
       document.documentElement.lang = currentLang;
     }
@@ -690,7 +704,7 @@
       const rawKey = el.getAttribute('data-i18n');
       const key = typeof rawKey === 'string' ? rawKey.trim() : '';
       if (!key) return;
-      const table = DICT[currentLang] || DICT.en;
+      const table = hasOwn(DICT, currentLang) ? DICT[currentLang] : DICT.en;
       const hasTemplate = lookupDict(table, key) !== null || lookupDict(DICT.en, key) !== null;
       if (el.hasAttribute('data-i18n-html') && hasTemplate) {
         renderSafeInlineHTML(el, t(key));
