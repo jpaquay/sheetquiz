@@ -593,6 +593,7 @@ func resolveMCQCorrectIndex(raw string, indexedOpts []indexedOpt) int {
 	if trimmed == "" || len(indexedOpts) == 0 {
 		return -1
 	}
+	orig := trimmed
 	lower := strings.ToLower(trimmed)
 	for _, prefix := range []string{"option ", "choix ", "choice "} {
 		if strings.HasPrefix(lower, prefix) {
@@ -616,8 +617,15 @@ func resolveMCQCorrectIndex(raw string, indexedOpts []indexedOpt) int {
 		}
 	}
 	for idx, o := range indexedOpts {
-		if strings.EqualFold(strings.TrimSpace(o.text), trimmed) {
+		if strings.EqualFold(strings.TrimSpace(o.text), orig) {
 			return idx
+		}
+	}
+	if trimmed != orig {
+		for idx, o := range indexedOpts {
+			if strings.EqualFold(strings.TrimSpace(o.text), trimmed) {
+				return idx
+			}
 		}
 	}
 	return -1
@@ -1578,6 +1586,9 @@ func NormalizeImageURL(raw string) string {
 		return out.String()
 
 	case "drive.google.com", "www.drive.google.com", "drive.usercontent.google.com":
+		if u.User != nil || (u.Port() != "" && u.Port() != "443") {
+			return s
+		}
 		var id string
 		if m := driveFilePathRegex.FindStringSubmatch(u.Path); len(m) == 2 {
 			id = m[1]
