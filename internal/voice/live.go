@@ -1562,13 +1562,13 @@ func (b *upstreamBridge) Speak(ctx context.Context, lang, voice, script string, 
 	}
 
 	b.mu.Lock()
-	if b.closed || b.epoch != startEpoch || ctx.Err() != nil {
+	if wasClosed := b.closed; wasClosed || b.epoch != startEpoch || ctx.Err() != nil {
 		b.mu.Unlock()
 		_ = newConn.Close(websocket.StatusNormalClosure, "superseded")
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if b.closed {
+		if wasClosed {
 			return errors.New("voice bridge closed")
 		}
 		return context.Canceled
