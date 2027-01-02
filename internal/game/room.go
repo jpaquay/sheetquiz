@@ -1684,8 +1684,21 @@ func (r *Room) enterPodium() {
 // across all completed scored questions in chronological CompletedOrder.
 func (r *Room) currentStreak(p *PlayerState) int {
 	streak := 0
+	var seen map[int]struct{}
+	if len(r.CompletedOrder) > 1 {
+		seen = make(map[int]struct{}, len(r.CompletedOrder))
+	}
 	for i := len(r.CompletedOrder) - 1; i >= 0; i-- {
 		qIdx := r.CompletedOrder[i]
+		if qIdx < 0 || qIdx >= len(r.Quiz.Questions) {
+			continue
+		}
+		if seen != nil {
+			if _, dup := seen[qIdx]; dup {
+				continue
+			}
+			seen[qIdx] = struct{}{}
+		}
 		if r.isQuestionPractice(qIdx) {
 			continue
 		}
@@ -1702,9 +1715,19 @@ func (r *Room) currentStreak(p *PlayerState) int {
 // streak bonuses and speed points stay exact for all downstream rounds after HOST_OVERRIDE_ANSWER.
 func (r *Room) recomputePlayerCompletedPoints(p *PlayerState) {
 	streak := 0
+	var seen map[int]struct{}
+	if len(r.CompletedOrder) > 1 {
+		seen = make(map[int]struct{}, len(r.CompletedOrder))
+	}
 	for _, qIdx := range r.CompletedOrder {
 		if qIdx < 0 || qIdx >= len(r.Quiz.Questions) {
 			continue
+		}
+		if seen != nil {
+			if _, dup := seen[qIdx]; dup {
+				continue
+			}
+			seen[qIdx] = struct{}{}
 		}
 		ans, ok := p.Answers[qIdx]
 		if !ok {
