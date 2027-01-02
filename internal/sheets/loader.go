@@ -932,6 +932,7 @@ func ParseFlexibleFloat(raw string) (float64, error) {
 	cleaned = strings.ReplaceAll(cleaned, " ", "")
 	cleaned = strings.ReplaceAll(cleaned, "\u00a0", "")
 	cleaned = strings.ReplaceAll(cleaned, "\u202f", "")
+	cleaned = strings.ReplaceAll(cleaned, "\u2212", "-")
 	if cleaned == "" {
 		return 0, strconv.ErrSyntax
 	}
