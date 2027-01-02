@@ -402,6 +402,15 @@ func TestServerHardenR273WSConnTrackerClosedRoomAndNonTextFrames(t *testing.T) {
 	})
 
 	t.Run("closed room rejects WS registration with StatusGoingAway", func(t *testing.T) {
+		// Wait for the prior subtest's closed WS connection to release its tracker slot (cap=1).
+		deadline := time.Now().Add(2 * time.Second)
+		for tracker.active.Load() != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for wsConnTracker slot release (active=%d)", tracker.active.Load())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
 		closedRoom, err := hub.CreateRoom(sheets.DemoQuizForLang("en"))
 		if err != nil {
 			t.Fatalf("CreateRoom: %v", err)
