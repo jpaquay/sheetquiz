@@ -12,10 +12,13 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/jpaquay/sheetquiz/internal/auth"
@@ -582,12 +585,21 @@ func isAllowedWSOrigin(r *http.Request, allowedPatterns []string) bool {
 	if origin == "" {
 		return true
 	}
+	if hasUnsafeErrorControl(origin) {
+		return false
+	}
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.HasSuffix(u.Host, ":") {
 		return false
 	}
 	if u.User != nil || u.Opaque != "" || u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(origin, "?#\\") {
 		return false
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
+			return false
+		}
 	}
 	if auth.IsHTTPS(r) && !strings.EqualFold(u.Scheme, "https") {
 		return false
@@ -1908,6 +1920,10 @@ func isSensitiveVoiceError(lower string) bool {
 		"secret",
 		"credential",
 		"authorization",
+		"password",
+		"cookie",
+		"oauth",
+		"x-goog-",
 	} {
 		if strings.Contains(lower, needle) {
 			return true
@@ -1916,9 +1932,16 @@ func isSensitiveVoiceError(lower string) bool {
 	return false
 }
 
+func isUnsafeControlRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+}
+
 func hasUnsafeErrorControl(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if isUnsafeControlRune(r) {
 			return true
 		}
 	}
@@ -1951,7 +1974,7 @@ func sanitizeControlText(raw string, maxRunes int) string {
 	b.Grow(len(trimmed))
 	runes := 0
 	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
+		if isUnsafeControlRune(r) {
 			continue
 		}
 		if maxRunes > 0 && runes >= maxRunes {
