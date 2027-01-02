@@ -1578,8 +1578,10 @@ func NormalizeImageURL(raw string) string {
 			return s
 		}
 		q := u.Query()
-		if q.Has("X-Goog-Signature") || q.Has("Signature") {
-			return s
+		for k := range q {
+			if strings.EqualFold(k, "X-Goog-Signature") || strings.EqualFold(k, "Signature") {
+				return s
+			}
 		}
 		q.Del("authuser")
 		out := *u

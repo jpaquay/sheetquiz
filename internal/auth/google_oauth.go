@@ -686,8 +686,10 @@ func (g *GoogleOAuth) redirectURL(r *http.Request) string {
 	if r != nil {
 		host = sanitizeHostHeader(r.Host)
 		if r.RemoteAddr == "" || IsTrustedProxyAddr(r.RemoteAddr) {
-			if fwd := sanitizeHostHeader(r.Header.Get("X-Forwarded-Host")); fwd != "" {
-				host = fwd
+			if rawFwd, ok := singleHeaderValue(r.Header, "X-Forwarded-Host"); ok {
+				if fwd := sanitizeHostHeader(rawFwd); fwd != "" {
+					host = fwd
+				}
 			}
 		}
 	}

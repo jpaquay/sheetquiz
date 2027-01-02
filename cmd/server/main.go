@@ -630,8 +630,13 @@ func serveStaticEntry(w http.ResponseWriter, r *http.Request, name string, entry
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	if r.Header.Get("Range") != "" {
-		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(entry.raw))
+	if rangeVal := firstNonEmptyHeader(r.Header.Values("Range")); rangeVal != "" {
+		req := r
+		if strings.TrimSpace(r.Header.Get("Range")) == "" {
+			req = r.Clone(r.Context())
+			req.Header.Set("Range", rangeVal)
+		}
+		http.ServeContent(w, req, name, time.Time{}, bytes.NewReader(entry.raw))
 		return
 	}
 	payload := entry.raw
@@ -2113,6 +2118,19 @@ func headerContainsToken(vals []string, want string) bool {
 	return false
 }
 
+func firstNonEmptyHeader(vals []string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func hasNonEmptyHeader(vals []string) bool {
+	return firstNonEmptyHeader(vals) != ""
+}
+
 func isWebSocketRequest(r *http.Request) bool {
 	if r == nil || r.URL == nil {
 		return false
@@ -2124,7 +2142,7 @@ func isWebSocketRequest(r *http.Request) bool {
 		return true
 	}
 	return r.Method == http.MethodGet &&
-		strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") &&
+		headerContainsToken(r.Header.Values("Upgrade"), "websocket") &&
 		headerContainsToken(r.Header.Values("Connection"), "upgrade")
 }
 
@@ -2241,11 +2259,11 @@ func acceptsGzip(headerVal string) bool {
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Never wrap WebSocket upgrade routes so http.Hijacker remains directly available.
-		if isWebSocketRequest(r) || r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+		if isWebSocketRequest(r) || r.Method == http.MethodHead || hasNonEmptyHeader(r.Header.Values("Range")) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		if !acceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ",")) {
 			next.ServeHTTP(w, r)
 			return
 		}
