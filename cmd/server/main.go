@@ -723,8 +723,10 @@ func newHostProxyHandlerWithTransport(target *url.URL, iap *auth.IAPVerifier, pr
 			}
 			if iapVals := pr.In.Header.Values(auth.IAPAssertionHeader); len(iapVals) == 1 && len(proxySecret) > 0 {
 				if rawJWT := strings.TrimSpace(iapVals[0]); rawJWT != "" {
-					pr.Out.Header.Set(auth.ProxyIAPAssertionHeader, rawJWT)
-					pr.Out.Header.Set(auth.ProxyAuthHeader, auth.SignProxyAssertion(proxySecret, rawJWT, time.Now().UTC()))
+					if sig := auth.SignProxyAssertion(proxySecret, rawJWT, time.Now().UTC()); sig != "" {
+						pr.Out.Header.Set(auth.ProxyIAPAssertionHeader, rawJWT)
+						pr.Out.Header.Set(auth.ProxyAuthHeader, sig)
+					}
 				}
 			}
 		},
