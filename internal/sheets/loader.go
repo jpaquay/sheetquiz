@@ -1574,6 +1574,9 @@ func NormalizeImageURL(raw string) string {
 		return s
 
 	case "storage.cloud.google.com":
+		if u.User != nil || (u.Port() != "" && u.Port() != "443") {
+			return s
+		}
 		q := u.Query()
 		if q.Has("X-Goog-Signature") || q.Has("Signature") {
 			return s
@@ -1620,6 +1623,9 @@ func NormalizeImageURL(raw string) string {
 		return "https://drive.google.com/thumbnail?" + outQ.Encode()
 
 	case "dropbox.com", "www.dropbox.com":
+		if u.User != nil || (u.Port() != "" && u.Port() != "443") {
+			return s
+		}
 		if strings.HasPrefix(u.Path, "/s/") || strings.HasPrefix(u.Path, "/scl/fi/") {
 			q := u.Query()
 			q.Del("dl")

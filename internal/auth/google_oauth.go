@@ -221,7 +221,7 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 		}
 
 		u, err := url.Parse(g.cfg.AuthURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 			http.Error(w, "invalid oauth auth url", http.StatusInternalServerError)
 			return
 		}

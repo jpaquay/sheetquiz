@@ -574,7 +574,15 @@ func (v *IAPVerifier) fetchAndStoreKeys(ctx context.Context) error {
 			Y   string `json:"y"`
 		} `json:"keys"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&jwks); err != nil {
+	const maxIAPJWKBodyBytes = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxIAPJWKBodyBytes+1))
+	if err != nil {
+		return fmt.Errorf("read IAP JWKs: %w", err)
+	}
+	if len(raw) > maxIAPJWKBodyBytes {
+		return errors.New("IAP JWK response too large")
+	}
+	if err := json.Unmarshal(raw, &jwks); err != nil {
 		return fmt.Errorf("decode IAP JWKs: %w", err)
 	}
 
