@@ -83,6 +83,7 @@ type GoogleOAuth struct {
 var (
 	oauthIDTokenCanonicalKeys  = []string{"nonce"}
 	oauthUserInfoCanonicalKeys = []string{"email", "email_verified"}
+	oauthTokenCanonicalKeys    = []string{"access_token", "expires_in", "token_type", "id_token"}
 )
 
 // NewGoogleOAuth constructs a GoogleOAuth manager.
@@ -570,8 +571,16 @@ func (g *GoogleOAuth) exchangeCode(ctx context.Context, code, redirectURI, codeV
 	if resp.StatusCode != http.StatusOK {
 		return tokenResponse{}, fmt.Errorf("oauth token status %d", resp.StatusCode)
 	}
+	const maxOAuthTokenBodyBytes = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthTokenBodyBytes+1))
+	if err != nil {
+		return tokenResponse{}, err
+	}
+	if len(body) > maxOAuthTokenBodyBytes {
+		return tokenResponse{}, errors.New("oauth token response too large")
+	}
 	var out tokenResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+	if err := decodeStrictJSONObject(body, oauthTokenCanonicalKeys, &out); err != nil {
 		return tokenResponse{}, err
 	}
 	if out.AccessToken == "" {
