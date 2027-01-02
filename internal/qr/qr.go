@@ -44,7 +44,7 @@ func sanitizeHost(raw string) string {
 	}
 	if port := u.Port(); port != "" {
 		p, err := strconv.Atoi(port)
-		if err != nil || p < 1 || p > 65535 {
+		if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
 			return ""
 		}
 	}
