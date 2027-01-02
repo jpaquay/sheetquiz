@@ -48,7 +48,7 @@ func sanitizeHost(raw string) string {
 			return ""
 		}
 	}
-	return clean
+	return strings.ToLower(clean)
 }
 
 func sanitizePrefix(raw string) string {
@@ -94,8 +94,18 @@ func sanitizePublicBaseURL(raw string) string {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return ""
 	}
-	if sanitizeHost(u.Host) != u.Host {
+	canonHost := sanitizeHost(u.Host)
+	if canonHost == "" || canonHost != strings.ToLower(u.Host) {
 		return ""
+	}
+	// Canonicalize scheme and host to lowercase so equivalent base URLs share cache keys and ETags.
+	if schemeSep := strings.Index(clean, "://"); schemeSep != -1 {
+		rest := clean[schemeSep+3:]
+		pathPart := ""
+		if slash := strings.IndexByte(rest, '/'); slash != -1 {
+			pathPart = rest[slash:]
+		}
+		clean = u.Scheme + "://" + canonHost + pathPart
 	}
 	if u.Path != "" {
 		if hasUnsafeURLControl(u.Path) {
