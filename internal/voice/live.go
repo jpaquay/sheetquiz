@@ -571,7 +571,14 @@ func isAllowedWSOrigin(r *http.Request, allowedPatterns []string) bool {
 	if r == nil {
 		return false
 	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	originVals := r.Header.Values("Origin")
+	if len(originVals) > 1 {
+		return false
+	}
+	var origin string
+	if len(originVals) == 1 {
+		origin = strings.TrimSpace(originVals[0])
+	}
 	if origin == "" {
 		return true
 	}
@@ -580,6 +587,9 @@ func isAllowedWSOrigin(r *http.Request, allowedPatterns []string) bool {
 		return false
 	}
 	if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if auth.IsHTTPS(r) && !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
 	originHost := strings.ToLower(u.Host)
