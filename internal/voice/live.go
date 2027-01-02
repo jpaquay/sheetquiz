@@ -1902,7 +1902,8 @@ func sanitizeClientVoiceError(err error) string {
 		return ""
 	}
 	msg := err.Error()
-	if strings.Contains(msg, "gemini live error") && !strings.Contains(msg, "http") && !strings.Contains(msg, "key") {
+	lower := strings.ToLower(msg)
+	if strings.Contains(msg, "gemini live error") && !strings.Contains(lower, "http") && !strings.Contains(lower, "key") {
 		return msg
 	}
 	log.Printf("voice bridge internal error: %v", err)
