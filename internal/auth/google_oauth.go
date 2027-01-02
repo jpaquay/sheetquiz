@@ -220,6 +220,12 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 			expectedEmail = ident.Email
 		}
 
+		u, err := url.Parse(g.cfg.AuthURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			http.Error(w, "invalid oauth auth url", http.StatusInternalServerError)
+			return
+		}
+
 		stateTok, err := randomURLToken(24)
 		if err != nil {
 			http.Error(w, "failed to generate state", http.StatusInternalServerError)
@@ -261,12 +267,6 @@ func (g *GoogleOAuth) HandleStart(iap *IAPVerifier) http.HandlerFunc {
 			SameSite: http.SameSiteLaxMode,
 			Secure:   IsHTTPS(r),
 		})
-
-		u, err := url.Parse(g.cfg.AuthURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-			http.Error(w, "invalid oauth auth url", http.StatusInternalServerError)
-			return
-		}
 		q := u.Query()
 		q.Set("client_id", strings.TrimSpace(g.cfg.ClientID))
 		q.Set("redirect_uri", g.redirectURL(r))
