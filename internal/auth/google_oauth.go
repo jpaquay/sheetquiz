@@ -337,6 +337,10 @@ func (g *GoogleOAuth) HandleCallback(iap *IAPVerifier) http.HandlerFunc {
 			return
 		}
 
+		if len(q["error"]) > 1 {
+			http.Redirect(w, r, returnTo+"?oauth_error=oauth_error", http.StatusFound)
+			return
+		}
 		if errParam := strings.TrimSpace(q.Get("error")); errParam != "" {
 			http.Redirect(w, r, returnTo+"?oauth_error="+url.QueryEscape(sanitizeOAuthError(errParam)), http.StatusFound)
 			return

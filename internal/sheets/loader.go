@@ -1566,7 +1566,7 @@ func NormalizeImageURL(raw string) string {
 	if err != nil || u.Host == "" {
 		return s
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 
 	switch host {
 	case "storage.googleapis.com":
