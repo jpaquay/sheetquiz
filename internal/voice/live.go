@@ -586,7 +586,7 @@ func isAllowedWSOrigin(r *http.Request, allowedPatterns []string) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
-	if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || u.Opaque != "" || u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(origin, "?#\\") {
 		return false
 	}
 	if auth.IsHTTPS(r) && !strings.EqualFold(u.Scheme, "https") {
@@ -1897,13 +1897,40 @@ func (b *upstreamBridge) dialAndSetupForEpoch(ctx context.Context, lang, voice, 
 	return conn, nil
 }
 
+func isSensitiveVoiceError(lower string) bool {
+	for _, needle := range []string{
+		"http",
+		"key",
+		"ws://",
+		"wss://",
+		"bearer",
+		"token",
+		"secret",
+		"credential",
+		"authorization",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsafeErrorControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeClientVoiceError(err error) string {
 	if err == nil {
 		return ""
 	}
 	msg := err.Error()
-	lower := strings.ToLower(msg)
-	if strings.Contains(msg, "gemini live error") && !strings.Contains(lower, "http") && !strings.Contains(lower, "key") {
+	if strings.HasPrefix(msg, "gemini live error") && !isSensitiveVoiceError(strings.ToLower(msg)) && !hasUnsafeErrorControl(msg) {
 		return msg
 	}
 	log.Printf("voice bridge internal error: %v", err)
@@ -2057,7 +2084,8 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 		}
 
 		if msg.Error != nil {
-			formattedErr := formatGeminiError(msg.Error).Error()
+			geminiErr := formatGeminiError(msg.Error)
+			formattedErr := geminiErr.Error()
 			b.mu.Lock()
 			isCurrent := b.conn == conn && b.epoch == epoch
 			if isCurrent {
@@ -2071,7 +2099,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 				b.staleFramesDropped.Add(1)
 				return
 			}
-			b.sendErrorForEpoch(formattedErr, epoch)
+			b.sendErrorForEpoch(sanitizeClientVoiceError(geminiErr), epoch)
 			continue
 		}
 
