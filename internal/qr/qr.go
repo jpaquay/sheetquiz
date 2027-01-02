@@ -39,7 +39,7 @@ func sanitizeHost(raw string) string {
 		return ""
 	}
 	u, err := url.Parse("https://" + clean)
-	if err != nil || u.Host != clean || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Host != clean || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return ""
 	}
 	if port := u.Port(); port != "" {
