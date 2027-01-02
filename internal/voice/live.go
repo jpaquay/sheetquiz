@@ -1962,6 +1962,7 @@ func sanitizeClientVoiceError(err error) string {
 
 const (
 	maxGeminiErrorMsgRunes = 512
+	maxGoAwayTimeLeftRunes = 64
 	maxResumeHandleBytes   = 4096
 )
 
@@ -2145,7 +2146,7 @@ func (b *upstreamBridge) readUpstreamLoop(conn *websocket.Conn, epoch uint64) {
 				b.staleFramesDropped.Add(1)
 				return
 			}
-			b.sendStatusForEpoch("reconnecting", msg.GoAway.TimeLeft, epoch)
+			b.sendStatusForEpoch("reconnecting", sanitizeControlText(msg.GoAway.TimeLeft, maxGoAwayTimeLeftRunes), epoch)
 		}
 
 		if sc := msg.ServerContent; sc != nil {

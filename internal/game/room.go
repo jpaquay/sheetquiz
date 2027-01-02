@@ -960,7 +960,8 @@ func (r *Room) handleJoinWithCookie(rawName, cookiePlayerID string) (PlayerState
 	if cookiePlayerID = strings.TrimSpace(cookiePlayerID); cookiePlayerID != "" {
 		if _, kicked := r.kickedIDs[cookiePlayerID]; !kicked {
 			if existing, ok := r.Players[cookiePlayerID]; ok {
-				if name == "" || normalizeNicknameKey(existing.Name) == normKey {
+				existingKey := normalizeNicknameKey(existing.Name)
+				if name == "" || (normKey != "" && existingKey == normKey) || (normKey == "" && strings.EqualFold(existing.Name, name)) {
 					return clonePlayerState(existing), true, nil
 				}
 			}
