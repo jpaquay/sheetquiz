@@ -620,9 +620,13 @@ func (g *GoogleOAuth) fetchUserEmail(ctx context.Context, accessToken string) (s
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("userinfo status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	const maxOAuthUserInfoBodyBytes = 256 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthUserInfoBodyBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(body) > maxOAuthUserInfoBodyBytes {
+		return "", errors.New("userinfo response too large")
 	}
 	var info struct {
 		Email         string `json:"email"`
